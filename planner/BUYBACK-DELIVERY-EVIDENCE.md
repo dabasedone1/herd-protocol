@@ -1,0 +1,9 @@
+# Read-only fixed buyback and delivery evidence
+`auditFixedDeliveryPairs(bundle)` imports the existing fixed 25-receipt manifest and status checks, then reconciles the two completed devnet buyback/airdrop pairs. It uses pinned public test campaign accounts, the observed DBC instruction layout/discriminator and amount encoding, scoped checked transfers, exact vault/base token deltas and recipient owner/balance deltas. Airdrop must be after buyback in a later slot and match 10 whole tokens at the observed six decimals. Source token account balances must agree at the two observed endpoints. Unexpected instructions, ownership, failed receipts, mismatched amounts or repeated transfer instructions stop the audit.
+
+Operator-supplied export digest `dcf6bc94b32a11a83b8612d06711feed1813f08446f181db20c6f76d129fed41` passed locally on Dec 20, 2026:
+- Original test campaign: 100,000 lamports swap input, 87,122.777472 tokens received, 10 tokens delivered.
+- Isolated signer campaign: 100,000 lamports swap input, 113,115.142020 tokens received, 10 tokens delivered. Observed source balance afterward 113,105.142020 tokens.
+- Both returned zero spendable tokens and zero transactions sent. No new tests which send transactions were run.
+
+This is supplied historical receipt consistency, not independent RPC authentication or complete account-history proof. Endpoint equality is not proof that no intervening movement occurred or that the airdropped tokens originated exclusively in the observed buyback. It does not establish native fee or rent accounting, current available inventory or position entitlement. Not a generic DBC parser, live settlement service, signer, or authorization. Private raw export remains local; no raw receipts are committed. The unit tests are synthetic; the reported audit used the separate real operator-supplied export.
