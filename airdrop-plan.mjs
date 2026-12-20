@@ -1,6 +1,6 @@
 // Devnet preview only. Supply confirmed, unreserved balances and pending recipients.
 // The wallet holds the 1.2% allocation. Deposits alone never trigger a purchase.
-export const MAX_RECIPIENTS = 5000;
+export const MAX_RECIPIENTS = 15000;
 export function planAirdrop({pending, decimals, availableRaw, walletLamports,
   deliveryAndFeeReserve, exactOutQuote}) {
   const amount = n => typeof n === 'bigint' && n >= 0n && n < (1n << 64n);
