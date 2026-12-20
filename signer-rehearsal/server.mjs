@@ -4,10 +4,14 @@ import {turnkeyPreflight} from './turnkey-preflight.mjs';
 import {policyProof} from './turnkey-policy-proof.mjs';
 import {settleDevnet} from './devnet-settlement.mjs';
 import {initiateDualProof} from './dual-proof.mjs';
+import {runExecutionLifecycleReadiness} from './execution-readiness.mjs';
 import {runHistoricalSettlementReplay} from './settlement-replay.mjs';
 import {runScopedIntentReadiness} from './scoped-intent-evidence.mjs';
 assertRehearsalConfig(process.env);
 const scopedIntent=runScopedIntentReadiness();
+const executionLifecycle=runExecutionLifecycleReadiness();
+console.log(JSON.stringify(executionLifecycle));
+if(executionLifecycle.status!=='fixture-lifecycle-verified')throw Error('Synthetic lifecycle self-check failed');
 console.log(JSON.stringify(scopedIntent));
 if(scopedIntent.status!=='scoped-intent-evidence-verified')throw Error('Funded intent evidence self-check failed');
 // No POST/sign endpoint or mainnet execution. Fixed opt-in devnet settlement only.
@@ -19,7 +23,7 @@ let preflight={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let status={component:'herd-signer',status:'rehearsing',network:'devnet',mainnetSigningEnabled:false,productionKeyLoaded:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement}));
+ res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,executionLifecycle}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 try{status=await runDevnetRehearsal();console.log(JSON.stringify(status))}catch{status={...status,status:'rehearsal-failed'};console.error(JSON.stringify(status));server.close(()=>{process.exitCode=1})}
