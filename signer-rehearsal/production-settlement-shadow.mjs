@@ -40,7 +40,7 @@ export async function runProductionSettlementShadow(env=process.env){
   try{
    const report=await scanLiveFeeReceipts();
    const admitted=updateShadowLedger({...opts,events:liveFeeEvents(report)});
-   liveFeeIntake={status:'finalized-devnet-fees-admitted',verifiedPairs:report.pairs.length,scannedReceipts:report.scannedReceipts,unpairedClaims:report.unpairedClaims,newCredits:admitted.appended,replayedCredits:admitted.replayed,scopeEntitlementCurrentVerified:true,independentProviderVerified:false,transactionsSent:0};
+   liveFeeIntake={status:'finalized-devnet-fees-admitted',verifiedPairs:report.pairs.length,scannedReceipts:report.scannedReceipts,historyPages:report.historyPages,unpairedClaims:report.unpairedClaims,newCredits:admitted.appended,replayedCredits:admitted.replayed,scopeEntitlementCurrentVerified:true,independentProviderVerified:false,transactionsSent:0};
   }catch{}
   const boundary=Math.floor(Date.now()/ROUND_MS)*ROUND_MS;
   const result=updateShadowLedger({...opts,events:[mk('round:'+boundary,'round',{boundary})]});
