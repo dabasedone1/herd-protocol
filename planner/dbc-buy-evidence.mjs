@@ -1,4 +1,4 @@
-// Narrow, read-only evidence for observed devnet DBC and DAMM exact-in SOL -> token swaps.
+// Narrow, read-only evidence for DBC/DAMM exact-in swaps. Buy layout observed on devnet; sell layout is synthetic-only until checked against finalized sale receipts.
 // No payment authorization, live discovery, quotes, promotion or transaction construction.
 const TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',SOL='So11111111111111111111111111111111111111112';
 const DBC='dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN',AUTH='FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM';
@@ -28,9 +28,12 @@ function checkedTransfer(ix,source,destination,authority,mint,decimals){
  check(ix?.programId===TOKEN&&ix.parsed.type==='transferChecked'&&q?.source===source&&q.destination===destination&&q.authority===authority&&q.mint===mint&&q.tokenAmount?.decimals===decimals,'Unexpected checked swap transfer');
  const n=amount(q.tokenAmount.amount);check(n>0n,'Zero swap transfer');return n;
 }
-export function inspectDbcBuyEvidence(receipt,s){return inspectBuy(receipt,s,'dbc')}
-export function inspectDammBuyEvidence(receipt,s){return inspectBuy(receipt,s,'damm')}
-function inspectBuy(receipt,s,route){
+export function inspectDbcBuyEvidence(receipt,s){return inspectSwap(receipt,s,'dbc',false)}
+export function inspectDammBuyEvidence(receipt,s){return inspectSwap(receipt,s,'damm',false)}
+// Candidate sell layout only; independent finalized sale evidence is not yet available.
+export function inspectDbcSellFixtureLayout(receipt,s){return inspectSwap(receipt,s,'dbc',true)}
+export function inspectDammSellFixtureLayout(receipt,s){return inspectSwap(receipt,s,'damm',true)}
+function inspectSwap(receipt,s,route,sell){
  check(s?.network==='devnet'&&s.mode==='read-only'&&s.decimals===6,'Devnet six-decimal read-only swap scope required');
  const dbc=route==='dbc',program=dbc?DBC:DAMM,authority=dbc?AUTH:DAMM_AUTH;
  const scope=[s.pool,...(dbc?[s.config]:[]),s.baseVault,s.quoteVault,s.mint,s.eventAuthority,s.treasury];
@@ -44,9 +47,10 @@ function inspectBuy(receipt,s,route){
  const {ix,index}=swaps[0],a=ix.accounts;
  const p=dbc?1:0;
  check(a?.length===14+p&&a[0]===authority&&(!dbc||a[1]===s.config)&&a[1+p]===s.pool&&a[4+p]===s.baseVault&&a[5+p]===s.quoteVault&&a[6+p]===s.mint&&a[7+p]===SOL&&a[9+p]===TOKEN&&a[10+p]===TOKEN&&a[11+p]===program&&a[12+p]===s.eventAuthority&&a[13+p]===program&&a.every(k=>positions.has(k)),'Unsupported scoped swap account layout');
- const [wrapped,base,buyer]=[a[2+p],a[3+p],a[8+p]],payer=names[0];
+ const [wrapped,base,buyer]=[a[(sell?3:2)+p],a[(sell?2:3)+p],a[8+p]],payer=names[0];
  check(new Set([...scope.filter(k=>k!==s.treasury),authority,program,TOKEN,SOL,SYSTEM,ATA,CB,wrapped,base,buyer]).size===scope.length+9&&buyer!==wrapped&&buyer!==base&&s.treasury!==wrapped&&s.treasury!==base,'Aliased swap participants');
  check(![...scope.filter(k=>k!==s.treasury),authority,program,TOKEN,SOL,SYSTEM,ATA,CB,wrapped,base].includes(payer)&&keys[0].signer===true&&keys[positions.get(buyer)].signer===true&&keys.every(k=>!k.signer||k.pubkey===payer||k.pubkey===buyer)&&tx.transaction.signatures.length===keys.filter(k=>k.signer).length&&tx.transaction.signatures.every(sig),'Unexpected signer scope');
+ check(!sell||payer===buyer,'Sponsored sell fixture layout unsupported');
  check([buyer,wrapped,base,s.pool,s.baseVault,s.quoteVault,payer].every(k=>keys[positions.get(k)]?.writable===true),'Missing writable swap account');
  const raw=data(ix.data,40);check(raw.length===(dbc?25:24)&&raw.subarray(0,8).toString('hex')===(dbc?'414b3f4ceb5b5b88':'f8c69e91e17587c8')&&(!dbc||raw[24]===0),'Unsupported scoped swap selector');
  const exactIn=raw.readBigUInt64LE(8),minOut=raw.readBigUInt64LE(16);check(exactIn>0n&&minOut>0n,'Missing exact input/minimum output');
@@ -55,7 +59,7 @@ function inspectBuy(receipt,s,route){
  const swapInner=groups.get(index)??[];
  const envelopes=dbc?events:[[196,'e445a52e51cb9a1dbd4233a826507599']];
  check(swapInner.length===2+envelopes.length,'Unsupported swap CPI envelope');
- const input=checkedTransfer(swapInner[0],wrapped,s.quoteVault,buyer,SOL,9),output=checkedTransfer(swapInner[1],s.baseVault,base,authority,s.mint,6);
+ const input=sell?checkedTransfer(swapInner[0],base,s.baseVault,buyer,s.mint,6):checkedTransfer(swapInner[0],wrapped,s.quoteVault,buyer,SOL,9),output=sell?checkedTransfer(swapInner[1],s.quoteVault,wrapped,authority,SOL,9):checkedTransfer(swapInner[1],s.baseVault,base,authority,s.mint,6);
  check(input===exactIn&&output>=minOut,'Swap amounts disagree with instruction');
  for(const [i,[length,prefix]] of envelopes.entries()){
   const e=swapInner[i+2];check(e.programId===program&&e.accounts?.length===1&&e.accounts[0]===s.eventAuthority,'Unexpected event CPI');
@@ -74,7 +78,7 @@ function inspectBuy(receipt,s,route){
  }
  check(pre.has(s.baseVault)&&pre.has(s.quoteVault)&&post.has(s.baseVault)&&post.has(s.quoteVault)&&post.has(base),'Missing scoped balances');
  const before=pre.get(base)??0n,after=post.get(base);
- check(after-before===output&&pre.get(s.baseVault)-post.get(s.baseVault)===output&&post.get(s.quoteVault)-pre.get(s.quoteVault)===input,'Swap vault or buyer amount mismatch');
+ check(sell?pre.has(base)&&before-after===input&&post.get(s.baseVault)-pre.get(s.baseVault)===input&&pre.get(s.quoteVault)-post.get(s.quoteVault)===output:after-before===output&&pre.get(s.baseVault)-post.get(s.baseVault)===output&&post.get(s.quoteVault)-pre.get(s.quoteVault)===input,'Swap vault or buyer amount mismatch');
  const nativePre=m.preBalances.map(amount),nativePost=m.postBalances.map(amount),expected=new Map(names.map(k=>[k,0n]));
  function delta(k,n){check(expected.has(k),'Unexpected native account');expected.set(k,expected.get(k)+n)}
  function movement(from,to,n){delta(from,-n);delta(to,n)}
@@ -92,18 +96,19 @@ function inspectBuy(receipt,s,route){
  }
  for(const [i,outer] of ixs.entries()){
   const p=outer.parsed,q=p?.info,inner=groups.get(i)??[];
-  if(i===index){check(stage===4,'Swap not preceded by funded and synced wrapped account');movement(wrapped,s.quoteVault,input);stage=5;continue}
+  if(i===index){check(stage===(sell?1:4),'Swap not preceded by expected wrapped account setup');if(sell)movement(s.quoteVault,wrapped,output);else movement(wrapped,s.quoteVault,input);stage=5;continue}
   if(stage===0&&outer.programId===CB){const b=data(outer.data,20),op=b[0];check(!seenBudget.has(op)&&((op===2&&b.length===5)||(op===3&&b.length===9))&&!p&&outer.accounts?.length===0&&!inner.length,'Unexpected budget instruction');seenBudget.add(op);continue}
-  if(stage===0&&outer.programId===SYSTEM&&p?.type==='transfer'&&q?.source===payer&&q.destination===buyer&&payer!==buyer){check(!sponsorship&&!inner.length,'Repeated sponsorship');sponsorship=amount(q.lamports);check(sponsorship>0n,'Zero sponsorship');movement(payer,buyer,sponsorship);continue}
+  if(!sell&&stage===0&&outer.programId===SYSTEM&&p?.type==='transfer'&&q?.source===payer&&q.destination===buyer&&payer!==buyer){check(!sponsorship&&!inner.length,'Repeated sponsorship');sponsorship=amount(q.lamports);check(sponsorship>0n,'Zero sponsorship');movement(payer,buyer,sponsorship);continue}
   if(stage===0&&outer.programId===ATA&&q?.account===wrapped){wrapRent=ataRent(i,wrapped,SOL);stage=1;continue}
   if(stage===1&&outer.programId===ATA&&q?.account===base){check(!seenBase,'Repeated base ATA');seenBase=true;baseRent=ataRent(i,base,s.mint);continue}
-  if(stage===1&&outer.programId===SYSTEM&&p?.type==='transfer'&&q?.source===buyer&&q.destination===wrapped){check(!inner.length&&amount(q.lamports)===input,'Wrapped funding mismatch');movement(buyer,wrapped,input);stage=3;continue}
-  if(stage===3&&outer.programId===TOKEN&&p?.type==='syncNative'&&q?.account===wrapped){check(!inner.length,'Unexpected sync CPI');stage=4;continue}
-  if(stage===5&&outer.programId===TOKEN&&p?.type==='closeAccount'&&q?.account===wrapped&&q.owner===buyer&&q.destination===buyer){check(!inner.length,'Unexpected close CPI');movement(wrapped,buyer,wrapRent);stage=6;continue}
+  if(!sell&&stage===1&&outer.programId===SYSTEM&&p?.type==='transfer'&&q?.source===buyer&&q.destination===wrapped){check(!inner.length&&amount(q.lamports)===input,'Wrapped funding mismatch');movement(buyer,wrapped,input);stage=3;continue}
+  if(!sell&&stage===3&&outer.programId===TOKEN&&p?.type==='syncNative'&&q?.account===wrapped){check(!inner.length,'Unexpected sync CPI');stage=4;continue}
+  if(stage===5&&outer.programId===TOKEN&&p?.type==='closeAccount'&&q?.account===wrapped&&q.owner===buyer&&q.destination===buyer){check(!inner.length,'Unexpected close CPI');movement(wrapped,buyer,wrapRent+(sell?output:0n));stage=6;continue}
   throw Error('Unclassified outer swap instruction');
  }
  check(stage===6&&wrapRent>0n&&(pre.has(base)||seenBase)&&nativePost[positions.get(wrapped)]===0n,'Incomplete wrap/base settlement');
  check(names.every((k,i)=>nativePost[i]-nativePre[i]===expected.get(k)),'Native balance/rent reconciliation mismatch');
+ if(sell)return {network:'devnet',status:'synthetic-sell-layout-consistency-only',signature:receipt.signature,slot:tx.slot,time:tx.blockTime*1000,wallet:buyer,kind:'sell-fixture',baseAccount:base,preTokenAmount:String(before),postTokenAmount:String(after),tokenDebit:String(input),swapOutputLamports:String(output),transactionFeeLamports:String(fee),actualSellLayoutVerified:false,holdingAgeVerified:false,spendableTokenAmount:'0',transactionsSent:0};
  const kind=buyer===s.treasury?'treasury-buyback':payer!==buyer?'sponsored-buy':'self-funded-buy';
  return {network:'devnet',status:dbc?'observed-dbc-buy-evidence':'observed-damm-buy-evidence',signature:receipt.signature,slot:tx.slot,time:tx.blockTime*1000,wallet:buyer,kind,baseAccount:base,preTokenAmount:String(before),postTokenAmount:String(after),tokenCredit:String(output),swapInputLamports:String(input),sponsorFundingLamports:String(sponsorship),transactionFeeLamports:String(fee),wrappedAccountFundingLamports:String(wrapRent),baseAccountFundingLamports:String(baseRent),eligibleTraderVerified:false,holdingAgeVerified:false,spendableTokenAmount:'0',transactionsSent:0};
 }

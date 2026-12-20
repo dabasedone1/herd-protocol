@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {inspectDbcBuyEvidence,inspectDammBuyEvidence} from './dbc-buy-evidence.mjs';
+import {inspectDbcBuyEvidence,inspectDammBuyEvidence,inspectDbcSellFixtureLayout,inspectDammSellFixtureLayout} from './dbc-buy-evidence.mjs';
 const DBC='dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN',AUTH='FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM',SOL='So11111111111111111111111111111111111111112',TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',SYSTEM='11111111111111111111111111111111',ATA='ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',CB='ComputeBudget111111111111111111111111111111';
 const DAMM='cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG',DAMM_AUTH='HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC';
 const s={network:'devnet',mode:'read-only',decimals:6,pool:'A'.repeat(32),config:'B'.repeat(32),baseVault:'C'.repeat(32),quoteVault:'D'.repeat(32),mint:'E'.repeat(32),eventAuthority:'F'.repeat(32),treasury:'G'.repeat(32)};
@@ -144,4 +144,44 @@ test('DAMM rejects malformed selector/event, vault authority, ambiguous payer re
   r=>r.tx.transaction.message.instructions[0].data='1',
   r=>r.tx.transaction.message.instructions.push({programId:CB,accounts:[],data:'K1FDJ7'}),
  ]){const r=fixture({route:'damm',buyerFundsAta:true});edit(r);assert.throws(()=>inspectDammBuyEvidence(r,s))}
+});
+
+// The reverse-direction exact-input layout is synthetic, not a real sale export.
+function sellFixture(route='dbc'){
+ const r=fixture({buyer:wallet,payer:wallet,existing:true,route}),isDbc=route==='dbc',program=isDbc?DBC:DAMM,authority=isDbc?AUTH:DAMM_AUTH;
+ const m=r.tx.meta,msg=r.tx.transaction.message,names=msg.accountKeys.map(k=>k.pubkey),old=msg.instructions;
+ const swapIndex=old.findIndex(ix=>ix.programId===program),ix=old[swapIndex],offset=isDbc?1:0;
+ [ix.accounts[2+offset],ix.accounts[3+offset]]=[ix.accounts[3+offset],ix.accounts[2+offset]];
+ const raw=Buffer.alloc(isDbc?25:24);Buffer.from(isDbc?'414b3f4ceb5b5b88':'f8c69e91e17587c8','hex').copy(raw);raw.writeBigUInt64LE(5000000n,8);raw.writeBigUInt64LE(90000n,16);ix.data=encode(raw);
+ const children=m.innerInstructions.find(g=>g.index===swapIndex).instructions;
+ children[0]=parsed(TOKEN,'transferChecked',{source:base,destination:s.baseVault,authority:wallet,mint:s.mint,tokenAmount:{amount:'5000000',decimals:6}});
+ children[1]=parsed(TOKEN,'transferChecked',{source:s.quoteVault,destination:wrapped,authority,mint:SOL,tokenAmount:{amount:'100000',decimals:9}});
+ msg.instructions=old.filter(ix=>ix.programId!==SYSTEM&&ix.parsed?.type!=='syncNative');
+ for(const g of m.innerInstructions)g.index=msg.instructions.indexOf(old[g.index]);
+ m.postBalances=[...m.preBalances];m.postBalances[names.indexOf(wallet)]+=90000;m.postBalances[names.indexOf(s.quoteVault)]-=100000;
+ for(const row of m.postTokenBalances)row.uiTokenAmount.amount=names[row.accountIndex]===base?'5000000':names[row.accountIndex]===s.baseVault?'55000000':'400000';
+ return r;
+}
+test('reverse exact-input synthetic DBC and DAMM sales debit observed holder tokens and credit exact SOL less fee',()=>{
+ for(const route of ['dbc','damm']){
+  const inspect=route==='dbc'?inspectDbcSellFixtureLayout:inspectDammSellFixtureLayout;
+  const r=inspect(sellFixture(route),s);assert.equal(r.tokenDebit,'5000000');assert.equal(r.swapOutputLamports,'100000');assert.equal(r.actualSellLayoutVerified,false);assert.equal(r.spendableTokenAmount,'0');assert.equal(r.transactionsSent,0);
+  assert.throws(()=>(route==='dbc'?inspectDbcBuyEvidence:inspectDammBuyEvidence)(sellFixture(route),s));
+  const bad=sellFixture(route);bad.tx.meta.postBalances[0]++;assert.throws(()=>inspect(bad,s),/Native balance/);
+  const bad2=sellFixture(route);bad2.tx.meta.innerInstructions.at(-1).instructions[0].parsed.info.tokenAmount.amount='4999999';assert.throws(()=>inspect(bad2,s),/amounts disagree/);
+ }
+});
+
+test('raw purchase and synthetic reverse sale replay exact holder lots; live observation rejects unverified sale layout',async()=>{
+ const {reviewHolderLotHistory}=await import('./holder-lot-review.mjs');
+ for(const route of ['dbc','damm']){
+  const buy=fixture({buyer:wallet,payer:wallet,existing:true,route}),sale=sellFixture(route);
+  sale.signature='Q'.repeat(64);sale.slot=11;sale.time=6000;sale.tx.transaction.signatures=[sale.signature];sale.tx.slot=11;sale.tx.blockTime=6;
+  const names=sale.tx.transaction.message.accountKeys.map(k=>k.pubkey);
+  for(const [list,vals] of [[sale.tx.meta.preTokenBalances,{[base]:'30000000',[s.baseVault]:'30000000',[s.quoteVault]:'600000'}],[sale.tx.meta.postTokenBalances,{[base]:'25000000',[s.baseVault]:'35000000',[s.quoteVault]:'500000'}]])for(const row of list)row.uiTokenAmount.amount=vals[names[row.accountIndex]];
+  const auth=route==='dbc'?AUTH:DAMM_AUTH,opening=[{account:base,owner:wallet,atomicAmount:'10000000'},{account:s.baseVault,owner:auth,atomicAmount:'50000000'}];
+  const input={...s,mode:'fixture-only',opening,openingSlot:9,supplyAtomic:'60000000',receipts:[buy,sale],trackedOwners:[wallet],buyScopes:[{...s,route}],asOf:5000+30*60000};
+  const r=reviewHolderLotHistory(input),h=r.holders[0];assert.equal(h.observedClosingAtomic,'25000000');assert.equal(h.observedSelfFundedAtomic,'15000000');assert.equal(h.unagedAtomic,'10000000');assert.equal(h.observedWeightTimes100,String(15000000n*125n));assert.equal(h.eligibleWeight,'0');assert.equal(r.transactionsSent,0);
+  assert.throws(()=>reviewHolderLotHistory({...input,mode:'read-only'}),/Unclassified holder-affecting/);
+ }
 });
