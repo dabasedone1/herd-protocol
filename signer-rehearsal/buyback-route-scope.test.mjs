@@ -24,3 +24,11 @@ test('recovery rejects unknown, potentially sent or mismatched journal before ac
  assert.equal(calls,0);
  await assert.rejects(proveExpiredBuybackAttempt({old,p,client,call}));assert.equal(calls,1);
 });
+import {PRIOR_BUYBACK_ATTEMPTS} from './funded-buyback-settlement.mjs';
+test('v3 recovery requires the separately pinned second journal and refuses unknown broadcast',async()=>{
+ const p={a:USERS[0],r:USERS[1],s:SCOPE.execution,t:SCOPE.treasury,org:'311a24fb-8008-43f3-9180-65f632bdb6d6'};
+ const expected=PRIOR_BUYBACK_ATTEMPTS[1],old={state:'reserved',activity:expected.activity,signature:null,fee:5000,hash:h,scope:JSON.stringify([p.a,p.r,p.s,p.t,p.org])};
+ let reads=0;const client={getActivity:async()=>{reads++;return {activity:{}}}},call=async()=>{throw Error('unreachable')};
+ for(const v of [{...old,state:'broadcast-unknown'},{...old,signature:expected.signature},{...old,activity:PRIOR_BUYBACK_ATTEMPTS[0].activity}])await assert.rejects(proveExpiredBuybackAttempt({old:v,p,client,call,expected}));
+ assert.equal(reads,0);await assert.rejects(proveExpiredBuybackAttempt({old,p,client,call,expected}));assert.equal(reads,1);
+});
