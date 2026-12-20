@@ -6,3 +6,8 @@ Every UTC two-minute bucket is reserved in a private durable SQLite budget ledge
 The worker never signs, submits transactions, reserves recipients, or moves funds. Three consecutive failed samples stop the sampler, leaving devnet analytics running. Review logs and the persisted checkpoint before restarting. No automatic full-history backfill, eligibility certification, settlement scheduling or production signing is included. State lives at /data/mainnet-discovery when the Railway volume is mounted at /data. Back up privately; do not commit databases.
 
 Run with Node 24: npm test.
+
+## v1.2 preliminary account screening
+The read-only sampler now verifies a fresh finalized block timestamp with a bounded fallback over up to six finalized slots, reusing that verified head for both source requests. A maximum of 12 RPC requests per tick covers both history pages and a batched getMultipleAccounts screen of up to 100 observed public wallets. The conservative 40-credit estimate is unchanged. Screening is independent of indexing: a failed account batch never authorizes a payout and does not erase the recorded trades.
+
+The private SQLite observation store records the last screened slot, time and account status. Fresh screen counts distinguish funded plain system accounts, empty/missing accounts, non-plain accounts and unverified data; refresh occurs after one hour. A funded account is not proof of a human trader, profitability, bot screening, consent, prior delivery exclusion or HERD holdings. No HERD contract exists in this worker and no wallets are eligible or nominated for an airdrop. Holder checks, opt-out/prior-delivery exclusions, actual pool state, custody and settlement remain separate launch gates.

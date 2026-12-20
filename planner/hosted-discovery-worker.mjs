@@ -5,7 +5,8 @@ import {mkdirSync,openSync,closeSync,lstatSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {PROGRAMS,makeReadRpc,persistSample} from './pump-discovery.mjs';
-import {scanHeliusWindow} from './helius-discovery-window.mjs';
+import {scanHeliusWindow,verifyFinalizedHead} from './helius-discovery-window.mjs';
+import {screenObservedWallets} from './wallet-screen.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
 export const INTERVAL=120000, DAILY_CAP=720, MAX_ESTIMATED_CREDITS_PER_TICK=40;
@@ -26,23 +27,24 @@ export function reserveTick(db,now){
  db.prepare('INSERT INTO attempts VALUES(?,?,?)').run(bucket,day,'reserved');db.exec('COMMIT');return {status:'reserved',bucket,count:count+1};
  }catch(e){db.exec('ROLLBACK');throw e}
 }
-export async function runHostedTick({directory,call,clock=Date.now,scan=scanHeliusWindow}){
+export async function runHostedTick({directory,call,clock=Date.now,scan=scanHeliusWindow,head=verifyFinalizedHead,screen=screenObservedWallets}){
  const db=openBudget(directory);
  try{
  const reservation=reserveTick(db,clock());
  if(reservation.status!=='reserved')return {...common,...reservation};
  try{
- const slot=await call('getSlot',[{commitment:'finalized'}]);check(nat(slot)&&slot>=20,'Invalid finalized head');
+ const verifiedHead=await head({call,clock});const slot=verifiedHead.slot;check(nat(slot)&&slot>=20,'Invalid finalized head');
  const sources=[],rows=[];
  for(const program of PROGRAMS){
- const r=await scan({call,program,fromSlot:slot-19,throughSlot:slot,pageLimit:100,maxPages:1,clock});
+ const r=await scan({call,program,fromSlot:slot-19,throughSlot:slot,pageLimit:100,maxPages:1,clock,verifiedHead});
  check(r.network==='mainnet-beta'&&r.mode==='read-only'&&r.eligibleRecipients===0&&r.transactionsSent===0,'Invalid scan mode');
  sources.push({venue:program===PROGRAMS[0]?'pump':'pumpswap',examined:r.examined,observed:r.observations.length,rejected:r.rejected,providerWindowExhausted:r.providerWindowExhausted});
  rows.push(...r.observations);
  }
  const indexed=persistSample(join(directory,'observations.sqlite'),{...common,snapshotSlot:slot,asOf:clock(),sources,observations:rows});
+ let screening;try{screening=await screen({path:join(directory,'observations.sqlite'),call,clock,minContextSlot:slot})}catch{screening={status:'screening-failed',eligibleRecipients:0}}
  db.prepare('UPDATE attempts SET status=? WHERE bucket=?').run('complete',reservation.bucket);
- return {...common,status:'sample-indexed',slot,bucket:reservation.bucket,sources,observedTransactions:rows.length,inserted:indexed.inserted,uniqueObservedWallets90d:indexed.uniqueObservedWallets90d,attemptsToday:reservation.count,estimatedDailyCreditCeiling:DAILY_CAP*MAX_ESTIMATED_CREDITS_PER_TICK};
+ return {...common,status:'sample-indexed',slot,bucket:reservation.bucket,sources,screening,observedTransactions:rows.length,inserted:indexed.inserted,uniqueObservedWallets90d:indexed.uniqueObservedWallets90d,attemptsToday:reservation.count,estimatedDailyCreditCeiling:DAILY_CAP*MAX_ESTIMATED_CREDITS_PER_TICK};
  }catch(e){db.prepare('UPDATE attempts SET status=? WHERE bucket=?').run('incomplete',reservation.bucket);throw e}
  }finally{db.close()}
 }
@@ -54,7 +56,7 @@ async function main(){
  let failures=0;
  console.log(JSON.stringify({...common,status:'worker-started',intervalMs:INTERVAL}));
  do{
-  try{const r=await runHostedTick({directory,call:makeReadRpc(url,{maxCalls:9})});console.log(JSON.stringify(r));failures=0}
+  try{const r=await runHostedTick({directory,call:makeReadRpc(url,{maxCalls:12})});console.log(JSON.stringify(r));failures=0}
   catch(e){failures++;const m=String(e.message);console.error(JSON.stringify({...common,status:'sample-failed',consecutiveFailures:failures,reason:/^Read-only mainnet RPC failed: [A-Za-z]+$/.test(m)?m:'Incomplete scan or persistent state error'}));if(failures>=3||process.argv.includes('--once')){process.exitCode=2;return}}
   if(process.argv.includes('--once'))return;
   await new Promise(resolve=>setTimeout(resolve,Math.max(100,INTERVAL-Date.now()%INTERVAL)));

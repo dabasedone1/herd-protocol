@@ -60,7 +60,7 @@ export function makeReadRpc(url,{fetchImpl=fetch,maxCalls=102}={}){
  const target=new URL(url),helius=target.hostname==='mainnet.helius-rpc.com';
  check(target.protocol==='https:'&&!target.port&&!target.username&&!target.password&&!target.hash&&target.pathname==='/'&&(helius||target.hostname==='api.mainnet-beta.solana.com'),'Invalid mainnet RPC host');
  check(helius?Boolean(target.searchParams.get('api-key'))&&[...target.searchParams.keys()].length===1:!target.search,'Invalid mainnet RPC parameters');
- const methods=new Set(['getGenesisHash','getSlot','getBlockTime','getSignaturesForAddress','getTransaction',...(helius?['getTransactionsForAddress']:[])]);
+ const methods=new Set(['getGenesisHash','getSlot','getBlockTime','getSignaturesForAddress','getTransaction','getMultipleAccounts',...(helius?['getTransactionsForAddress']:[])]);
  let id=0;
  return async(method,params=[])=>{
   check(methods.has(method)&&Array.isArray(params)&&id<maxCalls,'Read-only call budget exceeded');
