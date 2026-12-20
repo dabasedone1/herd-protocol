@@ -324,6 +324,18 @@ test('historical endpoint proposal corroborates exact finalized anchors and capt
  }
  const blocked=await recordPairedValidation(p,{call:mock({badSnapshot:true}).call,clock:()=>14001});
  assert.equal(blocked.summary.status,'blocked-paired-observation');assert.equal(blocked.summary.transactionsSent,0);
+ // The actual fixed-campaign path requires the reviewed digest and signature
+ // verification before accepting anchor evidence. Synthetic receipts may not
+ // bypass it merely by changing the campaign name.
+ const fixedProposal=structuredClone(p);
+ fixedProposal.mixed.campaign=fixedProposal.holder.campaign='herdtest-fixed-observation';
+ const beforeRpc=mock();
+ await assert.rejects(recordPairedValidation(fixedProposal,{call:beforeRpc.call,clock:()=>14001}),/Fixed paired proposal digest required/);
+ assert.equal(beforeRpc.calls.length,0);
+ fixedProposal.sourceDigest='dcf6bc94b32a11a83b8612d06711feed1813f08446f181db20c6f76d129fed41';
+ const fixedRpc=mock();
+ await assert.rejects(recordPairedValidation(fixedProposal,{call:fixedRpc.call,clock:()=>14001}),/Unsupported signed message structure/);
+ assert.equal(fixedRpc.calls.includes('getMultipleAccounts'),false);
  const missing=structuredClone(p);missing.anchorProofs.pop();const notCalled=mock();await assert.rejects(recordPairedValidation(missing,{call:notCalled.call,clock:()=>14001}),/Missing anchor proofs/);assert.equal(notCalled.calls.length,0);
  for(const change of [x=>x.reads.pop(),x=>x.reads.push(x.reads[0]),x=>x.reads[0].method='sendTransaction',x=>x.summary.transactionsSent=1,x=>x.openingFingerprint='0'.repeat(64),x=>x.ticks.pop()]){
   const e=structuredClone(evidence);change(e);await assert.rejects(replayPairedValidation(p,e));

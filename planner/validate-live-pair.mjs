@@ -11,6 +11,7 @@ import {initializeMixedCursor} from './mixed-cursor-journal.mjs';
 import {initializeHolderCursor} from './holder-cursor-journal.mjs';
 import {refreshAlignedObservations} from './aligned-observation-review.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
+import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const MAX_BYTES=32*1024*1024,MAX_CALLS=1500,MAX_AGE=300000;
@@ -20,8 +21,11 @@ const fingerprint=p=>createHash('sha256').update(JSON.stringify(p)).digest('hex'
 // A proposal comes from a reviewed opening reference, not independent proof.
 // The CLI uses only deriveFixedPairedOpening and the fixed digest.
 export async function runPairedValidation(proposal,{call,clock}){
- const {mixed,holder,anchorProofs}=structuredClone(proposal);
+ const {mixed,holder,anchorProofs,sourceDigest}=structuredClone(proposal);
  check(mixed?.network==='devnet'&&mixed.mode==='read-only'&&holder?.network==='devnet'&&holder.mode==='read-only'&&mixed.campaign===holder.campaign&&mixed.opening.slot===holder.opening.slot&&typeof call==='function'&&typeof clock==='function'&&Array.isArray(anchorProofs)&&anchorProofs.length>0&&anchorProofs.length<=40,'Invalid paired read-only proposal');
+ const fixed=mixed.campaign==='herdtest-fixed-observation'||sourceDigest===FIXED_SIGNED_EXPORT_DIGEST;
+ check(!fixed||mixed.campaign==='herdtest-fixed-observation'&&sourceDigest===FIXED_SIGNED_EXPORT_DIGEST,'Fixed paired proposal digest required');
+ const verifiedMessages=new Map();
  const union=new Map();for(const a of [...mixed.anchors,...holder.anchors]){
   const old=union.get(a.address);check(!old||old.signature===a.signature&&old.slot===a.slot,'Historical anchor scope conflict');union.set(a.address,a);
  }
@@ -34,7 +38,17 @@ export async function runPairedValidation(proposal,{call,clock}){
  }
  check(seen.size===union.size,'Missing anchor proofs');
  const begin=clock();check(nat(begin),'Invalid validation clock');
- const rpc=(method,params)=>{check(METHODS.has(method),'Read-only paired validation RPC method required');return call(method,params)};
+ const rpc=async(method,params)=>{
+  check(METHODS.has(method),'Read-only paired validation RPC method required');
+  const result=await call(method,params);
+  if(fixed&&method==='getTransaction'){
+   check(result?.transaction?.signatures?.[0]===params[0],'Fixed live signature identity mismatch');
+   const verification=verifyParsedSignedMessage(result),prior=verifiedMessages.get(params[0]);
+   check(!prior||prior.messageDigest===verification.messageDigest&&prior.signatureCount===verification.signatureCount,'Conflicting signed message verification');
+   verifiedMessages.set(params[0],verification);
+  }
+  return result;
+ };
  const dir=await mkdtemp(join(tmpdir(),'herd-paired-validation-'));
  try{
   const mixedDir=join(dir,'mixed'),holderDir=join(dir,'holder');
@@ -51,7 +65,7 @@ export async function runPairedValidation(proposal,{call,clock}){
   const r=await refreshAlignedObservations({...common,mixedDir,holderDir,expectedSettlements:[],call:rpc});
   const end=clock();check(nat(end)&&end>=begin&&end-begin<=MAX_AGE,'Paired validation expired');
   if(r.status.startsWith('aligned-'))check(nat(r.asOf)&&r.asOf<=end&&end-r.asOf<=MAX_AGE&&r.watermark>=finalized,'Paired closing snapshot stale or regressed');
-  return {...r,anchorReceiptsCorroborated:anchorProofs.length,openingWatermark:mixed.opening.slot,openingSourceAuthenticated:false,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+  return {...r,anchorReceiptsCorroborated:anchorProofs.length,...(fixed?{signedMessageVerifiedReceipts:verifiedMessages.size,signedMessageSignaturesVerified:[...verifiedMessages.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),openingWatermark:mixed.opening.slot,openingSourceAuthenticated:false,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
  }finally{await rm(dir,{recursive:true,force:true})}
 }
 // Evidence transcript excludes original export and credentialed RPC URL.

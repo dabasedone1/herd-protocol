@@ -109,3 +109,55 @@ It does not independently verify the new live receipt or expand the original
 export digest. The bounded live paired recording command above is still
 needed; the new receipt must be collected in the history window, not inserted
 into or used to replace the historical opening.
+
+## Cryptographic signed-message check (offline, no new signatures)
+
+`signed-message-audit.mjs` reconstructs the **existing signed message** bytes
+from the operator's exact reviewed parsed receipts. It validates the legacy/v0
+header, ordered static keys, recent blockhash and each outer instruction.
+For the narrow parsed System transfer, idempotent associated-token creation,
+legacy SPL sync/close/checked transfer layouts it reconstructs the compiled
+data and account order; already-raw instructions retain their original
+base58 bytes. It rejects unsupported layouts, lookup tables, duplicate keys,
+noncanonical flags, malformed integers and over-limit packets. All existing
+signatures are verified with Node's Ed25519 verification; no private keys
+are loaded/generated and no transaction is signed or sent. Only counts and
+the fixed export digest are printed. The reconstructed bytes are not returned
+as transaction data.
+
+Run privately from the development branch with Node 24:
+
+```sh
+node planner/signed-message-audit.mjs "$HOME/Desktop/herd-devnet-receipts.json"
+```
+
+Actual local result on Dec 21, 2026 (UTC+8), exact previously reviewed digest:
+**25 of 25 existing signed messages verified, 40 valid signatures** in
+24 v0 messages without lookup tables and one legacy message. Separate local
+negative checks rejected all 50 deliberate changes to the existing
+blockhash or first signature. The private export and copies of its raw
+messages are not committed. Unit tests use an existing RFC 8032 verification
+vector and synthetic malformed message shapes; no new signature is generated.
+
+This establishes cryptographic validity of the reconstructed **signed inputs**
+only. A signature does not attest to the RPC's execution status, fee,
+token/native balances, inner instructions, program effects, slot/time, block
+membership, chain finality or completeness. It does not establish identity,
+current custody, eligibility or spendable funds. The existing strict
+metadata/current-snapshot reconciliation and independent review are still
+mandatory. Devnet scope is established by the fixed export and read-only RPC
+checks, not by the message signature itself.
+
+The fixed opening derivation now also runs this audit. A fixed live paired
+recording verifies every fetched parsed message's signatures and rejects
+a mismatched or unsupported message instead of accepting an asserted
+signature string. The fixed live summary reports unique signed-message
+and verified-signature counts while retaining all existing false
+authentication/finality/completeness flags. Synthetic paired fixture
+proposals are not permitted to enter this fixed campaign merely by changing
+their campaign name; the fixed digest is required and invalid anchor signatures
+stop before the account snapshot. An older fixed live transcript that lacks
+the new signed-message summary fields will fail strict replay; obtain a new
+read-only evidence recording if necessary. The positive live fresh-history
+path is still unavailable in the restricted workspace; no new request to a
+known blocked endpoint was made for this audit.

@@ -13,3 +13,5 @@ See [packet-round journal and delivery evidence](PACKET-ROUND.md) for the indepe
 See [paired cursor and Site readiness review](ALIGNED-OBSERVATIONS.md) for the separate read-only observation/freshness checks.
 
 See [fixed opening and paired live validation](PAIRED-LIVE-VALIDATION.md) for the disposable read-only operator evidence command.
+
+See [offline signed-message verification and fixed live evidence](PAIRED-LIVE-VALIDATION.md#cryptographic-signed-message-check-offline-no-new-signatures) for cryptographic checks of the existing private historical receipts (not proof of chain finality or metadata).

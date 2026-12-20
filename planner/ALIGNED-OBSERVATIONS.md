@@ -93,3 +93,12 @@ A separately deployed exact custody-proof classifier was followed by resumed
 the interruption; it did not meet the four-round recovery gate. The fixed
 campaign totals in the saved Site snapshot remained historical. No deploy,
 restart or settings change was performed by this development review.
+
+Observed Dec 21 at 04:24 UTC+8: the bounded complete Railway query covering
+03:30 through 04:24 contained four consecutive clean reported boundaries
+(03:30, 03:45, 04:00, 04:15), each 15 receipts, zero unclassified, and zero
+transactions sent. The new runtime recovery reviewer returned
+`current-consecutive-reported-rounds`. The saved Site snapshot remained
+at the preceding day's 20:45 boundary (updated 20:57:09), so the separate
+Site gate still returned `blocked-site-not-aligned`. These are structured
+runtime and Site reports, not independently obtained raw chain state.

@@ -6,6 +6,7 @@ import {replayMintObservations} from './mint-observation-ledger.mjs';
 import {fixedSelfPaidClaimScopes} from './fixed-self-paid-claims.mjs';
 import {validateSelfPaidClaimScope} from './self-paid-claim.mjs';
 import {validateDiscoveryScope} from './trader-discovery.mjs';
+import {auditFixedSignedMessages} from './signed-message-audit.mjs';
 import {TESTNET,classifyTestFunding} from '../analytics.mjs';
 import {MANIFEST} from './export-known-devnet-receipts.mjs';
 const DIGEST='dcf6bc94b32a11a83b8612d06711feed1813f08446f181db20c6f76d129fed41';
@@ -71,6 +72,9 @@ export function proposePairedOpening({network,mode,campaign,claimScopes,accounts
  return {mixed,holder,anchorProofs,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,holdingAgeVerified:false,spendableLamports:'0',eligibleRecipients:0,transactionsSent:0};
 }
 export function deriveFixedPairedOpening(bundle){
+ // Independently verify original signatures over the reconstructed signed input
+ // bytes; metadata, history and finality remain operator-supplied.
+ auditFixedSignedMessages(bundle);
  const {txs,digest}=inspectFixedBundle(bundle);check(digest===DIGEST,'Unexpected fixed operator export digest');
  const analytics=MANIFEST.filter(r=>r.campaign==='analytics').map(r=>txs.get(r.signature)).sort((a,b)=>a.slot-b.slot);
  const scope={network:'devnet',mode:'read-only',mint:TESTNET.mint,supplyAtomic:'1000000000000000'};
