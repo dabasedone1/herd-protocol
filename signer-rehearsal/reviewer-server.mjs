@@ -1,3 +1,4 @@
+import {runFundedRewardReviewer} from './funded-reward-settlement.mjs';
 import {runFundedAirdropReviewer} from './funded-airdrop-settlement.mjs';
 import {createServer} from 'node:http';
 import {reviewerPreflight} from './reviewer-preflight.mjs';
@@ -14,6 +15,7 @@ const executionLifecycle=runExecutionLifecycleReadiness();
 console.log(JSON.stringify(executionLifecycle));
 if(executionLifecycle.status!=='fixture-lifecycle-verified')throw Error('Synthetic lifecycle self-check failed');
 if(scopedIntent.status!=='scoped-intent-evidence-verified')throw Error('intent fixture evidence failed');
+let fundedRewardSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedAirdropSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedBuybackSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedUnwrapSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
@@ -24,7 +26,7 @@ let dualProof={status:'disabled',transactionsSent:0,mainnetSigningEnabled:false}
 let state={component:'herd-reviewer',status:'pending',approvalEnabled:false,mainnetSigningEnabled:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...state,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement}));
+ res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...state,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement,fundedRewardSettlement}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 let busy=false;
@@ -38,7 +40,7 @@ setInterval(check,300000).unref();
 
 // Independent read-only chain replay, never a production balance or signing path.
 async function historicalCheck(){historicalSettlement=await runHistoricalSettlementReplay();console.log(JSON.stringify(historicalSettlement))}
-if(process.env.HERD_FUNDED_BUYBACK_MODE!=='reviewer'&&process.env.HERD_FUNDED_AIRDROP_MODE!=='reviewer')void historicalCheck();
+if(process.env.HERD_FUNDED_BUYBACK_MODE!=='reviewer'&&process.env.HERD_FUNDED_AIRDROP_MODE!=='reviewer'&&process.env.HERD_FUNDED_REWARD_MODE!=='reviewer')void historicalCheck();
 const historyTimer=setInterval(()=>{if(historicalSettlement.status==='funded-devnet-replay-blocked')void historicalCheck()},300000);historyTimer.unref();
 
 if(process.env.HERD_FUNDED_DUAL_MODE==='reviewer'){fundedDualSettlement=await runFundedDualReviewer({preflight:state});console.log(JSON.stringify(fundedDualSettlement));}
@@ -50,3 +52,5 @@ if(process.env.HERD_FUNDED_UNWRAP_MODE==='reviewer'){fundedUnwrapSettlement=awai
 if(process.env.HERD_FUNDED_BUYBACK_MODE==='reviewer'){fundedBuybackSettlement=await runFundedBuybackReviewer({preflight:state});console.log(JSON.stringify(fundedBuybackSettlement));}
 
 if(process.env.HERD_FUNDED_AIRDROP_MODE==='reviewer'){fundedAirdropSettlement=await runFundedAirdropReviewer({preflight:state});console.log(JSON.stringify(fundedAirdropSettlement));}
+
+if(process.env.HERD_FUNDED_REWARD_MODE==='reviewer'){fundedRewardSettlement=await runFundedRewardReviewer({preflight:state});console.log(JSON.stringify(fundedRewardSettlement));}
