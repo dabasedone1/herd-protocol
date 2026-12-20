@@ -38,7 +38,7 @@ async function expired(call){
  check(valid?.value===false&&Number.isSafeInteger(valid?.context?.slot));
 }
 function resultSig(activity){return activity?.result?.signTransactionResult?.signedTransaction}
-function verifyActivity(activity,p,{initiator,completed,activityId}){
+export function verifyActivity(activity,p,{initiator,completed,activityId}){
  check(uuid(activity?.id)&&(!activityId||activity.id===activityId)&&activity.organizationId===p.org&&activity.type==='ACTIVITY_TYPE_SIGN_TRANSACTION_V2');
  check(typeof activity.fingerprint==='string'&&activity.fingerprint.length>0);
  const intent=activity.intent?.signTransactionIntentV2;
@@ -55,9 +55,9 @@ function verifyActivity(activity,p,{initiator,completed,activityId}){
   check(signed.serializeMessage().equals(p.tx.serializeMessage())&&signed.signatures.length===1&&signed.signatures[0].publicKey.equals(p.tx.feePayer)&&signed.verifySignatures());
  }
 }
-const clientFor=(env,reviewer)=>new Turnkey({apiBaseUrl:'https://api.turnkey.com',defaultOrganizationId:env.TURNKEY_ORGANIZATION_ID,apiPublicKey:reviewer?env.HERD_REVIEWER_API_PUBLIC_KEY:env.TURNKEY_API_PUBLIC_KEY,apiPrivateKey:reviewer?env.HERD_REVIEWER_API_PRIVATE_KEY:env.TURNKEY_API_PRIVATE_KEY,activityPoller:{numRetries:0,intervalMs:100}}).apiClient();
+export const clientFor=(env,reviewer)=>new Turnkey({apiBaseUrl:'https://api.turnkey.com',defaultOrganizationId:env.TURNKEY_ORGANIZATION_ID,apiPublicKey:reviewer?env.HERD_REVIEWER_API_PUBLIC_KEY:env.TURNKEY_API_PUBLIC_KEY,apiPrivateKey:reviewer?env.HERD_REVIEWER_API_PRIVATE_KEY:env.TURNKEY_API_PRIVATE_KEY,activityPoller:{numRetries:0,intervalMs:100}}).apiClient();
 const signerReservation=()=>{const volume='/signer-data';check(process.env.RAILWAY_VOLUME_MOUNT_PATH===volume&&Boolean(process.env.RAILWAY_VOLUME_ID)&&lstatSync(volume).isDirectory());closeSync(openSync(join(volume,'dual-proof-v1.reserved'),'wx',0o600))};
-async function verifyPolicy(client,env,p,reviewer){
+export async function verifyPolicy(client,env,p,reviewer){
  const who=await client.getWhoami({organizationId:p.org});
  check(who.organizationId===p.org&&who.userId===(reviewer?p.r:p.a)&&who.username===(reviewer?'HERD Reviewer':'HERD Automation'));
  const {configs}=await client.getOrganizationConfigs({organizationId:p.org});
