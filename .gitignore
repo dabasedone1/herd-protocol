@@ -2,3 +2,9 @@ node_modules/
 state/
 .env
 .env.*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+mainnet-discovery/
+pump-discovery-private/
+helius-discovery-private/

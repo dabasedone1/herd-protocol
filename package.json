@@ -1,8 +1,8 @@
 {
   "name": "herd-devnet-worker",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "engines": {"node": ">=22"},
-  "scripts": {"start": "node runner.mjs", "test": "node --test runner.test.mjs"}
+  "engines": {"node": "24.x"},
+  "scripts": {"start":"node supervisor.mjs","test":"node --test runner.test.mjs planner/*.test.mjs"}
 }
