@@ -13,6 +13,7 @@ import {runFundedClaimSigner} from './funded-claim-settlement.mjs';
 import {runFundedDualSigner} from './funded-dual-settlement.mjs';
 import {runExecutionLifecycleReadiness} from './execution-readiness.mjs';
 import {runHistoricalSettlementReplay} from './settlement-replay.mjs';
+import {reviewDevnetRecipients} from './live-recipient-review.mjs';
 import {runProductionSettlementShadow} from './production-settlement-shadow.mjs';
 import {runScopedIntentReadiness} from './scoped-intent-evidence.mjs';
 assertRehearsalConfig(process.env);
@@ -29,6 +30,7 @@ let fundedBuybackSettlement={status:'disabled',mainnetSigningEnabled:false,trans
 let fundedUnwrapSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedClaimSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedDualSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
+let liveRecipientReview={status:'pending',mainnetReady:false,eligibleRecipients:0,transactionsSent:0};
 let productionSettlementShadow={status:'pending',mainnetReady:false,transactionsSent:0};
 let historicalSettlement={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let dualProof={status:'disabled',transactionsSent:0,mainnetSigningEnabled:false};
@@ -38,7 +40,7 @@ let preflight={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let status={component:'herd-signer',status:'rehearsing',network:'devnet',mainnetSigningEnabled:false,productionKeyLoaded:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,productionSettlementShadow,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement,fundedRewardSettlement}));
+ res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,productionSettlementShadow,liveRecipientReview,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement,fundedRewardSettlement}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 try{status=await runDevnetRehearsal();console.log(JSON.stringify(status))}catch{status={...status,status:'rehearsal-failed'};console.error(JSON.stringify(status));server.close(()=>{process.exitCode=1})}
@@ -81,3 +83,11 @@ async function shadowTick(){
  setTimeout(()=>void shadowTick(),delay).unref();
 }
 if(!shadowDisabled)setTimeout(()=>void shadowTick(),30000).unref();
+
+// Live read-only holder check, staggered from fee receipt/accounting poll.
+async function recipientTick(){
+ liveRecipientReview=await reviewDevnetRecipients();
+ console.log(JSON.stringify(liveRecipientReview));
+ setTimeout(()=>void recipientTick(),liveRecipientReview.status==='funded-devnet-holder-review-verified'?900000:120000).unref();
+}
+if(!shadowDisabled)setTimeout(()=>void recipientTick(),65000).unref();
