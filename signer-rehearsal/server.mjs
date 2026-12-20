@@ -1,3 +1,4 @@
+import {runFundedAirdropSigner} from './funded-airdrop-settlement.mjs';
 import {createServer} from 'node:http';
 import {assertRehearsalConfig,runDevnetRehearsal} from './devnet-rehearsal.mjs';
 import {turnkeyPreflight} from './turnkey-preflight.mjs';
@@ -20,6 +21,7 @@ if(executionLifecycle.status!=='fixture-lifecycle-verified')throw Error('Synthet
 console.log(JSON.stringify(scopedIntent));
 if(scopedIntent.status!=='scoped-intent-evidence-verified')throw Error('Funded intent evidence self-check failed');
 // No POST/sign endpoint or mainnet execution. Fixed opt-in devnet settlement only.
+let fundedAirdropSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedBuybackSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedUnwrapSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedClaimSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
@@ -32,7 +34,7 @@ let preflight={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let status={component:'herd-signer',status:'rehearsing',network:'devnet',mainnetSigningEnabled:false,productionKeyLoaded:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement}));
+ res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 try{status=await runDevnetRehearsal();console.log(JSON.stringify(status))}catch{status={...status,status:'rehearsal-failed'};console.error(JSON.stringify(status));server.close(()=>{process.exitCode=1})}
@@ -49,7 +51,7 @@ if(status.signatureVerified&&process.env.HERD_DUAL_PROOF_MODE==='initiate'){dual
 // Independent read-only chain replay, never a production balance or signing path.
 async function historicalCheck(){historicalSettlement=await runHistoricalSettlementReplay();console.log(JSON.stringify(historicalSettlement))}
 // Do not compete with the funded test or read-only diagnostic for public RPC rate limits.
-if(process.env.HERD_BUYBACK_READONLY_DIAGNOSTIC!=='true'&&process.env.HERD_FUNDED_BUYBACK_MODE!=='signer')void historicalCheck();
+if(process.env.HERD_BUYBACK_READONLY_DIAGNOSTIC!=='true'&&process.env.HERD_FUNDED_BUYBACK_MODE!=='signer'&&process.env.HERD_FUNDED_AIRDROP_MODE!=='signer')void historicalCheck();
 const historyTimer=setInterval(()=>{if(historicalSettlement.status==='funded-devnet-replay-blocked')void historicalCheck()},300000);historyTimer.unref();
 
 if(process.env.HERD_FUNDED_DUAL_MODE==='signer'){fundedDualSettlement=await runFundedDualSigner({preflight:preflight});console.log(JSON.stringify(fundedDualSettlement));}
@@ -61,3 +63,5 @@ if(process.env.HERD_FUNDED_UNWRAP_MODE==='signer'){fundedUnwrapSettlement=await 
 if(process.env.HERD_FUNDED_BUYBACK_MODE==='signer'){fundedBuybackSettlement=await runFundedBuybackSigner({preflight:preflight});console.log(JSON.stringify(fundedBuybackSettlement));}
 
 if(process.env.HERD_BUYBACK_READONLY_DIAGNOSTIC==='true'){console.log(JSON.stringify(await diagnoseBuyback()));}
+
+if(process.env.HERD_FUNDED_AIRDROP_MODE==='signer'){fundedAirdropSettlement=await runFundedAirdropSigner({preflight:preflight});console.log(JSON.stringify(fundedAirdropSettlement));}
