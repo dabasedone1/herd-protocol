@@ -43,11 +43,13 @@ function opened(path){
 }
 // Only recover this specific completed but never-broadcast rehearsal. The first
 // journal is preserved. No recovery from a recorded/unknown broadcast.
-export async function proveExpiredBuybackAttempt({old,p,client,call}){
- check(old?.state==='reserved'&&old.activity==='01a29580-e5a8-794a-9cf4-1282b45290b4'&&old.signature===null&&old.fee===5000&&old.scope===JSON.stringify([p.a,p.r,p.s,p.t,p.org]));
+export const PRIOR_BUYBACK_ATTEMPTS=Object.freeze([{file:'funded-buyback-v1.sqlite',activity:'01a29580-e5a8-794a-9cf4-1282b45290b4',signature:'5byPuwfxwQ6bMEbNqrr5B8WAiyMebsJikHjzpq8oxWqRvCuuzveiokdrVpp3WPdMTQhFVm8wTDs6fTrVijE3WyFo'},{file:'funded-buyback-v2.sqlite',activity:'01a29583-b6b6-7002-be24-a00c27711b94',signature:'r1StRxjcgyvhDm4PtmmRzBrmNp9ca8uQFXJnvEQTEtczT6ecC9GajUPQb7syj6qaCK9TLyYRhvVst4LY3QEgamX'}]);
+export async function proveExpiredBuybackAttempt({old,p,client,call,expected=PRIOR_BUYBACK_ATTEMPTS[0]}){
+ check(PRIOR_BUYBACK_ATTEMPTS.includes(expected)&&old?.state==='reserved'&&old.activity===expected.activity&&old.signature===null&&old.fee===5000&&old.scope===JSON.stringify([p.a,p.r,p.s,p.t,p.org]));
  const prior=params(p,old.hash),{activity}=await client.getActivity({organizationId:p.org,activityId:old.activity});
  verifyActivity(activity,prior,{completed:true,activityId:old.activity});
  const signed=Transaction.from(Buffer.from(activity.result.signTransactionResult.signedTransaction,'hex')),sig=bs58.encode(signed.signature);
+ check(sig===expected.signature);
  check((await call('isBlockhashValid',[old.hash,{commitment:'finalized'}]))?.value===false);
  const statuses=await call('getSignatureStatuses',[[sig],{searchTransactionHistory:true}]);
  check(statuses?.value?.length===1&&statuses.value[0]===null&&await call('getTransaction',[sig,{encoding:'base64',commitment:'finalized',maxSupportedTransactionVersion:0}])===null);
@@ -55,7 +57,7 @@ export async function proveExpiredBuybackAttempt({old,p,client,call}){
 }
 async function readReview(review,pause){
  // Only retry a read-only verification, never signature requests or sends.
- try{return await review()}catch{await pause(1000);return await review()}
+ try{return await review()}catch(e){if(!/429|rate.limit|timeout|timed out|fetch failed/i.test(e?.message))throw e;await pause(5000);return await review()}
 }
 async function balanceAndFee(call,p,out){
  const [sender,fee]=await Promise.all([call('getBalance',[p.s,{commitment:'finalized'}]),call('getFeeForMessage',[p.tx.serializeMessage().toString('base64'),{commitment:'confirmed'}])]);
@@ -106,10 +108,7 @@ export async function runFundedBuybackSigner({env=process.env,preflight,clientFa
   check(preflight?.status==='turnkey-read-only-authenticated'&&preflight.authenticated&&preflight.nonRootVerified&&preflight.walletVerified&&preflight.policyInventoryRead&&env.RAILWAY_VOLUME_MOUNT_PATH===volumePath&&env.RAILWAY_VOLUME_ID&&lstatSync(volumePath).isDirectory());
   out.stage='genesis';check(await call('getGenesisHash')===GENESIS);
   out.stage='journal';
-  const scopePath=join(volumePath,'funded-buyback-v1.sqlite'),priorDb=opened(scopePath);
-  let expiredProof;
-  try{const old=priorDb.prepare('SELECT * FROM attempt WHERE id=1').get();out.stage='expired-prior-proof';expiredProof=await proveExpiredBuybackAttempt({old,p,client:clientFactory(env),call});}finally{priorDb.close()}
-  Object.assign(out,expiredProof);out.stage='recovery-journal';db=opened(join(volumePath,'funded-buyback-v2.sqlite'));
+  db=opened(join(volumePath,'funded-buyback-v3.sqlite'));
   const scope=JSON.stringify([p.a,p.r,p.s,p.t,p.org]),old=db.prepare('SELECT * FROM attempt WHERE id=1').get();
   if(old){
    check(old.scope===scope);out.duplicatePrevented=true;
@@ -117,6 +116,13 @@ export async function runFundedBuybackSigner({env=process.env,preflight,clientFa
    return await reconcile(call,db,params(p,old.hash),old.signature,old.fee,pause,out);
   }
   const client=clientFactory(env);
+  out.stage='expired-prior-proof';out.priorAttempts=[];
+  for(const expected of PRIOR_BUYBACK_ATTEMPTS){
+   const path=join(volumePath,expected.file),f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&(f.mode&0o077)===0);
+   const priorDb=new DatabaseSync(path,{readOnly:true});
+   try{out.priorAttempts.push(await proveExpiredBuybackAttempt({old:priorDb.prepare('SELECT * FROM attempt WHERE id=1').get(),p,client,call,expected}));}finally{priorDb.close()}
+   await pause(2500);
+  }
   out.stage='policy';await verifyBuybackPolicy(client,p,false);await readReview(review,pause);
   out.stage='funding-and-quote';const fresh=await call('getLatestBlockhash',[{commitment:'confirmed'}]);p=params(p,fresh.value.blockhash);
   const fee=await balanceAndFee(call,p,out);
@@ -133,12 +139,13 @@ export async function runFundedBuybackSigner({env=process.env,preflight,clientFa
   out.stage='verify-two-votes';verifyActivity(final,p,{completed:true,activityId});
   const signed=Transaction.from(Buffer.from(final.result.signTransactionResult.signedTransaction,'hex')),sig=bs58.encode(signed.signature),wire=signed.serialize().toString('base64');
   out.stage='signed-simulation';await freshAndSimulate(call,p,wire,true);
+  await pause(2500);
   out.stage='pre-broadcast-scope';await readReview(review,pause);
   out.stage='pre-broadcast-blockhash-and-simulation';await freshAndSimulate(call,p,wire,true);
   out.stage='pre-broadcast-window';check(clock()-p.start<WINDOW);
   out.stage='pre-broadcast-genesis';check(await call('getGenesisHash')===GENESIS);
   out.stage='pre-broadcast-durable-reservation';
-  const saved=db.prepare("UPDATE attempt SET signature=?,state='broadcast-unknown' WHERE id=1 AND activity=? AND state='reserved'").run(sig,activityId);check(saved.changes===1);
+  const saved=db.prepare("UPDATE attempt SET signature=?,state='broadcast-unknown' WHERE id=1 AND activity=? AND state='reserved'").run(sig,activityId);check(saved.changes===1||saved.changes===1n);
   out.stage='broadcast';out.broadcastAttempted=true;
   check(await call('sendTransaction',[wire,{encoding:'base64',skipPreflight:false,preflightCommitment:'confirmed',maxRetries:0}])===sig);out.transactionsSent=1;
   return await reconcile(call,db,p,sig,fee,pause,out);
