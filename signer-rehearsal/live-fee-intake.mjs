@@ -3,6 +3,7 @@
 import {Connection,PublicKey,Transaction} from '@solana/web3.js';
 import {DynamicBondingCurveClient,DYNAMIC_BONDING_CURVE_PROGRAM_ID,deriveDbcPoolAuthority,deriveDbcEventAuthority,deriveDbcTokenVaultAddress} from '@meteora-ag/dynamic-bonding-curve-sdk';
 import bs58 from 'bs58';
+import {readFinalizedHistory,verifyHistoryHead} from './finalized-history.mjs';
 import {draftScopedIntent} from './scoped-intent.mjs';
 import {SCOPE,USERS,GENESIS,WRAPPED,BASE,VAULT,AMOUNT} from './claim-route-scope.mjs';
 import {CLAIM_SIGNATURE,CLAIM_SLOT} from './unwrap-route-scope.mjs';
@@ -74,16 +75,13 @@ async function verifyScope(conn){
  const b=c.poolFees.baseFee;
  check(String(c.feeClaimer)===SCOPE.execution&&String(c.quoteMint)===WSOL&&String(p.config)===SCOPE.config&&String(p.baseMint)===SCOPE.mint&&String(p.quoteVault)===VAULT&&String(p.baseVault)===BASE_VAULT&&p.isMigrated===0&&c.creatorTradingFeePercentage===0&&c.quoteTokenFlag===0&&c.partnerPermanentLockedLiquidityPercentage===100&&c.collectFeeMode===0&&String(b.cliffFeeNumerator)==='33000000'&&b.baseFeeMode===0&&String(b.firstFactor)==='0'&&String(b.secondFactor)==='0'&&String(b.thirdFactor)==='0'&&c.poolFees.dynamicFee.initialized===0,'fee authority or configuration mismatch');
 }
-// Fully bounded window since the known devnet campaign anchor. If history
-// exceeds the cap, don't silently skip receipts; pagination must be added.
+// Cursor-paginated bounded window since the known devnet campaign anchor.
+// Fail closed if the anchor cannot be covered within the RPC budget.
 export async function scanLiveFeeReceipts(conn=new Connection('https://api.devnet.solana.com',{commitment:'finalized',disableRetryOnRateLimit:true})){
  await verifyScope(conn);
- const h=await conn.getSignaturesForAddress(new PublicKey(WRAPPED),{limit:40},'finalized');
- check(Array.isArray(h)&&h.length<=40&&h.every((r,i)=>sig(r.signature)&&nat(r.slot)&&r.confirmationStatus==='finalized'&&(i===0||r.slot<=h[i-1].slot))&&new Set(h.map(r=>r.signature)).size===h.length,'invalid history window');
- const anchor=h.findIndex(r=>r.signature===CLAIM_SIGNATURE&&r.slot===CLAIM_SLOT);
- check(anchor>=0&&anchor<20,'anchor not covered; pagination required');
- const window=h.slice(0,anchor+1).reverse();
- check(window.every((r,i)=>i===0||r.slot>window[i-1].slot),'ambiguous same-slot ordering');
+ const address=new PublicKey(WRAPPED);
+ const history=await readFinalizedHistory(conn,address,{anchor:{signature:CLAIM_SIGNATURE,slot:CLAIM_SLOT}});
+ const window=history.rows.slice().reverse();
  const pairs=[];let pending=null,unpaired=0;
  for(const row of window){
   const r=await conn.getTransaction(row.signature,{commitment:'finalized',maxSupportedTransactionVersion:0});
@@ -98,7 +96,8 @@ export async function scanLiveFeeReceipts(conn=new Connection('https://api.devne
  const statuses=await conn.getSignatureStatuses(pairs.flatMap(p=>[p.claim,p.unwrap]),{searchTransactionHistory:true});
  const expected=pairs.flatMap(p=>[p.claimSlot,p.unwrapSlot]);
  check(statuses?.value?.length===expected.length&&statuses.value.every((s,i)=>s?.confirmationStatus==='finalized'&&s.err===null&&s.slot===expected[i]),'finalized status check failed');
- return {pairs,scannedReceipts:window.length,unpairedClaims:unpaired,scopeEntitlementCurrentVerified:true,independentProviderVerified:false};
+ await verifyHistoryHead(conn,address,history.head);
+ return {pairs,historyPages:history.pages,scannedReceipts:window.length,unpairedClaims:unpaired,scopeEntitlementCurrentVerified:true,independentProviderVerified:false};
 }
 export function liveFeeEvents(report){
  // The historical pair has ALREADY been credited; same ID and exact body
