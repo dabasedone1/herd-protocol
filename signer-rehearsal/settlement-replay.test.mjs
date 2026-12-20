@@ -1,0 +1,11 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fundedHistory,reconcileFundedHistory,persistHistoricalReplay,runHistoricalSettlementReplay} from './settlement-replay.mjs';
+const env={HERD_NETWORK:'devnet',HERD_ENABLE_TRANSACTIONS:'false'};
+test('wrong network/transaction mode blocks before RPC',async()=>{const r=await runHistoricalSettlementReplay({env:{...env,HERD_ENABLE_TRANSACTIONS:'true'},call:()=>{throw Error('unexpected RPC')}});assert.equal(r.status,'funded-devnet-replay-blocked');assert.equal(r.transactionsSent,0)});
+test('wrong genesis only reads genesis, never sends',async()=>{const trace=[];const r=await runHistoricalSettlementReplay({env,call:async m=>{trace.push(m);return 'wrong'}});assert.equal(r.status,'funded-devnet-replay-blocked');assert.deepEqual(trace,['getGenesisHash'])});
+test('missing finality and partial histories cannot reconcile',async()=>{assert.throws(()=>reconcileFundedHistory([],[]));const trace=[];const r=await runHistoricalSettlementReplay({env,call:async m=>{trace.push(m);return m==='getGenesisHash'?'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG':{value:[]}}});assert.equal(r.status,'funded-devnet-replay-blocked');assert.deepEqual(trace,['getGenesisHash','getSignatureStatuses'])});
+test('historical receipt persistence idempotent across reopen and rejects changed evidence',t=>{const d=mkdtempSync(join(tmpdir(),'herd-history-'));t.after(()=>rmSync(d,{recursive:true,force:true}));const path=join(d,'history.sqlite'),r={entries:fundedHistory.map(([route,signature],i)=>({route,signature,slot:i})),summary:{productionSpendableLamports:'0',transactionsSent:0}};assert.equal(persistHistoricalReplay(path,r).duplicateCreditsPrevented,false);assert.equal(persistHistoricalReplay(path,r).duplicateCreditsPrevented,true);assert.throws(()=>persistHistoricalReplay(path,{...r,entries:r.entries.map(x=>({...x,slot:999}))}),/Conflicting/);assert.throws(()=>persistHistoricalReplay(path,{...r,entries:[]}),/scope/);assert.equal(persistHistoricalReplay(path,r).transactionsSent,0)});
