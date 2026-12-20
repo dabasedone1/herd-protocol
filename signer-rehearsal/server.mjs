@@ -13,6 +13,7 @@ import {runFundedClaimSigner} from './funded-claim-settlement.mjs';
 import {runFundedDualSigner} from './funded-dual-settlement.mjs';
 import {runExecutionLifecycleReadiness} from './execution-readiness.mjs';
 import {runHistoricalSettlementReplay} from './settlement-replay.mjs';
+import {runProductionSettlementShadow} from './production-settlement-shadow.mjs';
 import {runScopedIntentReadiness} from './scoped-intent-evidence.mjs';
 assertRehearsalConfig(process.env);
 const scopedIntent=runScopedIntentReadiness();
@@ -28,6 +29,7 @@ let fundedBuybackSettlement={status:'disabled',mainnetSigningEnabled:false,trans
 let fundedUnwrapSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedClaimSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedDualSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
+let productionSettlementShadow={status:'pending',mainnetReady:false,transactionsSent:0};
 let historicalSettlement={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let dualProof={status:'disabled',transactionsSent:0,mainnetSigningEnabled:false};
 let settlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
@@ -36,7 +38,7 @@ let preflight={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let status={component:'herd-signer',status:'rehearsing',network:'devnet',mainnetSigningEnabled:false,productionKeyLoaded:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement,fundedRewardSettlement}));
+ res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,productionSettlementShadow,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement,fundedRewardSettlement}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 try{status=await runDevnetRehearsal();console.log(JSON.stringify(status))}catch{status={...status,status:'rehearsal-failed'};console.error(JSON.stringify(status));server.close(()=>{process.exitCode=1})}
@@ -69,3 +71,13 @@ if(process.env.HERD_BUYBACK_READONLY_DIAGNOSTIC==='true'){console.log(JSON.strin
 if(process.env.HERD_FUNDED_AIRDROP_MODE==='signer'){fundedAirdropSettlement=await runFundedAirdropSigner({preflight:preflight});console.log(JSON.stringify(fundedAirdropSettlement));}
 
 if(process.env.HERD_FUNDED_REWARD_MODE==='signer'){fundedRewardSettlement=await runFundedRewardSigner({preflight:preflight});console.log(JSON.stringify(fundedRewardSettlement));}
+
+// Do not run a shadow accounting poll during an opt-in funded rehearsal.
+const shadowDisabled=Object.entries(process.env).some(([k,v])=>k.startsWith('HERD_FUNDED_')&&k.endsWith('_MODE')&&v==='signer')||process.env.HERD_BUYBACK_READONLY_DIAGNOSTIC==='true'||process.env.HERD_DEVNET_SETTLEMENT==='true';
+async function shadowTick(){
+ productionSettlementShadow=await runProductionSettlementShadow();
+ console.log(JSON.stringify(productionSettlementShadow));
+ const delay=productionSettlementShadow.status==='funded-shadow-ledger-reconciled'?Math.max(1000,productionSettlementShadow.nextBoundary-Date.now()+1000):120000;
+ setTimeout(()=>void shadowTick(),delay).unref();
+}
+if(!shadowDisabled)setTimeout(()=>void shadowTick(),30000).unref();
