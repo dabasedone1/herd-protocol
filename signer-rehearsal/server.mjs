@@ -4,6 +4,7 @@ import {turnkeyPreflight} from './turnkey-preflight.mjs';
 import {policyProof} from './turnkey-policy-proof.mjs';
 import {settleDevnet} from './devnet-settlement.mjs';
 import {initiateDualProof} from './dual-proof.mjs';
+import {runFundedBuybackSigner} from './funded-buyback-settlement.mjs';
 import {runFundedUnwrapSigner} from './funded-unwrap-settlement.mjs';
 import {runFundedClaimSigner} from './funded-claim-settlement.mjs';
 import {runFundedDualSigner} from './funded-dual-settlement.mjs';
@@ -18,6 +19,7 @@ if(executionLifecycle.status!=='fixture-lifecycle-verified')throw Error('Synthet
 console.log(JSON.stringify(scopedIntent));
 if(scopedIntent.status!=='scoped-intent-evidence-verified')throw Error('Funded intent evidence self-check failed');
 // No POST/sign endpoint or mainnet execution. Fixed opt-in devnet settlement only.
+let fundedBuybackSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedUnwrapSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedClaimSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedDualSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
@@ -29,7 +31,7 @@ let preflight={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let status={component:'herd-signer',status:'rehearsing',network:'devnet',mainnetSigningEnabled:false,productionKeyLoaded:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement}));
+ res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 try{status=await runDevnetRehearsal();console.log(JSON.stringify(status))}catch{status={...status,status:'rehearsal-failed'};console.error(JSON.stringify(status));server.close(()=>{process.exitCode=1})}
@@ -53,3 +55,5 @@ if(process.env.HERD_FUNDED_DUAL_MODE==='signer'){fundedDualSettlement=await runF
 if(process.env.HERD_FUNDED_CLAIM_MODE==='signer'){fundedClaimSettlement=await runFundedClaimSigner({preflight:preflight});console.log(JSON.stringify(fundedClaimSettlement));}
 
 if(process.env.HERD_FUNDED_UNWRAP_MODE==='signer'){fundedUnwrapSettlement=await runFundedUnwrapSigner({preflight:preflight});console.log(JSON.stringify(fundedUnwrapSettlement));}
+
+if(process.env.HERD_FUNDED_BUYBACK_MODE==='signer'){fundedBuybackSettlement=await runFundedBuybackSigner({preflight:preflight});console.log(JSON.stringify(fundedBuybackSettlement));}
