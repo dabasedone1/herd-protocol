@@ -4,6 +4,7 @@ import {turnkeyPreflight} from './turnkey-preflight.mjs';
 import {policyProof} from './turnkey-policy-proof.mjs';
 import {settleDevnet} from './devnet-settlement.mjs';
 import {initiateDualProof} from './dual-proof.mjs';
+import {diagnoseBuyback} from './buyback-readonly-diagnostic.mjs';
 import {runFundedBuybackSigner} from './funded-buyback-settlement.mjs';
 import {runFundedUnwrapSigner} from './funded-unwrap-settlement.mjs';
 import {runFundedClaimSigner} from './funded-claim-settlement.mjs';
@@ -47,7 +48,8 @@ if(status.signatureVerified&&process.env.HERD_DUAL_PROOF_MODE==='initiate'){dual
 
 // Independent read-only chain replay, never a production balance or signing path.
 async function historicalCheck(){historicalSettlement=await runHistoricalSettlementReplay();console.log(JSON.stringify(historicalSettlement))}
-void historicalCheck();
+// Do not compete with the funded test or read-only diagnostic for public RPC rate limits.
+if(process.env.HERD_BUYBACK_READONLY_DIAGNOSTIC!=='true'&&process.env.HERD_FUNDED_BUYBACK_MODE!=='signer')void historicalCheck();
 const historyTimer=setInterval(()=>{if(historicalSettlement.status==='funded-devnet-replay-blocked')void historicalCheck()},300000);historyTimer.unref();
 
 if(process.env.HERD_FUNDED_DUAL_MODE==='signer'){fundedDualSettlement=await runFundedDualSigner({preflight:preflight});console.log(JSON.stringify(fundedDualSettlement));}
@@ -57,3 +59,5 @@ if(process.env.HERD_FUNDED_CLAIM_MODE==='signer'){fundedClaimSettlement=await ru
 if(process.env.HERD_FUNDED_UNWRAP_MODE==='signer'){fundedUnwrapSettlement=await runFundedUnwrapSigner({preflight:preflight});console.log(JSON.stringify(fundedUnwrapSettlement));}
 
 if(process.env.HERD_FUNDED_BUYBACK_MODE==='signer'){fundedBuybackSettlement=await runFundedBuybackSigner({preflight:preflight});console.log(JSON.stringify(fundedBuybackSettlement));}
+
+if(process.env.HERD_BUYBACK_READONLY_DIAGNOSTIC==='true'){console.log(JSON.stringify(await diagnoseBuyback()));}
