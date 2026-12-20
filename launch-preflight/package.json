@@ -1,1 +1,1 @@
-{"name":"herd-launch-preflight","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"test":"node --test *.test.mjs","review":"node review.mjs"},"dependencies":{"@meteora-ag/dynamic-bonding-curve-sdk":"2.0.1","@solana/web3.js":"1.98.4"}}
+{"name":"herd-launch-preflight","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"test":"node --test *.test.mjs","review":"node review.mjs"},"dependencies":{"@meteora-ag/dynamic-bonding-curve-sdk":"2.0.1","@solana/web3.js":"1.98.4","bn.js":"5.2.5"}}
