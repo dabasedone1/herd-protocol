@@ -57,3 +57,37 @@ test('bounded finalized RPC receipt and uninterrupted address history; never aut
  for(const mutate of [(q,b)=>{if(q.method==='getGenesisHash')b.result='devnet'},(q,b)=>{if(q.method==='getSignatureStatuses')b.result.value[0].confirmationStatus='confirmed'},(q,b)=>{if(q.method==='getSignaturesForAddress')b.result.splice(1,0,{signature:b58(Buffer.alloc(64,9)),slot:100,err:null,confirmationStatus:'finalized'})},(q,b)=>{if(q.method==='getSignaturesForAddress')b.result.pop()}])assert.equal((await reviewReceiptViaRpc({...base,fetchImpl:makeRpc(mutate)})).status,'rpc-receipt-review-blocked');
  assert.equal((await reviewReceiptViaRpc({...base,transactionsEnabled:true,fetchImpl:()=>{throw Error('not called')}})).status,'rpc-receipt-review-blocked');
 });
+import {planOfflineBudgetRound} from './receipt-journal.mjs';
+test('15-minute round atomically assigns each receipt once, late evidence rolls to next round, separate campaign never mixes',async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'herd-budget-'));try{
+  const input=await receipts();const scope=input.scope.expected;
+  await recordOfflineReceiptPair({directory,input});
+  const plan=(boundary,asOf=boundary,s=scope)=>planOfflineBudgetRound({directory,scope:s,boundary,asOf,transactionsEnabled:false});
+  const before=plan(0);assert.equal(before.receiptCount,0);
+  const r=plan(900000);assert.equal(r.receiptCount,1);assert.equal(r.quoteFeeLamports,'1000');assert.equal(r.buybackAirdropBudgetLamports,'454');assert.equal(r.holderRewardBudgetLamports,'546');assert.equal(r.separateNetworkCostsLamports,'10000');assert.equal(r.newSpendableLamports,'0');assert.equal(r.eligibleRecipients,0);
+  assert.equal(plan(900000).roundStatus,'already-planned');
+  const other={...input,claim:structuredClone(input.claim),unwrap:structuredClone(input.unwrap)};
+  other.claim.transaction.signatures=[b58(Buffer.alloc(64,5))];other.unwrap.transaction.signatures=[b58(Buffer.alloc(64,6))];
+  await recordOfflineReceiptPair({directory,input:other});
+  assert.equal(plan(900000).receiptCount,1);assert.equal(plan(1800000).receiptCount,1);assert.equal(plan(2700000).receiptCount,0);
+  assert.equal(plan(900000,900000,{...scope,mint:Keypair.generate().publicKey}).receiptCount,0);
+  assert.throws(()=>plan(3600000,4500000),/retroactive/);
+  assert.throws(()=>planOfflineBudgetRound({directory,scope,boundary:3600000,asOf:3600000,transactionsEnabled:true}));
+  assert.throws(()=>plan(3600001));
+ }finally{await rm(directory,{recursive:true,force:true})}
+});
+import {simulateOfflineSettlementRound} from './receipt-journal.mjs';
+test('reviewed receipt allocation drives synthetic holder rewards and buyback/airdrop reservation, preserving remainder and replay safety',async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'herd-settlement-'));try{
+  const input=await receipts(),scope=input.scope.expected;await recordOfflineReceiptPair({directory,input});
+  planOfflineBudgetRound({directory,scope,boundary:900000,asOf:900000,transactionsEnabled:false});
+  const opts={directory,scope,boundary:900000,transactionsEnabled:false,activity:[{id:'fixture-buy',type:'buy',wallet:'fixture-holder',time:0,slot:1,order:0,amount:'1000',finalized:true}],candidates:[{wallet:'fixture-trader-a',cost:'200',tokenAmount:'100'},{wallet:'fixture-trader-b',cost:'200',tokenAmount:'100'},{wallet:'fixture-trader-c',cost:'200',tokenAmount:'100'}],rewardMin:'1',maxRewardBatch:20,maxAirdropBatch:20,airdropRoundCap:'454'};
+  const r=simulateOfflineSettlementRound(opts);assert.equal(r.rewardReservedLamports,'546');assert.equal(r.airdropReservedLamports,'400');assert.equal(r.unallocatedAirdropLamports,'54');assert.equal(r.syntheticAirdropRecipients,2);assert.equal(r.transactionsSent,0);assert.equal(r.eligibleRecipients,0);
+  assert.equal(simulateOfflineSettlementRound(opts).fixtureStatus,'already-planned');
+  assert.throws(()=>simulateOfflineSettlementRound({...opts,candidates:[]}),/Conflicting/);
+  assert.throws(()=>simulateOfflineSettlementRound({...opts,activity:[{...opts.activity[0],wallet:scope.execution.toBase58()}]}),/Only synthetic/);
+  planOfflineBudgetRound({directory,scope,boundary:1800000,asOf:1800000,transactionsEnabled:false});
+  const next=simulateOfflineSettlementRound({...opts,boundary:1800000,activity:[],candidates:opts.candidates});
+  assert.equal(next.rewardReservedLamports,'0');assert.equal(next.airdropReservedLamports,'0');assert.equal(next.unallocatedAirdropLamports,'54');
+ }finally{await rm(directory,{recursive:true,force:true})}
+});
