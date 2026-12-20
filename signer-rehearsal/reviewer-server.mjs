@@ -1,6 +1,7 @@
 import {createServer} from 'node:http';
 import {reviewerPreflight} from './reviewer-preflight.mjs';
 import {reviewDualProof} from './dual-proof.mjs';
+import {runFundedClaimReviewer} from './funded-claim-settlement.mjs';
 import {runFundedDualReviewer} from './funded-dual-settlement.mjs';
 import {runExecutionLifecycleReadiness} from './execution-readiness.mjs';
 import {runHistoricalSettlementReplay} from './settlement-replay.mjs';
@@ -10,13 +11,14 @@ const executionLifecycle=runExecutionLifecycleReadiness();
 console.log(JSON.stringify(executionLifecycle));
 if(executionLifecycle.status!=='fixture-lifecycle-verified')throw Error('Synthetic lifecycle self-check failed');
 if(scopedIntent.status!=='scoped-intent-evidence-verified')throw Error('intent fixture evidence failed');
+let fundedClaimSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedDualSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let historicalSettlement={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let dualProof={status:'disabled',transactionsSent:0,mainnetSigningEnabled:false};
 let state={component:'herd-reviewer',status:'pending',approvalEnabled:false,mainnetSigningEnabled:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...state,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement}));
+ res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...state,scopedIntent,dualProof,historicalSettlement,executionLifecycle,fundedDualSettlement,fundedClaimSettlement}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 let busy=false;
@@ -34,3 +36,5 @@ void historicalCheck();
 const historyTimer=setInterval(()=>{if(historicalSettlement.status==='funded-devnet-replay-blocked')void historicalCheck()},300000);historyTimer.unref();
 
 if(process.env.HERD_FUNDED_DUAL_MODE==='reviewer'){fundedDualSettlement=await runFundedDualReviewer({preflight:state});console.log(JSON.stringify(fundedDualSettlement));}
+
+if(process.env.HERD_FUNDED_CLAIM_MODE==='reviewer'){fundedClaimSettlement=await runFundedClaimReviewer({preflight:state});console.log(JSON.stringify(fundedClaimSettlement));}
