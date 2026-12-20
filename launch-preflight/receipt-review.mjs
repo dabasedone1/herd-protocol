@@ -3,6 +3,7 @@ import {previewPartnerClaim,splitNetNativeFee} from './claim-preview.mjs';
 
 const TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const SOL='So11111111111111111111111111111111111111112';
+const TOKEN22='TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 const ABC='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const must=(x,m)=>{if(!x)throw Error(m)};
 const amount=x=>{must((typeof x==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(x))||(typeof x==='number'&&Number.isSafeInteger(x)&&x>=0),'Invalid atomic amount');const n=BigInt(x);must(n<2n**64n,'Amount overflow');return n};
@@ -17,14 +18,20 @@ function envelope(receipt,owner){
  must(m.preBalances?.length===keys.length&&m.postBalances?.length===keys.length&&Array.isArray(m.preTokenBalances)&&Array.isArray(m.postTokenBalances)&&Array.isArray(m.innerInstructions)&&msg.instructions?.length===1,'Unsupported receipt envelope');
  const index=account=>{const i=keys.findIndex(k=>k.pubkey===account);must(i>=0,'Missing receipt account');return i};
  const delta=account=>{const i=index(account);return amount(m.postBalances[i])-amount(m.preBalances[i])};
- const tokenBalance=(rows,account,mint,tokenOwner)=>{const i=index(account),r=rows.filter(x=>x.accountIndex===i);must(r.length===1&&r[0].mint===mint&&r[0].owner===tokenOwner&&r[0].programId===TOKEN&&r[0].uiTokenAmount?.decimals===(mint===SOL?9:6),'Unexpected token balance');return amount(r[0].uiTokenAmount.amount)};
+ const tokenBalance=(rows,account,mint,tokenOwner,tokenProgram=TOKEN,decimals=mint===SOL?9:6)=>{const i=index(account),r=rows.filter(x=>x.accountIndex===i);must(r.length===1&&r[0].mint===mint&&r[0].owner===tokenOwner&&r[0].programId===tokenProgram&&r[0].uiTokenAmount?.decimals===decimals,'Unexpected token balance');return amount(r[0].uiTokenAmount.amount)};
  return {t,m,msg,keys,index,delta,tokenBalance,fee:amount(m.fee),signature:t.signatures[0]};
 }
 // Strict offline receipt reconciliation. RPC provenance, finalized status and
 // continuity between claim and unwrap are independent requirements.
 export async function reviewClaimAndUnwrap({claim,unwrap,scope,maxFeeLamports}){
  const preview=await previewPartnerClaim(scope);
- const a=preview.instruction.accounts.map(x=>x.address),owner=pub(scope.expected.execution),program=preview.instruction.programId;
+ return reconcileScopedReceipts({claim,unwrap,preview,execution:scope.expected.execution,maxFeeLamports});
+}
+// Common offline evidence parser. Callers must first validate route-specific
+// scope, authority & instruction layout; this function never promotes funds.
+export function reconcileScopedReceipts({claim,unwrap,preview,execution,maxFeeLamports,nft}){
+ const a=preview.instruction.accounts.map(x=>x.address),owner=pub(execution),program=preview.instruction.programId;
+ const damm=Boolean(nft);
  const receiver=a[4],vault=a[6],baseReceiver=a[3],baseVault=a[5],mint=a[7],authority=a[0];
  const c=envelope(claim,owner),u=envelope(unwrap,owner);
  const limit=amount(maxFeeLamports);
@@ -38,14 +45,18 @@ export async function reviewClaimAndUnwrap({claim,unwrap,scope,maxFeeLamports}){
  const fee=after-before;
  must(before===0n&&fee>0n&&fee===vBefore-vAfter&&fee<=amount(preview.maxQuoteLamports),'Wrapped fee balance mismatch');
  for(const [account,holder] of [[baseReceiver,owner],[baseVault,authority]])must(c.tokenBalance(c.m.preTokenBalances,account,mint,holder)===c.tokenBalance(c.m.postTokenBalances,account,mint,holder),'Unexpected base movement');
- must(c.m.preTokenBalances.length===4&&c.m.postTokenBalances.length===4,'Unexpected token accounts');
+ if(damm){
+  must(nft.account===a[9]&&c.tokenBalance(c.m.preTokenBalances,nft.account,nft.mint,owner,TOKEN22,0)===1n&&c.tokenBalance(c.m.postTokenBalances,nft.account,nft.mint,owner,TOKEN22,0)===1n,'Position NFT custody mismatch');
+ }
+ const tokenCount=damm?5:4;
+ must(c.m.preTokenBalances.length===tokenCount&&c.m.postTokenBalances.length===tokenCount,'Unexpected token accounts');
  must(c.m.innerInstructions.length===1&&c.m.innerInstructions[0].index===0,'Unexpected CPI groups');
  const cp=c.m.innerInstructions[0].instructions;
  must(cp?.length===2,'Unexpected claim CPI count');
  const tr=cp[0].parsed?.info,event=cp[1];
  must(cp[0].programId===TOKEN&&cp[0].parsed?.type==='transferChecked'&&tr.source===vault&&tr.destination===receiver&&tr.authority===authority&&tr.mint===SOL&&tr.tokenAmount?.decimals===9&&amount(tr.tokenAmount.amount)===fee,'Unexpected transfer');
  const ev=bytes(event.data);
- must(event.programId===program&&event.accounts?.length===1&&event.accounts[0]===a[12]&&ev.length===64&&ev.subarray(0,16).toString('hex')==='e445a52e51cb9a1d1a5375f05cca70fe','Unexpected claim event');
+ must(event.programId===program&&event.accounts?.length===1&&event.accounts[0]===a[damm?13:12]&&ev.length===(damm?128:64)&&ev.subarray(0,16).toString('hex')===(damm?'e445a52e51cb9a1dc6b6b734610c3138':'e445a52e51cb9a1d1a5375f05cca70fe'),'Unexpected claim event');
  for(const k of c.keys){const expected=k.pubkey===owner?-c.fee:k.pubkey===vault?-fee:k.pubkey===receiver?fee:0n;must(c.delta(k.pubkey)===expected,'Unexpected native claim movement')}
  const ri=c.index(receiver),rent=amount(c.m.preBalances[ri]);
  must(rent>0n&&amount(c.m.postBalances[ri])===rent+fee,'Wrapped rent mismatch');
@@ -54,5 +65,5 @@ export async function reviewClaimAndUnwrap({claim,unwrap,scope,maxFeeLamports}){
  must(close.programId===TOKEN&&close.parsed?.type==='closeAccount'&&info?.account===receiver&&info.destination===owner&&info.owner===owner&&u.m.innerInstructions.length===0,'Wrong unwrap instruction');
  must(u.m.preTokenBalances.length===1&&u.m.postTokenBalances.length===0&&u.tokenBalance(u.m.preTokenBalances,receiver,SOL,owner)===fee,'Unexpected unwrap token inventory');
  must(amount(u.m.preBalances[u.index(receiver)])===rent+fee&&amount(u.m.postBalances[u.index(receiver)])===0n&&u.delta(owner)===rent+fee-u.fee&&u.delta(TOKEN)===0n,'Native unwrap mismatch');
- return {status:'offline-receipts-reconciled',mainnetReady:false,transactionsSent:0,claimSignature:c.signature,unwrapSignature:u.signature,claimSlot:claim.slot,unwrapSlot:unwrap.slot,quoteFeeLamports:fee.toString(),excludedRentLamports:rent.toString(),networkFeesLamports:(c.fee+u.fee).toString(),proposedAllocation:splitNetNativeFee(fee.toString()),spendableNativeLamports:'0',rpcFinalityVerified:false,intervalContinuityVerified:false};
+ return {...(damm?{route:'damm',claimInstructionHasOnChainAmountCap:false}:{}),status:'offline-receipts-reconciled',mainnetReady:false,transactionsSent:0,claimSignature:c.signature,unwrapSignature:u.signature,claimSlot:claim.slot,unwrapSlot:unwrap.slot,quoteFeeLamports:fee.toString(),excludedRentLamports:rent.toString(),networkFeesLamports:(c.fee+u.fee).toString(),proposedAllocation:splitNetNativeFee(fee.toString()),spendableNativeLamports:'0',rpcFinalityVerified:false,intervalContinuityVerified:false};
 }

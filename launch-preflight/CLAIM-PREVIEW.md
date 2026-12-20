@@ -16,3 +16,5 @@ Not yet production-verified: on-chain receiver account inspection, wrapped SOL l
 `receipt-journal.mjs` stores reviewed offline pairs in a private SQLite database, atomically indexing each claim and unwrap signature globally. An exact replay returns an already-recorded result; conflicting evidence or reuse of either signature fails closed. The journal does not promote fixture or RPC evidence into spendable balances. Keep it separate from the eventual authenticated production accounting database.
 
 DAMM v2 receipt reconciliation, account lifecycle and rent funding, launch-specific policy, live settlement integration, independently verified account history, and actual end-to-end production settlement remain blockers. The offline receipt package is not the hosted worker's runtime.
+
+The shared receipt parser, provider adapter, and offline journal also support the pinned migrated DAMM v2 receipt layout via the sibling `damm-preflight` package and an explicit route. Install both packages to run all tests. Neither route authorizes production payout or grants a signer policy.

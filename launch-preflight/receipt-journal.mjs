@@ -17,8 +17,9 @@ function open(directory){
  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY,digest TEXT NOT NULL,summary TEXT NOT NULL); CREATE TABLE IF NOT EXISTS signatures(signature TEXT PRIMARY KEY,evidence_id TEXT NOT NULL REFERENCES evidence(id));');
  return db;
 }
-export async function recordOfflineReceiptPair({directory,input}){
- const review=await reviewClaimAndUnwrap(input);
+export async function recordOfflineReceiptPair({directory,input,route='dbc'}){
+ check(['dbc','damm'].includes(route),'Unsupported offline receipt route');
+ const review=route==='dbc'?await reviewClaimAndUnwrap(input):(await import('../damm-preflight/migrated-receipt.mjs')).reviewMigratedClaimAndUnwrap(input);
  // JSON-RPC receipt objects contain only JSON values. Hash both raw receipts and
  // the reviewed allocation to detect any changed evidence on replay.
  const id=review.claimSignature,hash=digest({claim:input.claim,unwrap:input.unwrap,review});

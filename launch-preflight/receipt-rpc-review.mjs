@@ -5,10 +5,10 @@ const check=x=>{if(!x)throw Error('Read-only receipt review blocked')};
 const sig=x=>typeof x==='string'&&/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(x);
 // Bounded provider-reported finality and address history. This does not establish
 // independent account entitlement, a complete historical fee ledger or signing rights.
-export async function reviewReceiptViaRpc({url,claimSignature,unwrapSignature,scope,maxFeeLamports,transactionsEnabled,fetchImpl=fetch}){
+export async function reviewReceiptViaRpc({url,claimSignature,unwrapSignature,scope,maxFeeLamports,transactionsEnabled,route='dbc',fetchImpl=fetch}){
  const blocked={status:'rpc-receipt-review-blocked',mainnetReady:false,transactionsSent:0,spendableNativeLamports:'0'};
  try{
-  check(transactionsEnabled===false&&sig(claimSignature)&&sig(unwrapSignature)&&claimSignature!==unwrapSignature);
+  check(['dbc','damm'].includes(route)&&transactionsEnabled===false&&sig(claimSignature)&&sig(unwrapSignature)&&claimSignature!==unwrapSignature);
   const u=new URL(url);
   check(u.protocol==='https:'&&u.hostname==='mainnet.helius-rpc.com'&&u.pathname==='/'&&!u.username&&!u.password&&!u.port&&!u.hash&&u.searchParams.get('api-key')&&[...u.searchParams.keys()].length===1);
   let id=0;
@@ -23,8 +23,10 @@ export async function reviewReceiptViaRpc({url,claimSignature,unwrapSignature,sc
   const txOptions={encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0};
   const claim=await call('getTransaction',[claimSignature,txOptions]),unwrap=await call('getTransaction',[unwrapSignature,txOptions]);
   check(claim?.slot===statuses.value[0].slot&&unwrap?.slot===statuses.value[1].slot&&claim.transaction.signatures[0]===claimSignature&&unwrap.transaction.signatures[0]===unwrapSignature);
-  const report=await reviewClaimAndUnwrap({claim,unwrap,scope,maxFeeLamports});
-  const preview=await previewPartnerClaim(scope);
+  const input={claim,unwrap,scope,maxFeeLamports};
+  const migrated=route==='damm'?await import('../damm-preflight/migrated-receipt.mjs'):null;
+  const report=migrated?migrated.reviewMigratedClaimAndUnwrap(input):await reviewClaimAndUnwrap(input);
+  const preview=migrated?migrated.migratedReceiptScope(scope):await previewPartnerClaim(scope);
   const history=await call('getSignaturesForAddress',[preview.recipientAta,{commitment:'finalized',limit:100,minContextSlot:unwrap.slot}]);
   check(Array.isArray(history)&&history.length<=100&&history.every((h,i)=>sig(h.signature)&&Number.isSafeInteger(h.slot)&&h.confirmationStatus==='finalized'&&(i===0||h.slot<=history[i-1].slot))&&new Set(history.map(h=>h.signature)).size===history.length);
   const interval=history.filter(h=>h.slot>=claim.slot&&h.slot<=unwrap.slot);

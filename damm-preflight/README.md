@@ -9,3 +9,10 @@ Before production: verify migration linkage, actual NFT entitlement and initial 
 Run: npm ci && npm test.
  
 Reference: https://docs.meteora.ag/core-products/damm-v2/what-is-damm-v2
+
+## Migrated receipt reconciliation
+`migrated-receipt.mjs` verifies an exact narrow DAMM v2 claim into the execution wallet's empty canonical WSOL ATA followed by a later unwrap. The shared DBC/DAMM receipt parser requires the position NFT to appear with the same execution owner, mint and one-token balance before and after the claim. It checks the pinned 15-account instruction, exact claim discriminator, expected transfer/event CPI, native and token deltas, rent exclusion and network fee bound. The estimated available fee is a conservative evidence-review limit, NOT an on-chain instruction cap.
+
+The common read-only Helius receipt adapter and private duplicate-protection journal now accept explicit `route: 'damm'` or `route: 'dbc'`. Both routes share one signature index in the same journal directory and cannot allocate a receipt twice. Fixture and provider-reported evidence remain nonspendable. The production deployment does not invoke this package; no real migrated receipt or independent ownership evidence has been validated.
+
+The DAMM and DBC preflight packages use each other's reviewed modules; install both pinned dependency trees before running their tests. A live migration may have a different supported receiving-account or NFT layout; this conservative parser must reject that until reviewed.
