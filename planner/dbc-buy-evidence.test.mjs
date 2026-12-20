@@ -340,3 +340,93 @@ test('live discovery validation captures and replays exact read-only queries, in
  const def=fixedDiscoveryValidationInput();assert.equal(def.sources[0].scope.pool,TESTNET.damm);
  assert.equal(def.sources[0].scope.mint,TESTNET.mint);assert.equal(def.sources[0].anchors.length,3);
 });
+
+test('durable snapshot-aligned holder cursor preserves observed purchase age across restart and debits oldest lots',async t=>{
+ const {initializeHolderCursor,refreshHolderCursor,readHolderCursor}=await import('./holder-cursor-journal.mjs');
+ const {mkdtemp,rm,readFile,writeFile}=await import('node:fs/promises'),{join}=await import('node:path'),{tmpdir}=await import('node:os');
+ const dir=await mkdtemp(join(tmpdir(),'herd-holder-cursor-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const ctx={network:'devnet',mode:'read-only',campaign:'fixture-holder-cursor'};
+ const buy=fixture({buyer:wallet,payer:wallet,existing:true});buy.tx.blockTime=10000;buy.time=10000000;
+ const other='X'.repeat(32),otherAccount='Y'.repeat(32),mint=s.mint,scope={...s,route:'dbc'},supplyAtomic='60000000';
+ const opening=[
+  {account:s.baseVault,owner:AUTH,atomicAmount:'50000000'},
+  {account:base,owner:wallet,atomicAmount:'10000000'},
+  {account:otherAccount,owner:other,atomicAmount:'0'}
+ ];
+ const afterBuy=[{...opening[0],atomicAmount:'30000000'},{...opening[1],atomicAmount:'30000000'},opening[2]];
+ const afterGift=[afterBuy[0],{...afterBuy[1],atomicAmount:'25000000'},{...opening[2],atomicAmount:'5000000'}];
+ const oldSignature='T'.repeat(64),giftSig='V'.repeat(64),names=[wallet,mint,base,otherAccount,TOKEN];
+ const rows=accounts=>accounts.filter(a=>names.includes(a.account)).map(a=>({accountIndex:names.indexOf(a.account),owner:a.owner,mint,programId:TOKEN,uiTokenAmount:{decimals:6,amount:a.atomicAmount}}));
+ const gift={signature:giftSig,slot:12,time:buy.time+1800000,order:0,status:'unclassified',tx:{slot:12,blockTime:(buy.time+1800000)/1000,transaction:{signatures:[giftSig],message:{accountKeys:names.map((pubkey,i)=>({pubkey,signer:i===0,writable:[0,2,3].includes(i)})),instructions:[parsed(TOKEN,'transferChecked',{source:base,destination:otherAccount,authority:wallet,mint,tokenAmount:{decimals:6,amount:'5000000'}})]}},meta:{err:null,fee:5000,innerInstructions:[],preBalances:[10000000,1,754475,754475,1],postBalances:[9995000,1,754475,754475,1],preTokenBalances:rows(afterBuy),postTokenBalances:rows(afterGift)}}};
+ const cfg={...ctx,mint,supplyAtomic,treasury:s.treasury,trackedOwners:[wallet,other],buyScopes:[scope],opening:{slot:5,asOf:buy.time-1000,accounts:opening},anchors:[mint,...opening.map(a=>a.account)].map(address=>({address,signature:oldSignature,slot:5})),limits:{pageSize:2,maxPages:6,maxReceipts:10}};
+ const adapter=(slot,at,accounts,receipts=[buy,gift],{missingIndex=false,invalidBlock=false,unfinalized=false}={})=>{
+  const calls=[];
+  const call=async(method,params)=>{
+   calls.push(method);
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return unfinalized?slot-1:12;
+   if(method==='getMultipleAccounts')return {context:{slot},value:params[0].map(k=>{
+    if(k===mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,supply:supplyAtomic,decimals:6,mintAuthority:null,freezeAuthority:null}}}};
+    const a=accounts.find(a=>a.account===k);
+    return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{mint,owner:a.owner,state:'initialized',tokenAmount:{amount:a.atomicAmount,decimals:6}}}}};
+   })};
+   if(method==='getSignaturesForAddress'){
+    const [key,opt]=params;assert.equal(opt.minContextSlot,slot);
+    const h=receipts.filter(r=>r.tx.transaction.message.accountKeys.some(k=>k.pubkey===key)&&!(missingIndex&&key===otherAccount&&r.signature===giftSig)).sort((a,b)=>b.slot-a.slot).map(r=>({signature:r.signature,slot:r.slot,confirmationStatus:'finalized',err:r.tx.meta.err}));
+    h.push({signature:oldSignature,slot:5,confirmationStatus:'finalized',err:null});
+    const from=opt.before?h.findIndex(x=>x.signature===opt.before)+1:0;return h.slice(from,from+opt.limit);
+   }
+   if(method==='getTransaction')return receipts.find(r=>r.signature===params[0])?.tx;
+   if(method==='getBlock'){
+    const found=receipts.filter(r=>r.slot===params[0]);if(found.length)return {blockTime:found[0].tx.blockTime,signatures:found.map(r=>r.signature)};
+    if(params[0]===slot)return invalidBlock?null:{blockTime:at/1000,signatures:[]};
+    throw Error('Unexpected block');
+   }
+   throw Error('Unexpected method '+method);
+  };
+  return {call,calls};
+ };
+ const run=async f=>refreshHolderCursor(dir,{...ctx,call:f.call});
+ const file=join(dir,'holder-cursor-readonly.json'),holder=(r,w=wallet)=>r.holders.find(h=>h.wallet===w);
+ const init=await initializeHolderCursor(dir,cfg);assert.equal(holder(init).unagedAtomic,'10000000');assert.equal(init.watermark,5);
+ const first=adapter(10,buy.time,afterBuy),r1=await run(first);
+ assert.equal(r1.watermark,10);assert.equal(r1.newObservedReceipts,1);assert.equal(first.calls.filter(x=>x==='getTransaction').length,1);
+ assert.equal(holder(r1).observedSelfFundedAtomic,'20000000');assert.equal(holder(r1).observedWeightTimes100,'0');
+ // A fresh slot with no trades matures the same observed purchase; the stored
+ // opening balance never gains purchase age, and no wall-clock input is used.
+ const mature=await run(adapter(11,buy.time+900000,afterBuy));
+ assert.equal(mature.newObservedReceipts,0);assert.equal(holder(mature).observedWeightTimes100,'2000000000');
+ assert.equal(holder(await readHolderCursor(dir,ctx)).lots[0].purchaseTime,buy.time);
+ assert.equal(holder(mature).eligibleWeight,'0');assert.equal(mature.spendableTokenAmount,'0');
+ const before=await readFile(file,'utf8');
+ const badTime=await run(adapter(11,buy.time+900000,afterBuy,[buy,gift],{invalidBlock:true}));
+ assert.equal(badTime.status,'blocked-review-required');assert.equal(badTime.reason,'missing-finalized-holder-time');assert.equal(await readFile(file,'utf8'),before);
+ const missing=await run(adapter(12,gift.time,afterGift,[buy,gift],{missingIndex:true}));
+ assert.equal(missing.status,'blocked-review-required');assert.equal(missing.reason,'missing-cross-anchor-evidence');assert.equal(await readFile(file,'utf8'),before);
+ const unknown=structuredClone(gift);unknown.tx.meta.postBalances[0]--;
+ const unsupported=await run(adapter(12,gift.time,afterGift,[buy,unknown]));
+ assert.equal(unsupported.reason,'unsupported-holder-affecting-receipt');assert.equal(await readFile(file,'utf8'),before);
+ await assert.rejects(run(adapter(12,gift.time,afterGift,[buy,gift],{unfinalized:true})),/Snapshot slot not finalized/);
+ assert.equal(await readFile(file,'utf8'),before);
+ // An interrupted read, stale writer lock or temporary file must not publish
+ // a new observation checkpoint. Manual fixture cleanup simulates review.
+ const timeout=adapter(12,gift.time,afterGift);
+ await assert.rejects(refreshHolderCursor(dir,{...ctx,call:async(method,params)=>{
+  if(method==='getTransaction')throw Error('fixture RPC timeout');
+  return timeout.call(method,params);
+ }}),/fixture RPC timeout/);
+ assert.equal(await readFile(file,'utf8'),before);
+ await writeFile(file+'.lock','',{mode:0o600});
+ await assert.rejects(run(adapter(12,gift.time,afterGift)),e=>e.code==='EEXIST');
+ assert.equal(await readFile(file,'utf8'),before);
+ await rm(file+'.lock');
+ await writeFile(file+'.tmp','incomplete',{mode:0o600});
+ await assert.rejects(run(adapter(12,gift.time,afterGift)),/Interrupted holder journal write/);
+ assert.equal(await readFile(file,'utf8'),before);
+ await rm(file+'.tmp');
+ await assert.rejects(readHolderCursor(dir,{...ctx,network:'mainnet-beta'}),/Devnet read-only/);
+ const r2=await run(adapter(12,gift.time,afterGift));
+ assert.equal(r2.watermark,12);assert.equal(r2.observedReceiptCount,2);assert.equal(holder(r2).observedSelfFundedAtomic,'15000000');assert.equal(holder(r2).unagedAtomic,'10000000');assert.equal(holder(r2).observedWeightTimes100,'1875000000');assert.equal(holder(r2,other).unagedAtomic,'5000000');assert.equal(holder(r2,other).observedWeightTimes100,'0');assert.equal(r2.transactionsSent,0);
+ const good=await readFile(file,'utf8');const replay=await run(adapter(12,gift.time,afterGift));assert.equal(replay.status,'unchanged');assert.equal(await readFile(file,'utf8'),good);
+ const bad=JSON.parse(good);bad.records[0].observations[0].moves[0].atomicAmount='1';await writeFile(file,JSON.stringify(bad));await assert.rejects(readHolderCursor(dir,ctx),/checksum/);
+});

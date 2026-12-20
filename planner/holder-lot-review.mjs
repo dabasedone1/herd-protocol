@@ -124,7 +124,7 @@ export function replayClassifiedHolderLots({network,mode,opening,closing,observa
  });
  return {network,mode,status:'observed-lots-consistent-not-eligibility',asOf,observedReceiptCount:seen.size,holders,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,spendableTokenAmount:'0',cursorCommitted:false,transactionsSent:0};
 }
-export function reviewHolderLotHistory({network,mode,mint,supplyAtomic,opening,openingSlot,receipts,genesis=false,trackedOwners,buyScopes,treasury,asOf}){
+export function reviewHolderLotHistory({network,mode,mint,supplyAtomic,opening,openingSlot,receipts,genesis=false,trackedOwners,buyScopes,treasury,asOf,includeObservations=false}){
  check(network==='devnet'&&['read-only','fixture-only'].includes(mode)&&addr(treasury)&&Array.isArray(trackedOwners)&&!trackedOwners.includes(treasury)&&Array.isArray(buyScopes)&&buyScopes.length>0&&buyScopes.length<=2&&buyScopes.every(s=>['dbc','damm'].includes(s.route)&&s.network===network&&s.mode==='read-only'&&s.mint===mint&&s.treasury===treasury&&s.decimals===6)&&new Set(buyScopes.map(s=>s.route)).size===buyScopes.length,'Invalid pinned holder review scope');
  const tracked=new Set(trackedOwners);
  const ledger=replayMintObservations({network,mode:'read-only',mint,supplyAtomic,opening,openingSlot,receipts,genesis});
@@ -134,7 +134,7 @@ export function reviewHolderLotHistory({network,mode,mint,supplyAtomic,opening,o
   const c=affected?classification({receipt:{...bySig.get(o.signature),status:'unclassified'},observation:o,scopes:buyScopes,treasury,mint,fixtureMode:mode==='fixture-only'}):{kind:'non-holder'};
   return {...o,classification:c};
  });
- return {...replayClassifiedHolderLots({network,mode,opening,closing:ledger.accounts,observations,trackedOwners,asOf}),classifiedHolderReceipts:observations.filter(o=>o.classification.kind!=='non-holder').length};
+ return {...replayClassifiedHolderLots({network,mode,opening,closing:ledger.accounts,observations,trackedOwners,asOf}),classifiedHolderReceipts:observations.filter(o=>o.classification.kind!=='non-holder').length,...(includeObservations?{classifiedObservations:observations}: {})};
 }
 export function auditFixedHolderLots(bundle){
  const {txs,digest}=inspectFixedBundle(bundle);
