@@ -260,3 +260,72 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const stored=await readFile(join(config.holderDir,'holder-cursor-readonly.json'),'utf8');
  assert.equal(stored.includes('preTokenBalances'),false);
 });
+
+test('historical endpoint proposal corroborates exact finalized anchors and captures/replays a fresh paired claim window without payments',async()=>{
+ const {proposePairedOpening,anchorFactsDigest}=await import('./paired-opening-evidence.mjs');
+ const {recordPairedValidation,replayPairedValidation}=await import('./validate-live-pair.mjs');
+ const {all,sr}=mixedFixture(),source=dbc.baseReceiver,recipient=a('V'),dest=a('W');
+ const accounts=[{account:source,owner:dbc.treasury,atomicAmount:'30000000'},{account:dbc.baseVault,owner:AUTH,atomicAmount:'100000000'},{account:damm.baseVault,owner:DAUTH,atomicAmount:'100000000'},{account:dest,owner:recipient,atomicAmount:'10000000'}];
+ const opts={network:'devnet',mode:'read-only',campaign:'historical-fixture',claimScopes:scopes,accounts,supplyAtomic:'240000000',trackedOwners:[recipient],knownTransactions:all.map(x=>x.tx),openingSlot:13,openingAsOf:13000,treasuryLamports:sr.closing.treasuryLamports};
+ const p=proposePairedOpening(opts);
+ assert.equal(p.mixed.opening.inventoryRaw,'30000000');assert.equal(p.holder.opening.accounts.length,4);assert.equal(p.mixed.anchors.length,10);assert.equal(p.holder.anchors.length,5);
+ assert.equal(p.rawReceiptSourceAuthenticated,false);assert.equal(p.transactionsSent,0);
+ assert.equal(p.mixed.anchors.find(x=>x.address===dbc.treasury).signature,all[3].signature);
+ assert.equal(p.holder.anchors.find(x=>x.address===source).signature,all[2].signature);
+ const display=structuredClone(all[0].tx);display.meta.preTokenBalances[0].uiTokenAmount.uiAmount=40;
+ assert.equal(anchorFactsDigest(display),anchorFactsDigest(all[0].tx));
+ display.meta.preTokenBalances[0].uiTokenAmount.amount='40000001';assert.notEqual(anchorFactsDigest(display),anchorFactsDigest(all[0].tx));
+ for(const change of [
+  x=>x.network='mainnet-beta',x=>x.treasuryLamports='1',x=>x.openingAsOf=12999,x=>x.knownTransactions.pop(),
+  x=>x.knownTransactions.push(x.knownTransactions[0]),x=>{x.accounts[0].atomicAmount='30000001';x.accounts[3].atomicAmount='9999999'}
+ ]){const x=structuredClone(opts);change(x);assert.throws(()=>proposePairedOpening(x))}
+ const next=claim(dbc,{slot:14,signature:'2'.repeat(64),claimed:100000});
+ next.tx.meta.preBalances[0]=Number(sr.closing.treasuryLamports);next.tx.meta.postBalances[0]=next.tx.meta.preBalances[0]+95000;
+ for(const rows of [next.tx.meta.preTokenBalances,next.tx.meta.postTokenBalances])rows[0].uiTokenAmount.amount='30000000';
+ const rows=[...all,next];
+ function mock({alterAnchor=false,wrongGenesis=false,missingBlock=false,badSnapshot=false}={}){
+  const calls=[];
+  const call=async(method,params)=>{
+   calls.push(method);
+   if(method==='getGenesisHash')return wrongGenesis?'wrong':TESTNET.genesis;
+   if(method==='getSlot')return 14;
+   if(method==='getTransaction'){
+    const refined=structuredClone(rows.find(x=>x.signature===params[0])?.tx);
+    if(alterAnchor&&params[0]===p.anchorProofs[0].signature)refined.meta.fee++;
+    return refined;
+   }
+   if(method==='getBlock'){
+    const r=rows.find(x=>x.slot===params[0]);assert(r);
+    return {blockTime:r.tx.blockTime,signatures:missingBlock&&params[0]===p.anchorProofs[0].slot?[]:[r.signature]};
+   }
+   if(method==='getMultipleAccounts'){
+    assert.equal(params[1].commitment,'finalized');
+    return {context:{slot:14},value:params[0].map(k=>{
+     if(k===dbc.treasury)return {owner:SYSTEM,executable:false,lamports:String(next.tx.meta.postBalances[0]+(badSnapshot?1:0)),data:['','base64'],space:0};
+     if(k===dbc.mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,decimals:6,supply:opts.supplyAtomic,mintAuthority:null,freezeAuthority:null}}}};
+     const a=accounts.find(x=>x.account===k);assert(a);
+     return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{state:'initialized',mint:dbc.mint,owner:a.owner,tokenAmount:{decimals:6,amount:a.atomicAmount}}}}};
+    })};
+   }
+   if(method==='getSignaturesForAddress'){
+    const [key,options]=params,found=rows.filter(r=>r.tx.transaction.message.accountKeys.some(k=>k.pubkey===key)).sort((a,b)=>b.slot-a.slot).map(r=>({signature:r.signature,slot:r.slot,err:null,confirmationStatus:'finalized'}));
+    const start=options.before?found.findIndex(r=>r.signature===options.before)+1:0;return found.slice(start,start+options.limit);
+   }
+   throw Error('Unexpected method');
+  };
+  return {call,calls};
+ }
+ const f=mock(),evidence=await recordPairedValidation(p,{call:f.call,clock:()=>14001}),r=evidence.summary;
+ assert.equal(r.status,'aligned-observations-not-eligibility');assert.equal(r.anchorReceiptsCorroborated,p.anchorProofs.length);assert.equal(r.mixedReceipts,1);assert.equal(r.holderReceipts,1);assert.equal(r.observedTotals.grossClaimLamports,'100000');assert.equal(r.observedInventoryAtomic,'30000000');assert.equal(r.observedSelfFundedAtomic,'0');assert.equal(r.transactionsSent,0);assert.equal(r.completeHistoryVerified,false);
+ assert.equal(f.calls.filter(x=>x==='getMultipleAccounts').length,1);
+ const replay=await replayPairedValidation(p,evidence);assert.equal(replay.replayedOperatorEvidence,true);assert.equal(replay.observedTotals.grossClaimLamports,'100000');
+ for(const options of [{alterAnchor:true},{wrongGenesis:true},{missingBlock:true}]){
+  const f=mock(options);await assert.rejects(recordPairedValidation(p,{call:f.call,clock:()=>14001}));assert.equal(f.calls.includes('getMultipleAccounts'),false);
+ }
+ const blocked=await recordPairedValidation(p,{call:mock({badSnapshot:true}).call,clock:()=>14001});
+ assert.equal(blocked.summary.status,'blocked-paired-observation');assert.equal(blocked.summary.transactionsSent,0);
+ const missing=structuredClone(p);missing.anchorProofs.pop();const notCalled=mock();await assert.rejects(recordPairedValidation(missing,{call:notCalled.call,clock:()=>14001}),/Missing anchor proofs/);assert.equal(notCalled.calls.length,0);
+ for(const change of [x=>x.reads.pop(),x=>x.reads.push(x.reads[0]),x=>x.reads[0].method='sendTransaction',x=>x.summary.transactionsSent=1,x=>x.openingFingerprint='0'.repeat(64),x=>x.ticks.pop()]){
+  const e=structuredClone(evidence);change(e);await assert.rejects(replayPairedValidation(p,e));
+ }
+});

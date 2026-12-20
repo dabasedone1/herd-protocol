@@ -11,3 +11,5 @@ Remaining implementation: finalized program-specific swap/claim decoding and com
 See [packet-round journal and delivery evidence](PACKET-ROUND.md) for the independent single-round fixture checks and historical native delivery-cost reconciliation.
 
 See [paired cursor and Site readiness review](ALIGNED-OBSERVATIONS.md) for the separate read-only observation/freshness checks.
+
+See [fixed opening and paired live validation](PAIRED-LIVE-VALIDATION.md) for the disposable read-only operator evidence command.

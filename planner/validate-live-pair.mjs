@@ -1,0 +1,93 @@
+// Disposable fixed-campaign read-only paired validation. No signing, sends,
+// persistent service writes, or automatic opening of a production journal.
+import {mkdtemp,rm,readFile,writeFile,lstat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {createHash} from 'node:crypto';
+import {TESTNET} from '../analytics.mjs';
+import {anchorFactsDigest,deriveFixedPairedOpening} from './paired-opening-evidence.mjs';
+import {initializeMixedCursor} from './mixed-cursor-journal.mjs';
+import {initializeHolderCursor} from './holder-cursor-journal.mjs';
+import {refreshAlignedObservations} from './aligned-observation-review.mjs';
+import {createDevnetReadRpc} from './read-only-rpc.mjs';
+const check=(ok,m)=>{if(!ok)throw Error(m)};
+const nat=x=>Number.isSafeInteger(x)&&x>=0;
+const MAX_BYTES=32*1024*1024,MAX_CALLS=1500,MAX_AGE=300000;
+const METHODS=new Set(['getGenesisHash','getSlot','getTransaction','getBlock','getMultipleAccounts','getSignaturesForAddress']);
+const blockArgs={commitment:'finalized',transactionDetails:'signatures',rewards:false,maxSupportedTransactionVersion:0};
+const fingerprint=p=>createHash('sha256').update(JSON.stringify(p)).digest('hex');
+// A proposal comes from a reviewed opening reference, not independent proof.
+// The CLI uses only deriveFixedPairedOpening and the fixed digest.
+export async function runPairedValidation(proposal,{call,clock}){
+ const {mixed,holder,anchorProofs}=structuredClone(proposal);
+ check(mixed?.network==='devnet'&&mixed.mode==='read-only'&&holder?.network==='devnet'&&holder.mode==='read-only'&&mixed.campaign===holder.campaign&&mixed.opening.slot===holder.opening.slot&&typeof call==='function'&&typeof clock==='function'&&Array.isArray(anchorProofs)&&anchorProofs.length>0&&anchorProofs.length<=40,'Invalid paired read-only proposal');
+ const union=new Map();for(const a of [...mixed.anchors,...holder.anchors]){
+  const old=union.get(a.address);check(!old||old.signature===a.signature&&old.slot===a.slot,'Historical anchor scope conflict');union.set(a.address,a);
+ }
+ const seen=new Set(),sigs=new Set();
+ // Before live RPC, require one exact proof for every proposed index.
+ for(const p of anchorProofs){
+  check(typeof p.signature==='string'&&!sigs.has(p.signature)&&nat(p.slot)&&p.slot<=mixed.opening.slot&&nat(p.time)&&p.time<=holder.opening.asOf&&/^[a-f0-9]{64}$/.test(p.digest)&&Array.isArray(p.addresses)&&p.addresses.length>0,'Malformed anchor proof');
+  sigs.add(p.signature);
+  for(const k of p.addresses){const a=union.get(k);check(a&&!seen.has(k)&&a.signature===p.signature&&a.slot===p.slot,'Unmatched anchor proof');seen.add(k)}
+ }
+ check(seen.size===union.size,'Missing anchor proofs');
+ const begin=clock();check(nat(begin),'Invalid validation clock');
+ const rpc=(method,params)=>{check(METHODS.has(method),'Read-only paired validation RPC method required');return call(method,params)};
+ const dir=await mkdtemp(join(tmpdir(),'herd-paired-validation-'));
+ try{
+  const mixedDir=join(dir,'mixed'),holderDir=join(dir,'holder');
+  await initializeMixedCursor(mixedDir,mixed);await initializeHolderCursor(holderDir,holder);
+  check(await rpc('getGenesisHash',[])===TESTNET.genesis,'Devnet genesis mismatch');
+  const finalized=await rpc('getSlot',[{commitment:'finalized'}]);check(nat(finalized)&&finalized>mixed.opening.slot,'No finalized slot after reviewed opening');
+  for(const p of anchorProofs){
+   const tx=await rpc('getTransaction',[p.signature,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);
+   check(tx?.slot===p.slot&&tx?.blockTime*1000===p.time&&tx?.transaction?.signatures?.[0]===p.signature&&anchorFactsDigest(tx)===p.digest&&p.addresses.every(k=>tx.transaction.message.accountKeys.some(a=>a.pubkey===k)),'Finalized anchor receipt differs from opening reference');
+   const block=await rpc('getBlock',[p.slot,blockArgs]);
+   check(block?.blockTime*1000===p.time&&Array.isArray(block.signatures)&&new Set(block.signatures).size===block.signatures.length&&block.signatures.includes(p.signature),'Missing finalized anchor block membership');
+  }
+  const common={network:'devnet',mode:'read-only',campaign:mixed.campaign};
+  const r=await refreshAlignedObservations({...common,mixedDir,holderDir,expectedSettlements:[],call:rpc});
+  const end=clock();check(nat(end)&&end>=begin&&end-begin<=MAX_AGE,'Paired validation expired');
+  if(r.status.startsWith('aligned-'))check(nat(r.asOf)&&r.asOf<=end&&end-r.asOf<=MAX_AGE&&r.watermark>=finalized,'Paired closing snapshot stale or regressed');
+  return {...r,anchorReceiptsCorroborated:anchorProofs.length,openingWatermark:mixed.opening.slot,openingSourceAuthenticated:false,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+ }finally{await rm(dir,{recursive:true,force:true})}
+}
+// Evidence transcript excludes original export and credentialed RPC URL.
+// Replaying must use the same externally supplied opening proposal.
+export async function recordPairedValidation(proposal,{call,clock=Date.now}){
+ const fixed=structuredClone(proposal),reads=[],ticks=[];let bytes=0;
+ const summary=await runPairedValidation(fixed,{clock:()=>{const x=clock();ticks.push(x);return x},call:async(method,params)=>{
+  check(reads.length<MAX_CALLS,'Paired evidence call limit');
+  const request=structuredClone(params),response=await call(method,params),row={method,params:request,result:structuredClone(response)};
+  bytes+=Buffer.byteLength(JSON.stringify(row));check(bytes<=MAX_BYTES-1048576,'Paired evidence size limit');reads.push(row);return response;
+ }});
+ return {schema:1,network:'devnet',openingFingerprint:fingerprint(fixed),reads,ticks,summary,transactionsSent:0};
+}
+export async function replayPairedValidation(proposal,bundle){
+ check(bundle?.schema===1&&bundle.network==='devnet'&&bundle.openingFingerprint===fingerprint(proposal)&&bundle.transactionsSent===0&&Array.isArray(bundle.reads)&&bundle.reads.length<=MAX_CALLS&&Array.isArray(bundle.ticks)&&bundle.ticks.length<=MAX_CALLS&&Buffer.byteLength(JSON.stringify(bundle))<=MAX_BYTES,'Invalid paired evidence bundle');
+ let r=0,t=0;
+ const summary=await runPairedValidation(proposal,{clock:()=>{check(t<bundle.ticks.length,'Missing paired clock');return bundle.ticks[t++]},call:async(method,params)=>{
+  const row=bundle.reads[r++];check(row?.method===method&&JSON.stringify(row.params)===JSON.stringify(params)&&Object.hasOwn(row,'result'),'Paired evidence query mismatch');return structuredClone(row.result);
+ }});
+ check(r===bundle.reads.length&&t===bundle.ticks.length&&JSON.stringify(summary)===JSON.stringify(bundle.summary),'Unconsumed or contradictory paired evidence');
+ return {...summary,replayedOperatorEvidence:true,rawReceiptSourceAuthenticated:false};
+}
+async function load(path){const s=await lstat(path);check(s.isFile()&&s.size<=MAX_BYTES,'Bounded regular evidence file required');return JSON.parse(await readFile(path,'utf8'))}
+async function main(){
+ const [mode,source,path,...extra]=process.argv.slice(2);
+ check(source&&extra.length===0&&['--check-opening','--record','--replay'].includes(mode)&&(mode==='--check-opening'?!path:!!path),'Usage: --check-opening PRIVATE_EXPORT or --record PRIVATE_EXPORT NEW_FILE or --replay PRIVATE_EXPORT EVIDENCE_FILE');
+ const proposal=deriveFixedPairedOpening(await load(source));
+ if(mode==='--check-opening'){console.log(JSON.stringify({status:proposal.status,network:'devnet',openingSlot:proposal.mixed.opening.slot,holderAccounts:proposal.holder.opening.accounts.length,mixedIndexes:proposal.mixed.anchors.length,holderIndexes:proposal.holder.anchors.length,anchorReceipts:proposal.anchorProofs.length,sourceDigest:proposal.sourceDigest,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,spendableLamports:'0',transactionsSent:0},null,2));return}
+ if(mode==='--replay'){console.log(JSON.stringify(await replayPairedValidation(proposal,await load(path)),null,2));return}
+ try{await lstat(path);throw Object.assign(Error('Evidence file exists'),{code:'EEXIST'})}catch(e){if(e.code!=='ENOENT')throw e}
+ const rpc=createDevnetReadRpc({url:process.env.HERD_DEVNET_RPC_URL||'https://api.devnet.solana.com',maxCalls:MAX_CALLS});
+ const evidence=await recordPairedValidation(proposal,{call:rpc}),encoded=JSON.stringify(evidence);
+ check(Buffer.byteLength(encoded)<=MAX_BYTES,'Paired evidence size limit');
+ await writeFile(path,encoded,{flag:'wx',mode:0o600});console.log(JSON.stringify(evidence.summary,null,2));
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main().catch(e=>{
+ const safe=/^Devnet RPC [A-Za-z]+ failed: [A-Za-z -]+; no retry performed$/.test(e.message)||['Finalized anchor receipt differs from opening reference','Missing finalized anchor block membership','Devnet genesis mismatch','No finalized slot after reviewed opening','History anchor missing: no cursor advance','Paired closing snapshot stale or regressed','Paired validation expired','Paired evidence call limit','Paired evidence size limit','Paired evidence query mismatch','Unconsumed or contradictory paired evidence','Unexpected fixed operator export digest'].includes(e.message);
+ console.error(e.code==='EEXIST'?'Evidence file exists; no overwrite':safe?e.message:'Paired validation failed: incomplete or unsupported evidence; no transaction sent.');process.exitCode=1;
+});
