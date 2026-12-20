@@ -1,0 +1,20 @@
+# Versioned fee allocations (devnet fixture only)
+
+The original gross tax assumption remains 330 basis points (3.30%), of which 66 bp are attributed to platform fees. Net collected revenue is apportioned in integer lamports across these 264 net basis points:
+
+| Allocation | Baseline v1 | Example v2 |
+| --- | ---: | ---: |
+| Airdrops | 120 | 60 |
+| Holder rewards | 140 | 140 |
+| Liquidity budget | 0 | 60 |
+| Reserve | 4 | 4 |
+
+The example is not an approved or live allocation. Only the airdrop/liquidity mix can change; rewards and reserve basis points, gross fee assumptions and other planner limits stay fixed. Integer rounding residuals go to reserve, and all collected fee lamports are conserved. The liquidity budget is accounting only: no account destination, liquidity provision, transfer, signing or execution is implemented.
+
+The fixture planner accepts an optional nextFeePolicy object: version, effectiveAt (aligned Unix milliseconds), airdrop, reward, liquidity, reserve. A proposal is stored atomically with a closing round, requires the next consecutive version, and must activate at or after the next interval start and after all prior scheduled versions. The closing interval uses its existing version. A future policy applies only to fee events in intervals starting at or after its activation boundary; pre-existing airdrop budgets, accrued reward balances and reservations are not reallocated. The input fingerprint includes the proposal: exact replays are idempotent; conflicting and retroactive changes fail closed. The boundary is simulated, not proof of live time or on-chain authorization.
+
+Planner state schema v2 introduces policy history and a separate liquidity budget. Existing v1 fixture files fail closed; use a new isolated fixture state directory. There is no migration of real balances. Do not use the analytics worker's directory.
+
+Security gates still required: authenticate and authorize policy changes, independently verify chain time and receipt completeness, reconcile actual balances and prior liabilities, approve an activation procedure and separately design/review any liquidity executor. No policy is changed on-chain or in Railway. No production access, keys or RPC calls are needed to run these tests.
+
+Run: `node --test runner.test.mjs planner/*.test.mjs`. All fee-policy and planner tests use synthetic fixtures.
