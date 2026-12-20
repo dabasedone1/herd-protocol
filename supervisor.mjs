@@ -20,7 +20,17 @@ if(process.env.HERD_NETWORK!=='devnet'||process.env.HERD_ENABLE_TRANSACTIONS!=='
  let ending=false;
  const stop=(code,reason)=>{if(ending)return;ending=true;log('supervisor','stopping',{code,reason});for(const p of [analytics,discovery])if(p&&p.exitCode===null&&p.signalCode===null)p.kill('SIGTERM');process.exitCode=code};
  for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>stop(0,signal));
- analytics.on('error',()=>stop(2,'analytics-spawn-error'));
- analytics.on('exit',(code,signal)=>{if(!args.length||code!==0)stop(code===0?2:code??2,signal?'analytics-signal':'analytics-exit')});
- if(discovery){discovery.on('error',()=>console.error('Read-only discovery child could not start; analytics remains independent'));discovery.on('exit',code=>{if(!ending&&code!==0)console.error('Read-only discovery child stopped; analytics remains independent; operator review required')})}
+ // A legacy analytics failure must stop that worker, not unrelated read-only
+ // discovery. Report degraded state explicitly; never enable transactions.
+ let analyticsStopped=false,discoveryStopped=!discovery,failed=false;
+ function childStopped(name,code){
+  if(ending)return;
+  if(name==='analytics')analyticsStopped=true;else discoveryStopped=true;
+  failed ||= code!==0;
+  log(name,'read-only-child-stopped',{code,analyticsStopped,discoveryStopped,degraded:true});
+  if(analyticsStopped&&discoveryStopped)stop(args.length&&!failed?0:2,'all-children-stopped');
+ }
+ analytics.on('error',()=>childStopped('analytics',2));
+ analytics.on('exit',(code)=>childStopped('analytics',code??2));
+ if(discovery){discovery.on('error',()=>childStopped('discovery',2));discovery.on('exit',code=>childStopped('discovery',code??2))}
 }
