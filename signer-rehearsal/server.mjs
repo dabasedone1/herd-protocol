@@ -3,19 +3,21 @@ import {assertRehearsalConfig,runDevnetRehearsal} from './devnet-rehearsal.mjs';
 import {turnkeyPreflight} from './turnkey-preflight.mjs';
 import {policyProof} from './turnkey-policy-proof.mjs';
 import {settleDevnet} from './devnet-settlement.mjs';
+import {initiateDualProof} from './dual-proof.mjs';
 import {runScopedIntentReadiness} from './scoped-intent-evidence.mjs';
 assertRehearsalConfig(process.env);
 const scopedIntent=runScopedIntentReadiness();
 console.log(JSON.stringify(scopedIntent));
 if(scopedIntent.status!=='scoped-intent-evidence-verified')throw Error('Funded intent evidence self-check failed');
 // No POST/sign endpoint or mainnet execution. Fixed opt-in devnet settlement only.
+let dualProof={status:'disabled',transactionsSent:0,mainnetSigningEnabled:false};
 let settlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let proof={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let preflight={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let status={component:'herd-signer',status:'rehearsing',network:'devnet',mainnetSigningEnabled:false,productionKeyLoaded:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent}));
+ res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 try{status=await runDevnetRehearsal();console.log(JSON.stringify(status))}catch{status={...status,status:'rehearsal-failed'};console.error(JSON.stringify(status));server.close(()=>{process.exitCode=1})}
@@ -26,3 +28,5 @@ if(status.signatureVerified){preflight=await Promise.race([turnkeyPreflight(),ne
 if(status.signatureVerified&&process.env.HERD_TURNKEY_POLICY_PROOF==='true'){proof=await policyProof({preflight});console.log(JSON.stringify(proof));}
 
 if(status.signatureVerified&&process.env.HERD_DEVNET_SETTLEMENT==='true'){settlement=await settleDevnet({preflight});console.log(JSON.stringify(settlement));}
+
+if(status.signatureVerified&&process.env.HERD_DUAL_PROOF_MODE==='initiate'){dualProof=await initiateDualProof({preflight});console.log(JSON.stringify(dualProof));}
