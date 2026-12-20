@@ -1,0 +1,30 @@
+// Read-only exact route policy draft for isolated funded devnet test.
+// No policy mutation, root signing, transfer or production permission.
+import fs from 'node:fs';
+import {Connection,PublicKey} from '@solana/web3.js';
+import {DynamicBondingCurveClient,DYNAMIC_BONDING_CURVE_PROGRAM_ID} from '@meteora-ag/dynamic-bonding-curve-sdk';
+import BN from 'bn.js';
+import {draftScopedIntent} from '../signer-rehearsal/scoped-intent.mjs';
+import {reviewDbcConfig} from './review.mjs';
+const check=(ok,m)=>{if(!ok)throw Error(m)};
+const c=new Connection('https://api.devnet.solana.com',{commitment:'finalized',disableRetryOnRateLimit:true});
+const s=JSON.parse(fs.readFileSync('/tmp/herd-devnet-isolated/turnkey-pool-v1/public-scope.json','utf8'));
+check(s.network==='devnet'&&await c.getGenesisHash()==='EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG','Wrong network');
+const configKey=new PublicKey(s.config),poolKey=new PublicKey(s.pool);
+const [ca,pa]=await Promise.all([c.getAccountInfo(configKey,'finalized'),c.getAccountInfo(poolKey,'finalized')]);
+check(ca?.owner.equals(DYNAMIC_BONDING_CURVE_PROGRAM_ID)&&pa?.owner.equals(DYNAMIC_BONDING_CURVE_PROGRAM_ID),'Wrong pool owner');
+const sdk=new DynamicBondingCurveClient(c,'finalized'),config=sdk.program.coder.accounts.decode('poolConfig',ca.data),raw=sdk.program.coder.accounts.decode('virtualPool',pa.data),pool=raw.poolState??raw;
+check(reviewDbcConfig({config,pool,expected:s}).status==='dbc-read-only-configuration-matches'&&pool.partnerQuoteFee.toString()==='6600000'&&pool.partnerBaseFee.toString()==='0','Invalid observed fee or pool');
+const rent=await c.getMinimumBalanceForRentExemption(165,'finalized');
+const fees=3_000_000,swapBudget=fees-rent-30000;
+check(Number.isSafeInteger(rent)&&swapBudget>0,'Insufficient airdrop allocation for account rent');
+const quote=sdk.pool.swapQuote({virtualPool:raw,config,swapBaseForQuote:false,amountIn:new BN(swapBudget),slippageBps:100,hasReferral:false,currentPoint:new BN(await c.getSlot('finalized'))});
+check(quote.minimumAmountOut.gte(new BN('10000000')),'Token amount insufficient');
+const {blockhash}=await c.getLatestBlockhash('finalized');
+const scope={network:'devnet',execution:s.execution,treasury:s.treasury,mint:s.mint,config:s.config,dbcPool:s.pool};
+const approvalUsers=['1a297b6f-bd15-44b1-86cb-f0ab71ce5061','97ae736c-9492-40ee-aecf-ad3a7c143206'];
+const params={'dbc-claim':{maxQuoteLamports:'6600000'},unwrap:{},'dbc-buyback':{inputLamports:String(swapBudget),minimumTokenAtomic:quote.minimumAmountOut.toString(),maxRentLamports:String(rent)},airdrop:{recipient:s.recipient,tokenAtomic:'10000000',createRecipientAta:true,maxRentLamports:String(rent)},reward:{recipients:[{wallet:s.buyer,lamports:'3595000'}]}};
+const routes=Object.fromEntries(Object.entries(params).map(([route,params])=>{const d=draftScopedIntent({scope,route,params,blockhash,quotedFeeLamports:'5000',maxFeeLamports:'10000',maxDebitLamports:'4000000',maxTokenDebitAtomic:'10000000',approvalUsers,transactionsEnabled:false});return [route,{params,maximumNativeDebitLamports:d.maximumNativeDebitLamports,policy:d.policy,policySha256:d.policySha256}]}));
+const report={status:'devnet-scoped-policy-drafts-only',scope,approvalUsers,sourceBuyerSignature:s.buyerSignature,buyerSlot:s.buyerSlot,buyerBlockTime:s.buyerBlockTime,airdropAllocationLamports:'3000000',rewardAllocationLamports:'3600000',reserveForDeliveryRentLamports:String(rent),routes,requiresFreshPoolAndQuoteReview:true,rootApprovalRequired:true,mainnetReady:false,transactionsSent:0};
+fs.writeFileSync('/tmp/herd-devnet-isolated/turnkey-pool-v1/public-route-plan.json',JSON.stringify(report,null,2),{mode:0o600});
+console.log(JSON.stringify({status:report.status,scope,airdropAllocationLamports:report.airdropAllocationLamports,rewardAllocationLamports:report.rewardAllocationLamports,rent,routeParams:params,policySizes:Object.fromEntries(Object.entries(routes).map(([k,v])=>[k,v.policy.condition.length])),rootApprovalRequired:true,transactionsSent:0}));
