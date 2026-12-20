@@ -185,3 +185,40 @@ test('raw purchase and synthetic reverse sale replay exact holder lots; live obs
   assert.throws(()=>reviewHolderLotHistory({...input,mode:'read-only'}),/Unclassified holder-affecting/);
  }
 });
+
+test('scoped raw discovery collects only self-funded buys; exclusions and unknown history fail closed',async()=>{
+ const {scanDevnetTraderWindow,DAY}=await import('./trader-discovery.mjs');
+ const asOf=120*DAY,scope={...s,route:'dbc'},a=anchors.slice(0,3);
+ function stamp(r,signature,slot,time=asOf){
+  r.signature=signature;r.slot=slot;r.time=time;r.tx.slot=slot;r.tx.blockTime=time/1000;r.tx.transaction.signatures[0]=signature;return r;
+ }
+ const self=stamp(fixture({buyer:wallet,payer:wallet}),'M'.repeat(64),6);
+ const sponsorBuy=stamp(fixture(),'N'.repeat(64),7);
+ const treasury=stamp(fixture({buyer:s.treasury,payer:s.treasury,existing:true}),'P'.repeat(64),8);
+ const expired=stamp(fixture({buyer:wallet,payer:wallet}),'Q'.repeat(64),9,asOf-90*DAY-1000);
+ const failed=stamp(fixture({buyer:wallet,payer:wallet}),'R'.repeat(64),10);failed.tx.meta.err={InstructionError:[0,'Failed']};
+ const selected=[self,sponsorBuy,treasury,expired,failed];
+ const run=(source,extra={})=>scanDevnetTraderWindow({scope,anchors:a,priorWatermark:5,asOf,call:source.call,pageSize:2,maxPages:5,maxReceipts:10,...extra});
+ const r=await run(mockHistory(selected));
+ assert.equal(r.status,'observed-not-committed');assert.deepEqual(r.observations.map(x=>x.signature),[self.signature]);
+ assert.deepEqual(r.ignored,{failed:1,sponsored:1,treasury:1,expired:1});assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
+ const bad=stamp(fixture({buyer:wallet,payer:wallet}),'S'.repeat(64),11);swap(bad).data='1';
+ for(const source of [mockHistory([...selected,bad]),mockHistory([self],{omitAddress:s.baseVault})]){
+  const rejected=await run(source);assert.equal(rejected.status,'blocked-unclassified');assert.deepEqual(rejected.observations,[]);assert.deepEqual(rejected.candidateAnchors,[]);
+ }
+ await assert.rejects(run(mockHistory([self]),{anchors:a.slice(1)}),/checkpoints/);
+ await assert.rejects(run(mockHistory([self]),{scope:{...scope,network:'mainnet'}}),/devnet/);
+ const {mkdtempSync,rmSync}=await import('node:fs'),{join}=await import('node:path'),{tmpdir}=await import('node:os');
+ const {initializeDiscoveryIndex,refreshDevnetDiscovery,readDiscoveryRanking,previewDiscoveryFixtureBatch}=await import('./discovery-index.mjs');
+ const dir=mkdtempSync(join(tmpdir(),'herd-raw-index-')),path=join(dir,'db'),config={network:'devnet',mode:'read-only',sources:[{id:'pool1',watermark:5,scope,anchors:a}]};
+ try{
+  initializeDiscoveryIndex(path,config);
+  await assert.rejects(refreshDevnetDiscovery(path,config,'pool1',{asOf,call:async(method)=>{if(method==='getGenesisHash')return TESTNET.genesis;throw Error('fixture RPC timeout')}}),/fixture RPC timeout/);
+  assert.equal(readDiscoveryRanking(path,config,{asOf}).checkpoints[0].watermark,5);
+  const denied=await refreshDevnetDiscovery(path,config,'pool1',{asOf,call:mockHistory([self,bad]).call});
+  assert.equal(denied.status,'blocked-unclassified');assert.equal(readDiscoveryRanking(path,config,{asOf}).checkpoints[0].watermark,5);
+  const stored=await refreshDevnetDiscovery(path,config,'pool1',{asOf,call:mockHistory(selected).call});
+  assert.equal(stored.index.inserted,1);const ranked=readDiscoveryRanking(path,config,{asOf});assert.equal(ranked.queue[0].wallet,wallet);assert.equal(ranked.queue.length,1);assert.equal(ranked.eligibleRecipients,0);assert.equal(ranked.checkpoints[0].watermark,11);
+  await assert.rejects(previewDiscoveryFixtureBatch(path,config,{asOf,screening:new Map(),minBalanceLamports:0n}),/Fixture/);
+ }finally{rmSync(dir,{recursive:true,force:true})}
+});
