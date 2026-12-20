@@ -61,3 +61,17 @@ level; mixed scanning was tested with mocks. A live history adapter/coverage
 review, complete sell/transfer/airdrop classification, authenticated
 snapshots, durable mixed cursor/settlement and external security review
 are still required before any production payment use.
+
+## Post-migration buy evidence and fixed holder reconciliation
+
+The shared narrow decoder now supports the observed DAMM v2 exact-input SOL-to-HERD layout through a separate `inspectDammBuyEvidence` entry point. DBC and DAMM use distinct pinned program/authority/account layouts, discriminator and CPI envelope checks. Both reconcile exact checked input/output token transfers, buyer and vault balance changes, minimum output, wrapped SOL funding/close, canonical ATA setup, sponsorship, actual transaction fee and every native balance delta. Compute limit and price instructions are accepted only in their observed encoded lengths and once each. DAMM ATA funding may originate from the buyer or transaction payer; exact outer and inner funders and native balance movement must agree. This does not assert a generalized DAMM parser, event-semantic decoding, independent authentication or current pool entitlement.
+
+`auditFixedAnalyticsBuys` reuses the fixed manifest and operator export digest. It verifies six regular historical analytics buys (three DBC and three DAMM, excluding the different graduation layout), using pinned observed public pool/vault/config/event accounts rather than deriving scope from each incoming receipt. Three purchases originated from the treasury: 0.30 SOL initial buy, 0.0001 SOL historical buyback and 0.02 SOL post-migration buy. The decoder's historical treasury-role label does not prove which fee allocation funded any purchase. The other three were explicitly sponsored buys (0.02, 0.06 and 0.11 SOL). Their observed mint-ledger endpoints reconcile exactly:
+
+| Holder | Purchase atomic units | Airdrop atomic units | Observed closing atomic units |
+| --- | ---: | ---: | ---: |
+| First test recipient | 17006197876442 | 10000000 | 17006207876442 |
+| Second test holder | 13205620781890 | 0 | 13205620781890 |
+| Third test holder | 20842419032057 | 0 | 20842419032057 |
+
+The fixed holder audit rejects unexplained credits, missing purchases, outgoing holder movements and mismatched endpoint balances. The supplied receipts are actual historical devnet evidence but not independently authenticated. All three purchases were sponsored; no self-funded activity, verified holding age or eligible trader is asserted, and no spendable balance or payment authorization is conferred. Raw receipts stay private. Synthetic tests exercise both decoders, malformed instructions and funding, and the holder linkage. The fixed export was evaluated separately. This code does not implement the graduation swap variant, sell accounting, complete account coverage or a live DAMM claim/cursor adapter, and it does not alter the deployed worker.
