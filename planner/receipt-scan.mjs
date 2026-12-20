@@ -7,12 +7,16 @@ const pubkey=x=>base58(x)&&x.length>=32&&x.length<=44;
 const signature=x=>base58(x)&&x.length>=64&&x.length<=88;
 const methods=new Set(['getGenesisHash','getSlot','getSignaturesForAddress','getTransaction','getBlock']);
 const errJSON=e=>JSON.stringify(e??null);
-export async function collectFinalized({call,network,anchors,pageSize=100,maxPages=10,maxReceipts=500}){
+export async function collectFinalized({call,network,anchors,pageSize=100,maxPages=10,maxReceipts=500,throughSlot}){
  check(network==='devnet','Devnet only');check(typeof call==='function','Read RPC required');check(Array.isArray(anchors)&&anchors.length>0&&anchors.length<=32,'Explicit address anchors required');
  check([pageSize,maxPages,maxReceipts].every(n=>Number.isSafeInteger(n)&&n>0)&&pageSize<=1000&&maxPages<=100&&maxReceipts<=5000,'Scan limits invalid');
  const addressSet=new Set();for(const a of anchors){check(pubkey(a.address)&&signature(a.signature)&&safe(a.slot)&&!addressSet.has(a.address),'Invalid or duplicate anchor');addressSet.add(a.address)}
  const rpc=(method,params)=>{check(methods.has(method),'Read methods only');return call(method,params)};
- check(await rpc('getGenesisHash',[])===TESTNET.genesis,'Devnet genesis mismatch');const watermark=await rpc('getSlot',[{commitment:'finalized'}]);check(safe(watermark),'Missing finalized watermark');
+ check(await rpc('getGenesisHash',[])===TESTNET.genesis,'Devnet genesis mismatch');const finalized=await rpc('getSlot',[{commitment:'finalized'}]);check(safe(finalized),'Missing finalized watermark');
+ // A snapshot may precede the scan: pin the ending slot, still require a
+ // finalized node at or beyond it, and defer all newer history.
+ check(throughSlot===undefined||(safe(throughSlot)&&throughSlot<=finalized),'Snapshot slot not finalized');
+ const watermark=throughSlot??finalized;
  const candidates=new Map(),nextAnchors=[];
  for(const anchor of anchors){check(anchor.slot<=watermark,'Anchor ahead of finalized watermark');let before,found=false,newHead=null,lastSlot=Infinity;const seen=new Set();
   for(let page=0;page<maxPages&&!found;page++){
