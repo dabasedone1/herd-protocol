@@ -1,5 +1,5 @@
 // Dedicated, bounded read adapter for receipt-scan. No signing methods, retries or writes.
-const METHODS=new Set(['getGenesisHash','getSlot','getSignaturesForAddress','getTransaction','getBlock']);
+const METHODS=new Set(['getGenesisHash','getSlot','getSignaturesForAddress','getTransaction','getBlock','getMinimumBalanceForRentExemption','getAccountInfo','getBalance','getTokenAccountsByOwner']);
 const HOSTS=new Set(['devnet.helius-rpc.com','api.devnet.solana.com']);
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 function endpoint(value){
