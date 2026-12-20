@@ -8,6 +8,7 @@ import {CLAIM_SIGNATURE} from './unwrap-route-scope.mjs';
 import {UNWRAP_SIGNATURE} from './buyback-route-scope.mjs';
 import {BUYBACK_SIG,RECIPIENT} from './airdrop-route-scope.mjs';
 import {AIRDROP_SIG,BUYER} from './reward-route-scope.mjs';
+import {scanLiveFeeReceipts,liveFeeEvents} from './live-fee-intake.mjs';
 import {updateShadowLedger,ROUND_MS} from './production-settlement-ledger.mjs';
 const mk=(id,kind,data)=>({id,kind,data});
 export function historicalAuditEvents(a){
@@ -34,9 +35,15 @@ export async function runProductionSettlementShadow(env=process.env){
   const path=join('/signer-data','production-settlement-shadow-v1.sqlite');
   const opts={path,scope:SCOPE,transactionsEnabled:false};
   const historical=updateShadowLedger({...opts,events:historicalAuditEvents(a)});
-  if(historical.airdropBalanceLamports!==String(a.airdropUncommittedLamports)||historical.rewardBalanceLamports!==String(a.rewardUncommittedLamports)||historical.tokenInventoryAtomic!==a.inventoryRemainingAtomic||historical.unknownObligations!==0)throw Error('audit mismatch');
+  if(BigInt(historical.airdropBalanceLamports)<BigInt(a.airdropUncommittedLamports)||BigInt(historical.rewardBalanceLamports)<BigInt(a.rewardUncommittedLamports)||historical.tokenInventoryAtomic!==a.inventoryRemainingAtomic||historical.unknownObligations!==0||historical.airdropSpentLamports!==String(a.airdropAllocationLamports-a.airdropUncommittedLamports)||historical.rewardSpentLamports!==String(a.rewardAllocationLamports-a.rewardUncommittedLamports))throw Error('audit mismatch');
+  let liveFeeIntake={status:'live-fee-intake-blocked',transactionsSent:0};
+  try{
+   const report=await scanLiveFeeReceipts();
+   const admitted=updateShadowLedger({...opts,events:liveFeeEvents(report)});
+   liveFeeIntake={status:'finalized-devnet-fees-admitted',verifiedPairs:report.pairs.length,scannedReceipts:report.scannedReceipts,unpairedClaims:report.unpairedClaims,newCredits:admitted.appended,replayedCredits:admitted.replayed,scopeEntitlementCurrentVerified:true,independentProviderVerified:false,transactionsSent:0};
+  }catch{}
   const boundary=Math.floor(Date.now()/ROUND_MS)*ROUND_MS;
   const result=updateShadowLedger({...opts,events:[mk('round:'+boundary,'round',{boundary})]});
-  return {...base,...result,status:'funded-shadow-ledger-reconciled',historicalEventsAppended:historical.appended,historicalEventsReplayed:historical.replayed,roundIntervalSeconds:900,nextBoundary:boundary+ROUND_MS,blockers:['mainnet_scope_unbound','live_fee_receipt_admission_unimplemented','live_recipient_eligibility_unverified','production_policy_and_independent_review_required']};
+  return {...base,...result,status:'funded-shadow-ledger-reconciled',liveFeeIntake,historicalEventsAppended:historical.appended,historicalEventsReplayed:historical.replayed,roundIntervalSeconds:900,nextBoundary:boundary+ROUND_MS,blockers:['mainnet_scope_unbound','mainnet_fee_receipt_admission_unverified','live_recipient_eligibility_unverified','production_policy_and_independent_review_required']};
  }catch{return {...base,status:'shadow-reconciliation-blocked'}}
 }
