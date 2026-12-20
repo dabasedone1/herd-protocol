@@ -80,3 +80,38 @@ test('unknown, failed, late or cross-index-missing evidence suppresses all candi
  await assert.rejects(reviewDualPoolHistory({...config,call:adapter([first,second],{missingAnchor:true}).call}),/anchor missing/);
  const f=adapter();await assert.rejects(reviewDualPoolHistory({...config,anchors:config.anchors.slice(0,-1),call:f.call}),/Missing pinned/);assert.deepEqual(f.calls,[]);
 });
+
+test('mixed continuous review checks two claims, an expected delivery and an expected reward against opening/closing balances',async()=>{
+ const c1=claim(dbc),c2=claim(damm,{slot:11,signature:'U'.repeat(64),claimed:200000});
+ c2.tx.meta.preBalances[0]=c1.tx.meta.postBalances[0];c2.tx.meta.postBalances[0]=c2.tx.meta.preBalances[0]+195000;
+ const recipient=a('V'),dest=a('W'),rewardWallet=a('X'),deliverySig='Y'.repeat(64),rewardSig='Z'.repeat(64),inventorySource=dbc.baseReceiver;
+ const payerBefore=c2.tx.meta.postBalances[0];
+ const names=[dbc.treasury,inventorySource,dbc.mint,recipient,dest,TOKEN];
+ const row=(account,owner,n)=>({accountIndex:names.indexOf(account),owner,mint:dbc.mint,programId:TOKEN,uiTokenAmount:{decimals:6,amount:String(n)}});
+ const drop={signature:deliverySig,slot:12,time:12000,order:0,status:'unclassified',tx:{slot:12,blockTime:12,transaction:{signatures:[deliverySig],message:{accountKeys:names.map((pubkey,i)=>({pubkey,signer:i===0,writable:[0,1,4].includes(i)})),instructions:[p(TOKEN,'transferChecked',{source:inventorySource,destination:dest,authority:dbc.treasury,mint:dbc.mint,tokenAmount:{decimals:6,amount:'10000000'}})]}},meta:{err:null,fee:5000,innerInstructions:[],preBalances:[payerBefore,754475,1,0,754475,1],postBalances:[payerBefore-5000,754475,1,0,754475,1],preTokenBalances:[row(inventorySource,dbc.treasury,40000000),row(dest,recipient,0)],postTokenBalances:[row(inventorySource,dbc.treasury,30000000),row(dest,recipient,10000000)]}}};
+ const reward={signature:rewardSig,slot:13,time:13000,order:0,status:'unclassified',tx:{slot:13,blockTime:13,transaction:{signatures:[rewardSig],message:{accountKeys:[dbc.treasury,rewardWallet,SYSTEM].map((pubkey,i)=>({pubkey,signer:i===0,writable:i!==2})),instructions:[p(SYSTEM,'transfer',{source:dbc.treasury,destination:rewardWallet,lamports:20000})]}},meta:{err:null,fee:5000,innerInstructions:[],preBalances:[payerBefore-5000,1000,1],postBalances:[payerBefore-30000,21000,1],preTokenBalances:[],postTokenBalances:[]}}};
+ const all=[c1,c2,drop,reward],expected=[
+  {signature:deliverySig,kind:'delivery',notBefore:11000,expiresAt:14000,maxFeeLamports:'6000',maxRentLamports:'0',recipients:[{wallet:recipient,destination:dest}]},
+  {signature:rewardSig,kind:'reward',notBefore:11000,expiresAt:14000,maxFeeLamports:'6000',payments:[{wallet:rewardWallet,lamports:'20000'}]}
+ ];
+ const sr={source:inventorySource,opening:{slot:5,treasuryLamports:'10000000',inventoryRaw:'40000000'},closing:{slot:13,treasuryLamports:String(payerBefore-30000),inventoryRaw:'30000000'},expectedSettlements:expected};
+ const mixedAnchors=[...config.anchors,{address:inventorySource,signature:old,slot:5}];
+ const run=(receipts=all,review=sr,extra={})=>reviewDualPoolHistory({...config,anchors:mixedAnchors,settlementReview:review,call:adapter(receipts,{finalized:13}).call,...extra});
+ const r=await run();
+ assert.equal(r.status,'observed-not-committed');assert.deepEqual(r.observations.map(x=>x.kind),['self-paid-claim','self-paid-claim','expected-delivery','expected-reward']);
+ assert.equal(r.observedFeeLamports,'300000');assert.equal(r.claimFeeLamports,'10000');assert.equal(r.observedDeliveryAtomic,'10000000');assert.equal(r.observedDeliveryNetworkFeesLamports,'5000');assert.equal(r.observedDeliveryRentLamports,'0');assert.equal(r.observedRewardPaidLamports,'20000');assert.equal(r.observedRewardNetworkFeesLamports,'5000');
+ assert.equal(r.balanceSummary.observedTreasuryDeltaLamports,'260000');assert.equal(r.balanceSummary.observedInventoryDeltaAtomic,'-10000000');
+ assert.equal(r.spendableLamports,'0');assert.equal(r.spendableTokenAmount,'0');assert.equal(r.transactionsSent,0);assert.equal(r.completeHistoryVerified,false);
+ const badExpected=structuredClone(sr);badExpected.expectedSettlements[1].payments[0].lamports='20001';
+ const overFee=structuredClone(sr);overFee.expectedSettlements[0].maxFeeLamports='4999';
+ const wrongTime=structuredClone(sr);wrongTime.expectedSettlements[1].expiresAt=13000;
+ const wrongRecipient=structuredClone(sr);wrongRecipient.expectedSettlements[0].recipients[0].wallet=a('2');
+ const discontinuous=structuredClone(all);discontinuous[1].tx.meta.preBalances[0]++;discontinuous[1].tx.meta.postBalances[0]++;
+ const wrongClose=structuredClone(sr);wrongClose.closing.inventoryRaw='30000001';
+ for(const [rows,review,reason] of [[all,badExpected,'expected-settlement-mismatch'],[all,overFee,'expected-settlement-mismatch'],[all,wrongTime,'expected-settlement-mismatch'],[all,wrongRecipient,'expected-settlement-mismatch'],[discontinuous,sr,'balance-continuity-mismatch'],[all,wrongClose,'closing-checkpoint-mismatch'],[all.slice(0,-1),sr,'missing-expected-settlement'],[all,{...sr,expectedSettlements:[]},'unsupported-or-ambiguous-receipt']]){
+  const denied=await run(rows,review);assert.equal(denied.status,'blocked-unclassified');assert(denied.unclassified.some(x=>x.reason===reason),reason);assert.deepEqual(denied.observations,[]);assert.deepEqual(denied.candidateAnchors,[]);assert.equal(denied.observedFeeLamports,'0');assert.equal(denied.transactionsSent,0);
+ }
+ await assert.rejects(run(all,sr,{anchors:config.anchors}),/Missing pinned/);
+ await assert.rejects(run(all,{...sr,expectedSettlements:[...expected,expected[0]]}),/Duplicate/);
+ await assert.rejects(run(all,sr,{throughSlot:12}),/window mismatch/);
+});
