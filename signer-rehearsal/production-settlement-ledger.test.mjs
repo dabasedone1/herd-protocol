@@ -1,0 +1,24 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {SCOPE} from './claim-route-scope.mjs';
+import {updateShadowLedger} from './production-settlement-ledger.mjs';
+import {historicalAuditEvents} from './production-settlement-shadow.mjs';
+const e=(id,kind,data)=>({id,kind,data});
+const credit=e('credit','credit',{net:'6600000',externalFees:'10000',claim:'claim',unwrap:'unwrap'});
+const start=e('round','round',{boundary:900000});
+const buy=e('buy','reserve',{boundary:900000,route:'buyback',native:'2220525',deliveryReserve:'759475',token:'0',recipients:[]});
+const bought=e('bought','settle',{obligation:'buy',signature:'buy-sig',native:'2220525',token:'2909886870916'});
+const delivery=e('deliver','reserve',{boundary:900000,route:'delivery',parent:'buy',native:'759475',deliveryReserve:'0',token:'10000000',recipients:['a']});
+const delivered=e('delivered','settle',{obligation:'deliver',signature:'air-sig',native:'759475',token:'10000000'});
+const reward=e('reward','reserve',{boundary:900000,route:'reward',native:'3600000',deliveryReserve:'0',token:'0',recipients:['b']});
+const paid=e('paid','settle',{obligation:'reward',signature:'reward-sig',native:'3600000',token:'0'});
+function ledger(t){const dir=mkdtempSync(join(tmpdir(),'herd-shadow-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));const path=join(dir,'ledger');return (events=[],over={})=>updateShadowLedger({path,scope:SCOPE,transactionsEnabled:false,events,...over})}
+test('exact durable reconciliation of funded amounts and restart',t=>{const run=ledger(t),all=[start,credit,buy,bought,delivery,delivered,reward,paid];let r=run(all);assert.equal(r.airdropBalanceLamports,'20000');assert.equal(r.rewardBalanceLamports,'0');assert.equal(r.tokenInventoryAtomic,'2909876870916');assert.equal(r.receiptCount,5);assert.equal(r.unknownObligations,0);r=run(all);assert.equal(r.appended,0);assert.equal(r.replayed,8);assert.equal(r.productionSpendableLamports,'0')});
+test('reserve delivery ahead of buyback and protect reward allocation',t=>{const run=ledger(t);run([start,credit]);assert.throws(()=>run([{...buy,data:{...buy.data,native:'3000000'}}]));let r=run([buy]);assert.equal(r.airdropAvailableLamports,'20000');assert.equal(r.rewardAvailableLamports,'3600000');r=run([bought]);assert.equal(r.airdropReservedLamports,'759475');assert.equal(r.airdropAvailableLamports,'20000');r=run([delivery]);assert.equal(r.tokenAvailableAtomic,'2909876870916');assert.equal(r.airdropReservedLamports,'759475')});
+test('unknown stays encumbered after restart and across rounds',t=>{const run=ledger(t);run([start,credit,buy]);const r=run([e('next','round',{boundary:1800000})]);assert.equal(r.unknownObligations,1);assert.equal(r.airdropAvailableLamports,'20000');assert.throws(()=>run([{...bought,data:{...bought.data,native:'2220526'}}]));assert.equal(run().unknownObligations,1)});
+test('duplicate chain receipt, altered replay, and campaign change rejected atomically',t=>{const run=ledger(t);run([start,credit]);assert.throws(()=>run([{...credit,id:'new'}]));assert.throws(()=>run([{...credit,data:{...credit.data,net:'1'}}]));assert.throws(()=>run([],{scope:{...SCOPE,mint:'different'}}));assert.throws(()=>run([],{transactionsEnabled:true}));assert.throws(()=>run([],{scope:{...SCOPE,network:'mainnet'}}));assert.equal(run().creditCount,1)});
+test('reject unreserved delivery, duplicate recipient and wrong token quantity',t=>{const run=ledger(t);run([start,credit,buy]);assert.throws(()=>run([delivery]));run([bought,delivery]);assert.throws(()=>run([{...delivered,data:{...delivered.data,token:'1'}}]));assert.throws(()=>run([{...delivery,id:'another'}]));run([delivered,reward,paid]);assert.throws(()=>run([{...reward,id:'another-reward'}]));});
+test('historical adapter reconciles exact devnet evidence and remains non-spendable',t=>{const run=ledger(t);const a={status:'funded-devnet-campaign-reconciled',network:'devnet',finalizedReceipts:5,mainnetReady:false,productionSpendableLamports:0,netFeeLamports:6600000,separatelyFundedClaimAndUnwrapFeesLamports:10000,deliveryRentLamports:754475,deliveryNetworkFeeLamports:5000,buybackInputLamports:2215525,buybackNetworkFeeLamports:5000,rewardPaidLamports:3595000,rewardNetworkFeeLamports:5000,tokensBoughtAtomic:'2909886870916',deliveredTokenAtomic:'10000000'};const events=historicalAuditEvents(a);const r=run(events);assert.equal(r.airdropAvailableLamports,'20000');assert.equal(r.rewardAvailableLamports,'0');assert.equal(r.receiptCount,5);run([e('new-round','round',{boundary:900000})]);assert.equal(run(events).appended,0);assert.throws(()=>historicalAuditEvents({...a,network:'mainnet'}))});
