@@ -91,3 +91,19 @@ test('reviewed receipt allocation drives synthetic holder rewards and buyback/ai
   assert.equal(next.rewardReservedLamports,'0');assert.equal(next.airdropReservedLamports,'0');assert.equal(next.unallocatedAirdropLamports,'54');
  }finally{await rm(directory,{recursive:true,force:true})}
 });
+import {previewOfflineFeeFundedCohort} from './receipt-journal.mjs';
+test('receipt-driven fixture cohort uses only assigned campaign allocation and protects all cumulative holder fees',async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'herd-cohort-'));try{
+  const input=await receipts(),scope=input.scope.expected;await recordOfflineReceiptPair({directory,input});
+  const opts={directory,scope,boundary:900000,balances:{executionBalanceLamports:'1000',existingTokenInventoryAtomic:'0',otherEncumberedLamports:'0'},costs:{maxRecipientsPerDeliveryTx:1,ataRentLamports:'0',deliveryTxFeeLamports:'1',buybackTxFeeLamports:'1',buybackAccountRentLamports:'0',otherDeliveryReserveLamports:'0',contingencyBps:0},candidates:[{wallet:'fixture-one',needsAta:false}],quotes:[{pool:'fixture-pool',slot:1,recipientCount:1,inputLamports:'452',minimumOutputAtomic:'10000000',expectedOutputAtomic:'10000000'}],pool:'fixture-pool',observedSlot:1,maxQuoteAgeSlots:1,transactionsEnabled:false};
+  await assert.rejects(previewOfflineFeeFundedCohort(opts),/No reviewed budget/);
+  planOfflineBudgetRound({directory,scope,boundary:900000,asOf:900000,transactionsEnabled:false});
+  const r=await previewOfflineFeeFundedCohort({...opts,budget:{airdropBudgetLamports:'999999999'}});assert.equal(r.airdropBudgetLamports,'454');assert.equal(r.holderRewardProtectedLamports,'546');assert.equal(r.plan.buybackInputLamports,'452');assert.equal(r.spendableLamports,'0');
+  const other={...input,claim:structuredClone(input.claim),unwrap:structuredClone(input.unwrap)};other.claim.transaction.signatures=[b58(Buffer.alloc(64,7))];other.unwrap.transaction.signatures=[b58(Buffer.alloc(64,8))];await recordOfflineReceiptPair({directory,input:other});
+  const again=await previewOfflineFeeFundedCohort(opts);assert.equal(again.airdropBudgetLamports,'454');
+  planOfflineBudgetRound({directory,scope,boundary:1800000,asOf:1800000,transactionsEnabled:false});
+  await assert.rejects(previewOfflineFeeFundedCohort(opts),/Old budget round/);
+  const next=await previewOfflineFeeFundedCohort({...opts,boundary:1800000,balances:{...opts.balances,executionBalanceLamports:'2000'}});assert.equal(next.airdropBudgetLamports,'908');assert.equal(next.holderRewardProtectedLamports,'1092');
+  await assert.rejects(previewOfflineFeeFundedCohort({...opts,boundary:1800000,transactionsEnabled:true}));
+ }finally{await rm(directory,{recursive:true,force:true})}
+});
