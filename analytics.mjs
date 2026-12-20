@@ -69,6 +69,23 @@ export function classifyTurnkeyDevnetProof(sig,t){
   return {type:'turnkey-devnet-custody-proof',signature:sig,slot:t.slot,time:t.blockTime*1000,lamports:'1000',recipient:TESTNET.treasury};
  }catch{return null}
 }
+// This exact isolated devnet pool setup referenced the legacy treasury only
+// as a read-only leftover receiver. Its rent and fees were paid by test buyer.
+export const TURNKEY_TEST_CONFIG='5waAonfax1Q9euMzMYGJy6NpeAy8fjQBa8cQHBF96zFcn3GRx2AdWKXbyN1UxnhCJQnQjyRqTRBQkcBpvJY6uJK3';
+export function classifyIsolatedConfig(sig,t){
+ try{
+ const payer='GeEZ6MSk4dmbEVPohnUH5j6mgcaWe7iMzZGVdnf52wie',config='APLvVFtamP6MBK3fkL7v5x56L81u3YvqNPJFpZVwGk9q',execution='FdAch9AJ35ZkJ1EWRJxiwT5rJ6BpXSV6gp1HFLMeCneQ',dbc='dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN',event='8Ks12pbrD6PXxfty1hVQiE9sc289zgU1zHkvXhrSdriF',system='11111111111111111111111111111111';
+ const m=t?.meta,msg=t?.transaction?.message,keys=msg?.accountKeys,ix=msg?.instructions,expected=[payer,config,system,event,dbc,execution,TESTNET.treasury,TESTNET.quote];
+ if(sig!==TURNKEY_TEST_CONFIG||t.slot!==535274882||t.blockTime!==1797801584||t.transaction.signatures.length!==2||t.transaction.signatures[0]!==sig||t.transaction.signatures[1]!=='Qs6GfHxgDrVnddMEJovFvQquhHHwLaYzt2iUYdDNPLBzSQqSNqwBrg8kVWzqPYxmYikoFYgbpnvcRCFtCX81Mu2'||m?.err!==null||m.fee!==10000)return null;
+ if(keys?.length!==expected.length||!keys.every((k,i)=>k.pubkey===expected[i]&&k.signer===(i<2)&&k.writable===(i<2))||ix?.length!==1||ix[0].programId!==dbc||JSON.stringify(ix[0].accounts)!==JSON.stringify([config,execution,TESTNET.treasury,TESTNET.quote,payer,system,event,dbc]))return null;
+ if(ix[0].data!=='oYxr8HMYPYF8ADMRtP3adjmSAEDs2DXQTbuUdSUZkbnABMeVLeyLJSwLiimgVUAWKCR5GYdiPCsUBitH3CtdMcRfspwt82y9D3CHhpLDNcogCLeP9bZq1Q7ESn7v6WUJJHJfKuTjSHBNoRXDCGeE4w6vUmdCTHpLomsoyW26SBynwfFkx5VvJfaW5abkTjAgrT4uaukeq6P26bxzUpt4RctNfCBhavz2GpJh59z4wrNQDHqigaCk9M1jD1ekbLggDo1cfWSTsVqTm6ybSQ3oxqDbSisjXMvpHWmjh2WJKJRDCuyZbJkxQ7')return null;
+ if(m.preBalances.length!==8||m.postBalances.length!==8||m.preTokenBalances.length||m.postTokenBalances.length||!m.preBalances.every((n,i)=>testInt(m.postBalances[i])-testInt(n)===(i===0?-3038200n:i===1?3028200n:0n))||m.preBalances[1]!==0)return null;
+ const inner=m.innerInstructions;if(inner?.length!==1||inner[0].index!==0||inner[0].instructions.length!==3)return null;
+ const c=inner[0].instructions[0],info=c.parsed?.info;
+ if(c.programId!==system||c.parsed?.type!=='createAccount'||info?.source!==payer||info?.newAccount!==config||info?.owner!==dbc||info?.lamports!==3028200||info?.space!==1048||!inner[0].instructions.slice(1).every(x=>x.programId===dbc&&x.accounts?.length===1&&x.accounts[0]===event))return null;
+ return {type:'isolated-devnet-config-setup',signature:sig,slot:t.slot,time:t.blockTime*1000,externalPayer:payer,treasuryDeltaLamports:'0',configRentLamports:'3028200'};
+ }catch{return null}
+}
 export async function devnetRpc(method,params,endpoint="https://api.devnet.solana.com"){
  testAssert(new URL(endpoint).protocol==="https:","Devnet RPC requires HTTPS");
  for(let i=0;i<4;i++){
@@ -83,7 +100,7 @@ export async function readTestAnalytics(call=devnetRpc,now=Date.now(),previous=n
  const list=await call('getSignaturesForAddress',[TESTNET.treasury,{limit:40,commitment:'finalized'}]);
  const finalized=new Set(list.filter(x=>!x.err&&x.confirmationStatus==='finalized').map(x=>x.signature));
  const known=new Set(TEST_RECEIPTS.map(x=>x[1]));const poolLists=await Promise.all([TESTNET.dbc,TESTNET.damm].map(a=>call('getSignaturesForAddress',[a,{limit:40,commitment:'finalized'}])));const candidates=[...new Set([...list,...poolLists.flat()].filter(x=>!known.has(x.signature)&&x.signature!=='5ZMfngrUikm1LzT7ojxgzvv4KKc45g81PU5ZTDtAnhU4PfpLNyvDauirQDc9MunRHCQNhx1URKzunNavvpu2LAqT').map(x=>x.signature))];
- const funding=[],custodyProofs=[],unclassified=[];for(const sig of candidates){const t=await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);const poolActivity=poolLists.flat().some(x=>x.signature===sig);const proof=classifyTurnkeyDevnetProof(sig,t);const row=classifyTestFunding(sig,t);if(proof&&!poolActivity&&finalized.has(sig)&&!custodyProofs.some(p=>p.signature===sig))custodyProofs.push(proof);else if(row&&funding.length===0&&!poolActivity)funding.push(row);else unclassified.push(sig)}
+ const funding=[],custodyProofs=[],isolatedSetup=[],unclassified=[];for(const sig of candidates){const t=await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);const poolActivity=poolLists.flat().some(x=>x.signature===sig);const proof=classifyTurnkeyDevnetProof(sig,t);const row=classifyTestFunding(sig,t),setup=classifyIsolatedConfig(sig,t);if(setup&&!poolActivity&&finalized.has(sig))isolatedSetup.push(setup);else if(proof&&!poolActivity&&finalized.has(sig)&&!custodyProofs.some(p=>p.signature===sig))custodyProofs.push(proof);else if(row&&funding.length===0&&!poolActivity)funding.push(row);else unclassified.push(sig)}
  const rows=[];for(let i=0;i<TEST_RECEIPTS.length;i+=4){const chunk=TEST_RECEIPTS.slice(i,i+4);const out=await Promise.all(chunk.map(async ([type,sig])=>{testAssert(finalized.has(sig),'Known test transaction missing from finalized page');const cached=previous?.network==='devnet'?previous.activity?.find(r=>r.signature===sig&&r.type===type):null;return cached??classifyTestReceipt(type,sig,await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]))}));rows.push(...out)}
  const balance=(await call('getBalance',[TESTNET.treasury,{commitment:'finalized'}])).value;
  const holders=await Promise.all(TESTNET.holders.map(async wallet=>{
@@ -96,7 +113,7 @@ export async function readTestAnalytics(call=devnetRpc,now=Date.now(),previous=n
  const rewards=BigInt(splitFees('7920000').reward)+BigInt(splitFees('19908931').reward);
  testAssert(claims===27828931n&&paid===14757766n&&paid===rewards,'Historical claim/payout totals do not reconcile');
  const aged=holders.filter(h=>h.wallet===TESTNET.holders[0]&&now-h.boughtAt>=86400000);
- return {network:'devnet',scope:'Known test receipts; unclassified activity excluded',updatedAt:now,transactionsEnabled:false,transactions:rows.length,unclassified,funding,custodyProofs,treasuryBalanceLamports:String(balance),volumeLamports:String(sum('volume')),claimedLamports:String(claims),paidLamports:String(paid),rewardAvailableLamports:String(rewards-paid),walletsReached:1,convertedBuyers:1,conversionRate:1,retention24h:aged.length?aged.filter(h=>BigInt(h.eligibleAtomic)>0n).length/aged.length:null,holders:holders.sort((a,b)=>BigInt(a.actualPower)>BigInt(b.actualPower)?-1:BigInt(a.actualPower)<BigInt(b.actualPower)?1:a.wallet.localeCompare(b.wallet)),activity:rows.slice().reverse()};
+ return {network:'devnet',scope:'Known test receipts; unclassified activity excluded',updatedAt:now,transactionsEnabled:false,transactions:rows.length,unclassified,funding,custodyProofs,isolatedSetup,treasuryBalanceLamports:String(balance),volumeLamports:String(sum('volume')),claimedLamports:String(claims),paidLamports:String(paid),rewardAvailableLamports:String(rewards-paid),walletsReached:1,convertedBuyers:1,conversionRate:1,retention24h:aged.length?aged.filter(h=>BigInt(h.eligibleAtomic)>0n).length/aged.length:null,holders:holders.sort((a,b)=>BigInt(a.actualPower)>BigInt(b.actualPower)?-1:BigInt(a.actualPower)<BigInt(b.actualPower)?1:a.wallet.localeCompare(b.wallet)),activity:rows.slice().reverse()};
 }
 // One deterministic read-only dry-run per UTC 15-minute boundary. Never creates or sends transactions.
 export function testRoundTick(previous,snapshot,now=Date.now()){
