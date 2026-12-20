@@ -1,6 +1,7 @@
 // Read-only evidence audit, not inventory available for use or complete history.
 import {inspectFixedBundle,SIGNER_SCOPE} from './fixed-receipt-reconcile.mjs';
 import {TESTNET} from '../analytics.mjs';
+import {auditDropPacket} from './drop-receipt-evidence.mjs';
 import {MANIFEST} from './export-known-devnet-receipts.mjs';
 const TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',DBC='dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN',AUTH='FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM',SOL='So11111111111111111111111111111111111111112',ATA='ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',CB='ComputeBudget111111111111111111111111111111';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -59,4 +60,14 @@ export function auditFixedDeliveryPairs(bundle){
   const sig=label=>MANIFEST.find(m=>m.campaign===campaign&&m.label===label).signature;
   return {campaign,buySignature:sig('buyback'),dropSignature:sig('airdrop'),...auditBuybackDropPair({network:'devnet',buy:txs.get(sig('buyback')),drop:txs.get(sig('airdrop')),scope})};
  });return {digest,pairs,transactionsSent:0};
+}
+
+// The same fixed manifest/status checks bind both historical delivery-only receipts.
+export function auditFixedPacketCosts(bundle){
+ const {txs,digest}=inspectFixedBundle(bundle);
+ const packets=Object.entries(scopes).map(([campaign,s])=>{
+  const signature=MANIFEST.find(m=>m.campaign===campaign&&m.label==='airdrop').signature;
+  return {campaign,...auditDropPacket({network:'devnet',receipt:txs.get(signature),scope:{payer:s.payer,treasury:s.treasury,source:s.source,mint:s.mint,recipients:[{wallet:s.recipient,destination:s.destination}]}})};
+ });
+ return {digest,packets,transactionsSent:0};
 }
