@@ -54,6 +54,19 @@ export function classifyTestFunding(sig,t){
  if((m.preTokenBalances??[]).length||(m.postTokenBalances??[]).length)return null;
  return {type:'isolated-devnet-funding',signature:sig,slot:t.slot,time:t.blockTime*1000,lamports:'500000000',recipient:target};
 }
+// Exact separately authorized Turnkey devnet proof; not campaign income or a payout.
+export const TURNKEY_DEVNET_PROOF='2F9Mae89dbUpRv95T3s7UMNXPcfmn5WhZTnKuRfpizj9ypxMfkBMT6vBJ1UHvhEfevv2JkSkrJsURj57mSG1ruwy';
+export function classifyTurnkeyDevnetProof(sig,t){
+ try{
+  const source='FdAch9AJ35ZkJ1EWRJxiwT5rJ6BpXSV6gp1HFLMeCneQ',m=t?.meta,msg=t?.transaction?.message,keys=msg?.accountKeys,ix=msg?.instructions;
+  if(sig!==TURNKEY_DEVNET_PROOF||t.transaction.signatures.length!==1||t.transaction.signatures[0]!==sig||!m||m.err!==null||!Number.isSafeInteger(t.slot)||!Number.isSafeInteger(t.blockTime))return null;
+  if(keys?.length!==3||keys[0].pubkey!==source||keys[0].signer!==true||keys[0].writable!==true||keys[1].pubkey!==TESTNET.treasury||keys[1].signer!==false||keys[1].writable!==true||keys[2].pubkey!=='11111111111111111111111111111111'||keys[2].signer!==false||keys[2].writable!==false)return null;
+  if(ix?.length!==1||ix[0].programId!==keys[2].pubkey||ix[0].parsed?.type!=='transfer'||ix[0].parsed.info.source!==source||ix[0].parsed.info.destination!==TESTNET.treasury||testInt(ix[0].parsed.info.lamports)!==1000n||testInt(m.fee)!==5000n)return null;
+  if((m.innerInstructions??[]).some(x=>x.instructions?.length)||(m.preTokenBalances??[]).length||(m.postTokenBalances??[]).length||m.preBalances.length!==3||m.postBalances.length!==3)return null;
+  if(testInt(m.preBalances[0])-testInt(m.postBalances[0])!==6000n||testInt(m.postBalances[1])-testInt(m.preBalances[1])!==1000n||testInt(m.preBalances[2])!==testInt(m.postBalances[2]))return null;
+  return {type:'turnkey-devnet-custody-proof',signature:sig,slot:t.slot,time:t.blockTime*1000,lamports:'1000',recipient:TESTNET.treasury};
+ }catch{return null}
+}
 export async function devnetRpc(method,params,endpoint="https://api.devnet.solana.com"){
  testAssert(new URL(endpoint).protocol==="https:","Devnet RPC requires HTTPS");
  for(let i=0;i<4;i++){
@@ -68,7 +81,7 @@ export async function readTestAnalytics(call=devnetRpc,now=Date.now(),previous=n
  const list=await call('getSignaturesForAddress',[TESTNET.treasury,{limit:40,commitment:'finalized'}]);
  const finalized=new Set(list.filter(x=>!x.err&&x.confirmationStatus==='finalized').map(x=>x.signature));
  const known=new Set(TEST_RECEIPTS.map(x=>x[1]));const poolLists=await Promise.all([TESTNET.dbc,TESTNET.damm].map(a=>call('getSignaturesForAddress',[a,{limit:40,commitment:'finalized'}])));const candidates=[...new Set([...list,...poolLists.flat()].filter(x=>!known.has(x.signature)&&x.signature!=='5ZMfngrUikm1LzT7ojxgzvv4KKc45g81PU5ZTDtAnhU4PfpLNyvDauirQDc9MunRHCQNhx1URKzunNavvpu2LAqT').map(x=>x.signature))];
- const funding=[],unclassified=[];for(const sig of candidates){const t=await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);const row=classifyTestFunding(sig,t);if(row&&funding.length===0&&!poolLists.flat().some(x=>x.signature===sig))funding.push(row);else unclassified.push(sig)}
+ const funding=[],custodyProofs=[],unclassified=[];for(const sig of candidates){const t=await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);const poolActivity=poolLists.flat().some(x=>x.signature===sig);const proof=classifyTurnkeyDevnetProof(sig,t);const row=classifyTestFunding(sig,t);if(proof&&!poolActivity&&finalized.has(sig)&&custodyProofs.length===0)custodyProofs.push(proof);else if(row&&funding.length===0&&!poolActivity)funding.push(row);else unclassified.push(sig)}
  const rows=[];for(let i=0;i<TEST_RECEIPTS.length;i+=4){const chunk=TEST_RECEIPTS.slice(i,i+4);const out=await Promise.all(chunk.map(async ([type,sig])=>{testAssert(finalized.has(sig),'Known test transaction missing from finalized page');const cached=previous?.network==='devnet'?previous.activity?.find(r=>r.signature===sig&&r.type===type):null;return cached??classifyTestReceipt(type,sig,await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]))}));rows.push(...out)}
  const balance=(await call('getBalance',[TESTNET.treasury,{commitment:'finalized'}])).value;
  const holders=await Promise.all(TESTNET.holders.map(async wallet=>{
@@ -81,7 +94,7 @@ export async function readTestAnalytics(call=devnetRpc,now=Date.now(),previous=n
  const rewards=BigInt(splitFees('7920000').reward)+BigInt(splitFees('19908931').reward);
  testAssert(claims===27828931n&&paid===14757766n&&paid===rewards,'Historical claim/payout totals do not reconcile');
  const aged=holders.filter(h=>h.wallet===TESTNET.holders[0]&&now-h.boughtAt>=86400000);
- return {network:'devnet',scope:'Known test receipts; unclassified activity excluded',updatedAt:now,transactionsEnabled:false,transactions:rows.length,unclassified,funding,treasuryBalanceLamports:String(balance),volumeLamports:String(sum('volume')),claimedLamports:String(claims),paidLamports:String(paid),rewardAvailableLamports:String(rewards-paid),walletsReached:1,convertedBuyers:1,conversionRate:1,retention24h:aged.length?aged.filter(h=>BigInt(h.eligibleAtomic)>0n).length/aged.length:null,holders:holders.sort((a,b)=>BigInt(a.actualPower)>BigInt(b.actualPower)?-1:BigInt(a.actualPower)<BigInt(b.actualPower)?1:a.wallet.localeCompare(b.wallet)),activity:rows.slice().reverse()};
+ return {network:'devnet',scope:'Known test receipts; unclassified activity excluded',updatedAt:now,transactionsEnabled:false,transactions:rows.length,unclassified,funding,custodyProofs,treasuryBalanceLamports:String(balance),volumeLamports:String(sum('volume')),claimedLamports:String(claims),paidLamports:String(paid),rewardAvailableLamports:String(rewards-paid),walletsReached:1,convertedBuyers:1,conversionRate:1,retention24h:aged.length?aged.filter(h=>BigInt(h.eligibleAtomic)>0n).length/aged.length:null,holders:holders.sort((a,b)=>BigInt(a.actualPower)>BigInt(b.actualPower)?-1:BigInt(a.actualPower)<BigInt(b.actualPower)?1:a.wallet.localeCompare(b.wallet)),activity:rows.slice().reverse()};
 }
 // One deterministic read-only dry-run per UTC 15-minute boundary. Never creates or sends transactions.
 export function testRoundTick(previous,snapshot,now=Date.now()){
