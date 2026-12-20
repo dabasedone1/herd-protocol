@@ -40,6 +40,22 @@ function opened(path){
  const f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&(f.mode&0o077)===0);
  const db=new DatabaseSync(path);db.exec("PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS attempt(id INTEGER PRIMARY KEY CHECK(id=1),scope TEXT NOT NULL,hash TEXT NOT NULL,fee INTEGER NOT NULL,activity TEXT,signature TEXT,state TEXT NOT NULL)");return db;
 }
+// Only recover this specific completed but never-broadcast rehearsal. The first
+// journal is preserved. No recovery from a recorded/unknown broadcast.
+export async function proveExpiredBuybackAttempt({old,p,client,call}){
+ check(old?.state==='reserved'&&old.activity==='01a29580-e5a8-794a-9cf4-1282b45290b4'&&old.signature===null&&old.fee===5000&&old.scope===JSON.stringify([p.a,p.r,p.s,p.t,p.org]));
+ const prior=params(p,old.hash),{activity}=await client.getActivity({organizationId:p.org,activityId:old.activity});
+ verifyActivity(activity,prior,{completed:true,activityId:old.activity});
+ const signed=Transaction.from(Buffer.from(activity.result.signTransactionResult.signedTransaction,'hex')),sig=bs58.encode(signed.signature);
+ check((await call('isBlockhashValid',[old.hash,{commitment:'finalized'}]))?.value===false);
+ const statuses=await call('getSignatureStatuses',[[sig],{searchTransactionHistory:true}]);
+ check(statuses?.value?.length===1&&statuses.value[0]===null&&await call('getTransaction',[sig,{encoding:'base64',commitment:'finalized',maxSupportedTransactionVersion:0}])===null);
+ return {priorActivityId:old.activity,priorSignature:sig,priorExpired:true,priorNotFound:true};
+}
+async function readReview(review,pause){
+ // Only retry a read-only verification, never signature requests or sends.
+ try{return await review()}catch{await pause(1000);return await review()}
+}
 async function balanceAndFee(call,p,out){
  const [sender,fee]=await Promise.all([call('getBalance',[p.s,{commitment:'finalized'}]),call('getFeeForMessage',[p.tx.serializeMessage().toString('base64'),{commitment:'confirmed'}])]);
  check(nat(sender?.value)&&sender.value>=10000000&&fee?.value===5000);
@@ -88,7 +104,11 @@ export async function runFundedBuybackSigner({env=process.env,preflight,clientFa
   let p=config(env,'signer',clock);
   check(preflight?.status==='turnkey-read-only-authenticated'&&preflight.authenticated&&preflight.nonRootVerified&&preflight.walletVerified&&preflight.policyInventoryRead&&env.RAILWAY_VOLUME_MOUNT_PATH===volumePath&&env.RAILWAY_VOLUME_ID&&lstatSync(volumePath).isDirectory());
   out.stage='genesis';check(await call('getGenesisHash')===GENESIS);
-  out.stage='journal';db=opened(join(volumePath,'funded-buyback-v1.sqlite'));
+  out.stage='journal';
+  const scopePath=join(volumePath,'funded-buyback-v1.sqlite'),priorDb=opened(scopePath);
+  let expiredProof;
+  try{const old=priorDb.prepare('SELECT * FROM attempt WHERE id=1').get();out.stage='expired-prior-proof';expiredProof=await proveExpiredBuybackAttempt({old,p,client:clientFactory(env),call});}finally{priorDb.close()}
+  Object.assign(out,expiredProof);out.stage='recovery-journal';db=opened(join(volumePath,'funded-buyback-v2.sqlite'));
   const scope=JSON.stringify([p.a,p.r,p.s,p.t,p.org]),old=db.prepare('SELECT * FROM attempt WHERE id=1').get();
   if(old){
    check(old.scope===scope);out.duplicatePrevented=true;
@@ -96,7 +116,7 @@ export async function runFundedBuybackSigner({env=process.env,preflight,clientFa
    return await reconcile(call,db,params(p,old.hash),old.signature,old.fee,pause,out);
   }
   const client=clientFactory(env);
-  out.stage='policy';await verifyBuybackPolicy(client,p,false);await review();
+  out.stage='policy';await verifyBuybackPolicy(client,p,false);await readReview(review,pause);
   out.stage='funding-and-quote';const fresh=await call('getLatestBlockhash',[{commitment:'confirmed'}]);p=params(p,fresh.value.blockhash);
   const fee=await balanceAndFee(call,p,out);
   await freshAndSimulate(call,p,Buffer.from(p.unsignedTransaction,'hex').toString('base64'),false);
@@ -112,7 +132,7 @@ export async function runFundedBuybackSigner({env=process.env,preflight,clientFa
   out.stage='verify-two-votes';verifyActivity(final,p,{completed:true,activityId});
   const signed=Transaction.from(Buffer.from(final.result.signTransactionResult.signedTransaction,'hex')),sig=bs58.encode(signed.signature),wire=signed.serialize().toString('base64');
   out.stage='signed-simulation';await freshAndSimulate(call,p,wire,true);
-  out.stage='pre-broadcast';await review();check(clock()-p.start<WINDOW&&await call('getGenesisHash')===GENESIS);
+  out.stage='pre-broadcast';await readReview(review,pause);await freshAndSimulate(call,p,wire,true);check(clock()-p.start<WINDOW&&await call('getGenesisHash')===GENESIS);
   const saved=db.prepare("UPDATE attempt SET signature=?,state='broadcast-unknown' WHERE id=1 AND activity=? AND state='reserved'").run(sig,activityId);check(saved.changes===1);
   out.stage='broadcast';out.broadcastAttempted=true;
   check(await call('sendTransaction',[wire,{encoding:'base64',skipPreflight:false,preflightCommitment:'confirmed',maxRetries:0}])===sig);out.transactionsSent=1;
@@ -136,7 +156,7 @@ export async function runFundedBuybackReviewer({env=process.env,preflight,client
    const {activity}=await client.getActivity({organizationId:p0.org,activityId:candidates[0].id});
    const unsigned=Transaction.from(Buffer.from(activity.intent.signTransactionIntentV2.unsignedTransaction,'hex')),p=params(p0,unsigned.recentBlockhash);
    out.stage='verify-exact-activity';verifyActivity(activity,p,{initiator:p.a,completed:false,activityId:candidates[0].id});check(activity.canApprove===true&&createdMs(activity)>=p.start);
-   out.stage='verify-funding';await review();await balanceAndFee(call,p);
+   out.stage='verify-funding';await readReview(review,pause);await balanceAndFee(call,p);
    out.stage='verify-fresh-simulation';await freshAndSimulate(call,p,Buffer.from(p.unsignedTransaction,'hex').toString('base64'),false);
    out.stage='approve';await verifyBuybackPolicy(client,p0,true);check(clock()-p.start<WINDOW);await client.approveActivity({organizationId:p.org,fingerprint:activity.fingerprint});
    const final=(await client.getActivity({organizationId:p.org,activityId:activity.id})).activity;
