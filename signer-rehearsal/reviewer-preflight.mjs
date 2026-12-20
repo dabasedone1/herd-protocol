@@ -1,7 +1,7 @@
 import {Turnkey} from '@turnkey/sdk-server';
 import {createECDH,timingSafeEqual} from 'node:crypto';
 import {PublicKey} from '@solana/web3.js';
-import {expectedTestPolicy} from './turnkey-policy-proof.mjs';
+import {policyMode} from './dual-proof.mjs';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid=v=>typeof v==='string'&&uuid.test(v);
@@ -32,8 +32,8 @@ export async function reviewerPreflight({env=process.env,clientFactory=makeClien
   r.nonRootVerified=true;
   r.stage='wallet-account';const {accounts}=await client.getWalletAccounts(req);
   check(Array.isArray(accounts)&&accounts.filter(a=>a.organizationId===org&&a.address===execution&&a.addressFormat==='ADDRESS_FORMAT_SOLANA'&&a.curve==='CURVE_ED25519').length===1&&!accounts.some(a=>a.address===treasury));r.walletVerified=true;
-  r.stage='policy-inventory';const {policies}=await client.getPolicies(req),expected=expectedTestPolicy(automation,execution,treasury);
-  check(Array.isArray(policies)&&policies.length===1&&Object.entries(expected).every(([k,v])=>policies[0][k]===v)&&!policies[0].time);
+  r.stage='policy-inventory';const {policies}=await client.getPolicies(req);
+  r.policyMode=policyMode(policies,{...env,HERD_REVIEWER_USER_ID:who.userId});check(r.policyMode!=='blocked');
   r.policyInventoryVerified=true;r.stage='complete';r.status='reviewer-read-only-verified';return r;
  }catch{return r}
 }
