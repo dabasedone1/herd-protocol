@@ -279,3 +279,64 @@ test('scoped raw discovery collects only self-funded buys; exclusions and unknow
 
  }finally{rmSync(dir,{recursive:true,force:true})}
 });
+
+test('live discovery validation captures and replays exact read-only queries, indexes and screens a positive synthetic observation',async()=>{
+ const {recordDiscoveryValidation,replayDiscoveryValidation,fixedDiscoveryValidationInput}=await import('./validate-live-discovery.mjs');
+ const {DAY}=await import('./trader-discovery.mjs');
+ const now=120*DAY,scope={...s,route:'dbc'},prior=anchors.slice(0,3);
+ const r=fixture({buyer:wallet,payer:wallet});r.slot=11;r.tx.slot=11;r.time=now;r.tx.blockTime=now/1000;
+ const input={network:'devnet',mode:'read-only',sources:[{id:'fixture-pool',scope,watermark:5,anchors:prior}],excludedWallets:[]};
+ const mock=mockHistory([r]);
+ const ctx=value=>({context:{slot:11},value});
+ const call=async(method,params)=>{
+  if(method==='getAccountInfo'){
+   assert.equal(params[0],TESTNET.mint);
+   return ctx({owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{decimals:6,freezeAuthority:null,isInitialized:true}}}});
+  }
+  if(method==='getMultipleAccounts'){
+   assert(params[0].every(w=>w===wallet||TESTNET.holders.includes(w)));
+   return ctx(params[0].map(()=>({owner:SYSTEM,executable:false,lamports:100000,data:['','base64'],space:0})));
+  }
+  if(method==='getTokenAccountsByOwner'){
+   const buyer=params[0];if(buyer===wallet)return ctx([]);
+   assert(TESTNET.holders.includes(buyer));
+   return ctx([{pubkey:'Y'.repeat(32),account:{owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{owner:buyer,mint:TESTNET.mint,state:'initialized',tokenAmount:{decimals:6,amount:'10000000'}}}}}}]);
+  }
+  return mock.call(method,params);
+ };
+ const opts={call,clock:()=>now};
+ const b=await recordDiscoveryValidation(input,opts);
+ assert.equal(b.summary.status,'positive-observation-screened-not-eligible');
+ assert.equal(b.summary.uniqueObservedWallets,1);
+ assert.equal(b.summary.screenedWallets,1);
+ assert.deepEqual(b.summary.screeningStatuses,{'no-herdtest-account-observed':1});
+ assert.deepEqual(b.summary.negativeControlStatuses,{'existing-herdtest-account':3});
+ assert.equal(b.summary.eligibleRecipients,0);assert.equal(b.summary.transactionsSent,0);
+ assert.equal((await replayDiscoveryValidation(JSON.parse(JSON.stringify(b)))).replayedOperatorEvidence,true);
+ for(const change of [
+  x=>x.reads[0].method='sendTransaction',
+  x=>x.reads.at(-1).params[0]++,
+  x=>x.reads.pop(),
+  x=>x.reads.push(x.reads[0]),
+  x=>x.ticks.pop(),
+  x=>x.summary.eligibleRecipients=1,
+  x=>x.config.network='mainnet-beta'
+ ]){
+  const altered=structuredClone(b);change(altered);await assert.rejects(replayDiscoveryValidation(altered));
+ }
+ const denied=await recordDiscoveryValidation({...input,excludedWallets:[wallet]},opts);
+ assert.equal(denied.summary.status,'no-positive-observation');
+ assert.equal(denied.summary.excludedObservedWallets,1);
+ assert.equal(denied.summary.screenedWallets,0);
+ assert.equal(denied.reads.some(r=>r.method==='getTokenAccountsByOwner'&&r.params[0]===wallet),false);
+ assert.equal(denied.summary.negativeControlWallets,3);
+ const bad=structuredClone(r);swap(bad).data='1';
+ const blocked=await recordDiscoveryValidation(input,{call:mockHistory([bad]).call,clock:()=>now});
+ assert.equal(blocked.summary.status,'blocked-unclassified');
+ assert.equal(blocked.summary.uniqueObservedWallets,0);
+ assert.equal(blocked.reads.some(r=>r.method==='getTokenAccountsByOwner'),false);
+ await assert.rejects(recordDiscoveryValidation(input,{call:async()=> 'mainnet',clock:()=>now}),/genesis/);
+ await assert.rejects(recordDiscoveryValidation(input,{call:async(method,params)=>method==='getBlock'?{blockTime:now/1000-301}:mock.call(method,params),clock:()=>now}),/fresh finalized/);
+ const def=fixedDiscoveryValidationInput();assert.equal(def.sources[0].scope.pool,TESTNET.damm);
+ assert.equal(def.sources[0].scope.mint,TESTNET.mint);assert.equal(def.sources[0].anchors.length,3);
+});
