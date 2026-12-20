@@ -1,16 +1,20 @@
 import {createServer} from 'node:http';
 import {reviewerPreflight} from './reviewer-preflight.mjs';
 import {reviewDualProof} from './dual-proof.mjs';
+import {runExecutionLifecycleReadiness} from './execution-readiness.mjs';
 import {runHistoricalSettlementReplay} from './settlement-replay.mjs';
 import {runScopedIntentReadiness} from './scoped-intent-evidence.mjs';
 const scopedIntent=runScopedIntentReadiness();
+const executionLifecycle=runExecutionLifecycleReadiness();
+console.log(JSON.stringify(executionLifecycle));
+if(executionLifecycle.status!=='fixture-lifecycle-verified')throw Error('Synthetic lifecycle self-check failed');
 if(scopedIntent.status!=='scoped-intent-evidence-verified')throw Error('intent fixture evidence failed');
 let historicalSettlement={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let dualProof={status:'disabled',transactionsSent:0,mainnetSigningEnabled:false};
 let state={component:'herd-reviewer',status:'pending',approvalEnabled:false,mainnetSigningEnabled:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...state,scopedIntent,dualProof,historicalSettlement}));
+ res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...state,scopedIntent,dualProof,historicalSettlement,executionLifecycle}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 let busy=false;
