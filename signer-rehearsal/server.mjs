@@ -13,6 +13,7 @@ import {runFundedClaimSigner} from './funded-claim-settlement.mjs';
 import {runFundedDualSigner} from './funded-dual-settlement.mjs';
 import {runExecutionLifecycleReadiness} from './execution-readiness.mjs';
 import {runHistoricalSettlementReplay} from './settlement-replay.mjs';
+import {runMainnetScopeGate,reviewDevnetScopeGate} from './mainnet-scope-review.mjs';
 import {reviewDevnetRecipients} from './live-recipient-review.mjs';
 import {runProductionSettlementShadow} from './production-settlement-shadow.mjs';
 import {runScopedIntentReadiness} from './scoped-intent-evidence.mjs';
@@ -30,6 +31,8 @@ let fundedBuybackSettlement={status:'disabled',mainnetSigningEnabled:false,trans
 let fundedUnwrapSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedClaimSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
 let fundedDualSettlement={status:'disabled',mainnetSigningEnabled:false,transactionsSent:0};
+let mainnetScopeGate={status:'pending',mainnetReady:false,transactionsSent:0};
+let devnetScopeGate={status:'pending',mainnetReady:false,transactionsSent:0};
 let liveRecipientReview={status:'pending',mainnetReady:false,eligibleRecipients:0,transactionsSent:0};
 let productionSettlementShadow={status:'pending',mainnetReady:false,transactionsSent:0};
 let historicalSettlement={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
@@ -40,7 +43,7 @@ let preflight={status:'pending',mainnetSigningEnabled:false,transactionsSent:0};
 let status={component:'herd-signer',status:'rehearsing',network:'devnet',mainnetSigningEnabled:false,productionKeyLoaded:false,transactionsSent:0};
 const server=createServer((req,res)=>{
  if(req.method!=='GET'||req.url!=='/health'){res.writeHead(404);res.end();return}
- res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,productionSettlementShadow,liveRecipientReview,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement,fundedRewardSettlement}));
+ res.writeHead(status.signatureVerified?200:503,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({...status,turnkeyPreflight:preflight,turnkeyPolicyProof:proof,devnetSettlement:settlement,scopedIntent,dualProof,historicalSettlement,productionSettlementShadow,liveRecipientReview,mainnetScopeGate,devnetScopeGate,executionLifecycle,fundedDualSettlement,fundedClaimSettlement,fundedUnwrapSettlement,fundedBuybackSettlement,fundedAirdropSettlement,fundedRewardSettlement}));
 });
 server.listen(Number(process.env.PORT||8080),'::');
 try{status=await runDevnetRehearsal();console.log(JSON.stringify(status))}catch{status={...status,status:'rehearsal-failed'};console.error(JSON.stringify(status));server.close(()=>{process.exitCode=1})}
@@ -91,3 +94,12 @@ async function recipientTick(){
  setTimeout(()=>void recipientTick(),liveRecipientReview.status==='funded-devnet-holder-review-verified'?900000:120000).unref();
 }
 if(!shadowDisabled)setTimeout(()=>void recipientTick(),65000).unref();
+
+async function scopeTick(){
+ mainnetScopeGate=await runMainnetScopeGate();
+ console.log(JSON.stringify(mainnetScopeGate));
+ devnetScopeGate=await reviewDevnetScopeGate();
+ console.log(JSON.stringify(devnetScopeGate));
+ setTimeout(()=>void scopeTick(),900000).unref();
+}
+if(!shadowDisabled)setTimeout(()=>void scopeTick(),90000).unref();
