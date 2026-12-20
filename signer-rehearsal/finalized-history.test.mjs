@@ -1,0 +1,12 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import bs58 from 'bs58';
+import {readFinalizedHistory,verifyHistoryHead} from './finalized-history.mjs';
+const row=(slot)=>({signature:bs58.encode(Buffer.alloc(64,slot)),slot,blockTime:slot,err:null,confirmationStatus:'finalized'});
+const rows=Array.from({length:105},(_,i)=>row(105-i));
+function rpc(history,mutate=()=>{}){const calls=[];return {calls,async getSignaturesForAddress(a,q,c){assert.equal(c,'finalized');calls.push(q);const n=q.before?history.findIndex(x=>x.signature===q.before)+1:0;const out=history.slice(n,n+q.limit).map(x=>({...x}));mutate(q,out,calls.length);return out}}}
+test('105 finalized records span three cursor pages, then head recheck',async()=>{const c=rpc(rows);const r=await readFinalizedHistory(c,'account');assert.equal(r.rows.length,105);assert.equal(r.pages,3);assert.equal(r.providerHistoryExhausted,true);assert.equal(c.calls[1].before,rows[39].signature);assert.equal(c.calls[2].before,rows[79].signature);assert.equal(c.calls[3].limit,1)});
+test('anchor across pages stops exactly at verified slot',async()=>{const c=rpc(rows);const r=await readFinalizedHistory(c,'account',{anchor:{signature:rows[85].signature,slot:rows[85].slot}});assert.equal(r.rows.length,86);assert.equal(r.anchorCovered,true);assert.equal(r.pages,3)});
+test('truncation or missing anchor fails closed',async()=>{await assert.rejects(readFinalizedHistory(rpc(rows),'account',{maxPages:2}),/window incomplete/);await assert.rejects(readFinalizedHistory(rpc(rows),'account',{anchor:{signature:row(120).signature,slot:120}}),/anchor missing/);await assert.rejects(readFinalizedHistory(rpc(rows),'account',{anchor:{signature:rows[0].signature,slot:106}}),/anchor slot mismatch|anchor missing/)});
+test('duplicate, same-slot ambiguity, nonfinalized and snapshot future slot rejected',async()=>{for(const m of [(q,r,i)=>{if(i===2)r[0]={...rows[39]}},(q,r,i)=>{if(i===2)r[0].slot=rows[39].slot},(q,r)=>{r[0].confirmationStatus='confirmed'}])await assert.rejects(readFinalizedHistory(rpc(rows,m),'account'),/invalid or ambiguous/);await assert.rejects(readFinalizedHistory(rpc(rows),'account',{maxSlot:104}),/invalid or ambiguous/)});
+test('head changes or fresh wallet receives activity during review',async()=>{await assert.rejects(readFinalizedHistory(rpc(rows,(q,r)=>{if(q.limit===1)r[0]=row(106)}),'account'),/history changed/);await assert.rejects(verifyHistoryHead(rpc([row(1)]),'account',null),/history changed/)});
