@@ -120,15 +120,16 @@ function applyRecord(v,c,r){
  v.checkpoint=close;v.anchors=next;v.checksum=checksum;v.windows++;
 }
 function verify(state,expected){
- check(keys(state,['version','config','openingChecksum','records'])&&state.version===1&&Array.isArray(state.records),'Invalid mixed journal');
+ check(keys(state,['version','config','openingChecksum','records'])&&state.version===1&&Array.isArray(state.records)&&state.records.length<=2000,'Invalid or oversized mixed journal');
  const c=config(state.config);check(c.campaign===scope(expected).campaign&&state.openingChecksum===hash(c),'Mixed journal opening mismatch');
- const v=fresh(c);for(const r of state.records)applyRecord(v,c,r);return {v,c};
+ const v=fresh(c);for(const r of state.records){applyRecord(v,c,r);check(v.count<=10000,'Mixed receipt history bound')}return {v,c};
 }
 const summary=(v,c)=>({...scope(c),status:'read-only-mixed-reconciled',watermark:v.checkpoint.slot,windows:v.windows,observedReceipts:v.count,observedCheckpoint:v.checkpoint,observedTotals:Object.fromEntries(fields.map(k=>[k,String(v.totals[k])])),cursorCommitted:true,rawReceiptSourceAuthenticated:false,checkpointsSourceAuthenticated:false,completeHistoryVerified:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0});
-async function load(dir){const p=join(dir,file),f=await lstat(p);check(f.isFile()&&(f.mode&0o077)===0,'Private regular mixed journal required');return JSON.parse(await readFile(p,'utf8'))}
+async function load(dir){const p=join(dir,file),f=await lstat(p);check(f.isFile()&&(f.mode&0o077)===0&&f.size<=32*1024*1024,'Private bounded mixed journal required');return JSON.parse(await readFile(p,'utf8'))}
 async function persist(dir,state){
+ const encoded=JSON.stringify(state);check(Buffer.byteLength(encoded)<=32*1024*1024,'Mixed journal size limit');
  const tmp=join(dir,file+'.tmp'),fd=await open(tmp,'wx',0o600);
- try{await fd.writeFile(JSON.stringify(state));await fd.sync()}finally{await fd.close()}
+ try{await fd.writeFile(encoded);await fd.sync()}finally{await fd.close()}
  await rename(tmp,join(dir,file));const parent=await open(dir,'r');try{await parent.sync()}finally{await parent.close()}
 }
 async function locked(dir,fn){
@@ -149,12 +150,19 @@ export async function initializeMixedCursor(dir,input){
 export async function readMixedCursor(dir,input){
  const {v,c}=verify(await load(dir),scope(input));return summary(v,c);
 }
+// Internal read-only evidence for cross-cursor consistency. Never expose this
+// detailed account/signature material directly through a public website API.
+export async function readMixedCursorEvidence(dir,input){
+ const state=await load(dir),{v,c}=verify(state,scope(input));
+ return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,observations:state.records.flatMap(r=>r.observations),summary:summary(v,c)};
+}
 export async function refreshMixedCursor(dir,input){
  const s=scope(input);check(keys(input,['network','mode','campaign','expectedSettlements','call'])&&typeof input.call==='function','Read-only mixed RPC adapter required');
  // Clone review input before await; no caller mutation can change expectations.
  const requested=structuredClone(input.expectedSettlements),call=input.call;
  return locked(dir,async()=>{
   const state=await load(dir),{v,c}=verify(state,s);
+  check(state.records.length<2000,'Mixed review window limit; no automatic history pruning');
   const expected=expectations(requested,c,v.seen),close=await readSnapshot(c,v.checkpoint,call);
   const r=await reviewDualPoolHistory({...s,claimScopes:c.claimScopes,anchors:v.anchors,priorWatermark:v.checkpoint.slot,...c.limits,throughSlot:close.slot,settlementReview:{source:settlementScope(c).source,opening:v.checkpoint,closing:close,expectedSettlements:expected},call});
   if(r.status!=='observed-not-committed')return {...summary(v,c),status:'blocked-unclassified',cursorCommitted:false,proposedWatermark:close.slot,unclassified:r.unclassified};

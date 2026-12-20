@@ -180,3 +180,83 @@ test('snapshot-first mixed journal atomically advances claims then delivery and 
  const tampered=JSON.parse(done);tampered.records[1].observations[0].deliveredTokenAtomic='10000001';
  await writeFile(journal,JSON.stringify(tampered));await assert.rejects(readMixedCursor(dir,scope),/checksum/);
 });
+
+test('paired cursor shares one finalized snapshot, reconciles inventory and overlapping receipts, and blocks partial or inconsistent observations',async t=>{
+ const {initializeMixedCursor}=await import('./mixed-cursor-journal.mjs');
+ const {initializeHolderCursor}=await import('./holder-cursor-journal.mjs');
+ const {readAlignedObservations,refreshAlignedObservations}=await import('./aligned-observation-review.mjs');
+ const {mkdtemp,rm,readFile}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const root=await mkdtemp(join(tmpdir(),'herd-paired-cursor-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const {all,expected,sr,mixedAnchors,payerBefore}=mixedFixture(),source=dbc.baseReceiver,recipient=a('V'),dest=a('W');
+ const ctx={network:'devnet',mode:'read-only',campaign:'paired-fixture'};
+ const supplyAtomic='240000000',limits={pageSize:2,maxPages:5,maxReceipts:5};
+ const opening=[{account:source,owner:dbc.treasury,atomicAmount:'40000000'},{account:dbc.baseVault,owner:AUTH,atomicAmount:'100000000'},{account:damm.baseVault,owner:DAUTH,atomicAmount:'100000000'},{account:dest,owner:recipient,atomicAmount:'0'}];
+ const mixed={...ctx,claimScopes:scopes,opening:sr.opening,anchors:mixedAnchors,supplyAtomic,limits};
+ const holder={...ctx,mint:dbc.mint,treasury:dbc.treasury,trackedOwners:[recipient],buyScopes:scopes.map(q=>({...q,decimals:6})),opening:{slot:5,asOf:5000,accounts:opening},anchors:[dbc.mint,...opening.map(a=>a.account)].map(address=>({address,signature:old,slot:5})),supplyAtomic,limits};
+ async function setup(label){
+  const mixedDir=join(root,label,'mixed'),holderDir=join(root,label,'holder');
+  await initializeMixedCursor(mixedDir,mixed);await initializeHolderCursor(holderDir,holder);
+  return {...ctx,mixedDir,holderDir};
+ }
+ // Every RPC call is synthetic; the adapter rejects unexpected methods and
+ // permits one snapshot for both cursors rather than two potentially different slots.
+ function rpc(slot,{omitHolderClaim=false,alterHolderClaim=false,timeoutHolder=false}={}){
+  const calls=[];let txReads=0,holderPhase=false;
+  const f=adapter(all,{finalized:13});
+  const call=async(method,params)=>{
+   calls.push(method);
+   if(method==='getMultipleAccounts'){
+    assert.equal(calls.filter(x=>x===method).length,1);
+    assert.equal(params[1].commitment,'finalized');
+    return {context:{slot},value:params[0].map(k=>{
+     if(k===dbc.treasury)return {owner:SYSTEM,executable:false,lamports:slot===11?String(payerBefore):sr.closing.treasuryLamports,data:['','base64'],space:0};
+     if(k===dbc.mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,supply:supplyAtomic,decimals:6,mintAuthority:null,freezeAuthority:null}}}};
+     const r=opening.find(a=>a.account===k);assert(r);
+     const amount=slot>=12&&k===source?'30000000':slot>=12&&k===dest?'10000000':r.atomicAmount;
+     return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{state:'initialized',mint:dbc.mint,owner:r.owner,tokenAmount:{decimals:6,amount}}}}};
+    })};
+   }
+   if(method==='getSignaturesForAddress'&&params[0]===dbc.mint)holderPhase=true;
+   if(method==='getSignaturesForAddress'&&holderPhase&&omitHolderClaim){
+    // Omit the first claim from all the holder indexes only, without
+    // changing the mint balances. The individual reconciliation can pass.
+    const rows=all.filter(r=>r.signature!==all[0].signature);
+    return adapter(rows,{finalized:13}).call(method,params);
+   }
+   if(method==='getTransaction'){
+    txReads++;
+    if(holderPhase&&timeoutHolder)throw Error('fixture holder transport timeout');
+    const tx=await f.call(method,params);
+    if(holderPhase&&alterHolderClaim&&params[0]===all[0].signature){const x=structuredClone(tx);x.meta.logMessages=['different representation'];return x}
+    return tx;
+   }
+   if(method==='getBlock'&&holderPhase&&omitHolderClaim&&params[0]===10)return {blockTime:10,signatures:[all[0].signature]};
+   return f.call(method,params);
+  };
+  return {call,calls};
+ }
+ const config=await setup('good'),run=(cfg,r,ex=[])=>refreshAlignedObservations({...cfg,call:r.call,expectedSettlements:ex});
+ assert.equal((await readAlignedObservations(config)).reason,'opening-only-no-reviewed-window');
+ const first=rpc(11),r1=await run(config,first);
+ assert.equal(first.calls.filter(x=>x==='getMultipleAccounts').length,1);
+ assert.equal(r1.status,'aligned-observations-not-eligibility');assert.equal(r1.sharedIndexReceipts,2);assert.equal(r1.observedInventoryAtomic,'40000000');
+ const last=rpc(13),r2=await run(config,last,expected);
+ assert.equal(r2.watermark,13);assert.equal(r2.mixedReceipts,4);assert.equal(r2.holderReceipts,3);assert.equal(r2.matchedReceipts,3);
+ assert.equal(r2.observedInventoryAtomic,'30000000');assert.equal(r2.observedTotals.rewardPaidLamports,'20000');assert.equal(r2.observedSponsoredAtomic,'0');assert.equal(r2.eligibleRecipients,0);assert.equal(r2.transactionsSent,0);
+ assert.deepEqual(await readAlignedObservations(config),r2);
+ assert.deepEqual(await run(config,rpc(13)),r2); // no duplicate recorded or sent
+ const timeout=await setup('timeout');await assert.rejects(run(timeout,rpc(11,{timeoutHolder:true})),/fixture holder transport timeout/);
+ assert.equal((await readAlignedObservations(timeout)).reason,'watermarks-not-aligned');
+ // Explicit later review, with no repeated settlement expectations, recovers
+ // the read-only lagging cursor without replaying a completed action.
+ assert.equal((await run(timeout,rpc(11))).sharedIndexReceipts,2);
+ const omitted=await setup('omitted'),missing=await run(omitted,rpc(11,{omitHolderClaim:true}));
+ assert.equal(missing.status,'blocked-paired-observation');assert.match(missing.reason,/shared-(closing-anchors-mismatch|receipt-missing)/);
+ assert.equal(missing.transactionsSent,0);assert.equal(Object.hasOwn(missing,'observedTotals'),false);
+ const altered=await setup('altered'),mismatch=await run(altered,rpc(11,{alterHolderClaim:true}));
+ assert.equal(mismatch.reason,'shared-receipt-evidence-mismatch');assert.equal(Object.hasOwn(mismatch,'observedInventoryAtomic'),false);
+ const wrong=rpc(11);await assert.rejects(run({...config,network:'mainnet-beta'},wrong),/Devnet/);assert.equal(wrong.calls.length,0);
+ // No local evidence contains full raw transaction objects or private RPC URLs.
+ const stored=await readFile(join(config.holderDir,'holder-cursor-readonly.json'),'utf8');
+ assert.equal(stored.includes('preTokenBalances'),false);
+});

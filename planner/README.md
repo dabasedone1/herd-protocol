@@ -9,3 +9,5 @@ Persisted simulation state is atomic and fsynced on supported Linux volumes, wit
 Remaining implementation: finalized program-specific swap/claim decoding and complete cursor/backfill, transaction ordering and chain reconciliation, fixed verified pool/treasury/mint policy, actual candidate discovery and cost quotes, fee/rent/slippage reserves, bounded buyback and distribution executor with finality journal and separate custody, receipt-linked settlement, retries/expiry handling, pause controls and independent security review. Current plans cannot trigger payments. Never use production credentials or keys in this repo.
 
 See [packet-round journal and delivery evidence](PACKET-ROUND.md) for the independent single-round fixture checks and historical native delivery-cost reconciliation.
+
+See [paired cursor and Site readiness review](ALIGNED-OBSERVATIONS.md) for the separate read-only observation/freshness checks.
