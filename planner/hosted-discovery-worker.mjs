@@ -7,6 +7,8 @@ import {pathToFileURL} from 'node:url';
 import {PROGRAMS,makeReadRpc,persistSample} from './pump-discovery.mjs';
 import {scanHeliusWindow,verifyFinalizedHead} from './helius-discovery-window.mjs';
 import {screenObservedWallets} from './wallet-screen.mjs';
+import {reviewPrelaunchQueue,appendPositiveExclusions} from './prelaunch-queue.mjs';
+import {custodyConfig} from './custody-config.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
 export const INTERVAL=120000, DAILY_CAP=720, MAX_ESTIMATED_CREDITS_PER_TICK=40;
@@ -27,7 +29,7 @@ export function reserveTick(db,now){
  db.prepare('INSERT INTO attempts VALUES(?,?,?)').run(bucket,day,'reserved');db.exec('COMMIT');return {status:'reserved',bucket,count:count+1};
  }catch(e){db.exec('ROLLBACK');throw e}
 }
-export async function runHostedTick({directory,call,clock=Date.now,scan=scanHeliusWindow,head=verifyFinalizedHead,screen=screenObservedWallets}){
+export async function runHostedTick({directory,call,clock=Date.now,scan=scanHeliusWindow,head=verifyFinalizedHead,screen=screenObservedWallets,review=reviewPrelaunchQueue,custody=custodyConfig({})}){
  const db=openBudget(directory);
  try{
  const reservation=reserveTick(db,clock());
@@ -43,8 +45,9 @@ export async function runHostedTick({directory,call,clock=Date.now,scan=scanHeli
  }
  const indexed=persistSample(join(directory,'observations.sqlite'),{...common,snapshotSlot:slot,asOf:clock(),sources,observations:rows});
  let screening;try{screening=await screen({path:join(directory,'observations.sqlite'),call,clock,minContextSlot:slot})}catch{screening={status:'screening-failed',eligibleRecipients:0}}
+ let queue;try{const statePath=join(directory,'observations.sqlite');appendPositiveExclusions(statePath,custody.exclusions);const q=review(statePath,{asOf:clock()});queue={status:q.status,reviewableCount:q.reviewableCount,eligibleRecipients:0}}catch{queue={status:'review-unavailable',eligibleRecipients:0}}
  db.prepare('UPDATE attempts SET status=? WHERE bucket=?').run('complete',reservation.bucket);
- return {...common,status:'sample-indexed',slot,bucket:reservation.bucket,sources,screening,observedTransactions:rows.length,inserted:indexed.inserted,uniqueObservedWallets90d:indexed.uniqueObservedWallets90d,attemptsToday:reservation.count,estimatedDailyCreditCeiling:DAILY_CAP*MAX_ESTIMATED_CREDITS_PER_TICK};
+ return {...common,status:'sample-indexed',slot,bucket:reservation.bucket,sources,screening,queue,custodyStatus:custody.status,observedTransactions:rows.length,inserted:indexed.inserted,uniqueObservedWallets90d:indexed.uniqueObservedWallets90d,attemptsToday:reservation.count,estimatedDailyCreditCeiling:DAILY_CAP*MAX_ESTIMATED_CREDITS_PER_TICK};
  }catch(e){db.prepare('UPDATE attempts SET status=? WHERE bucket=?').run('incomplete',reservation.bucket);throw e}
  }finally{db.close()}
 }
@@ -53,10 +56,11 @@ async function main(){
  const url=process.env.HERD_MAINNET_RPC_URL;check(url&&new URL(url).hostname==='mainnet.helius-rpc.com','Dedicated Helius endpoint required');
  check(process.env.RAILWAY_VOLUME_MOUNT_PATH||process.env.HERD_DISCOVERY_STATE_DIR,'Persistent discovery volume required');
  const directory=resolve(process.env.HERD_DISCOVERY_STATE_DIR||join(process.env.RAILWAY_VOLUME_MOUNT_PATH,'mainnet-discovery'));
+ const custody=custodyConfig(process.env);
  let failures=0;
  console.log(JSON.stringify({...common,status:'worker-started',intervalMs:INTERVAL}));
  do{
-  try{const r=await runHostedTick({directory,call:makeReadRpc(url,{maxCalls:12})});console.log(JSON.stringify(r));failures=0}
+  try{const r=await runHostedTick({directory,custody,call:makeReadRpc(url,{maxCalls:12})});console.log(JSON.stringify(r));failures=0}
   catch(e){failures++;const m=String(e.message);console.error(JSON.stringify({...common,status:'sample-failed',consecutiveFailures:failures,reason:/^Read-only mainnet RPC failed: [A-Za-z]+$/.test(m)?m:'Incomplete scan or persistent state error'}));if(failures>=3||process.argv.includes('--once')){process.exitCode=2;return}}
   if(process.argv.includes('--once'))return;
   await new Promise(resolve=>setTimeout(resolve,Math.max(100,INTERVAL-Date.now()%INTERVAL)));
