@@ -1,1 +1,1 @@
-{"name":"herd-devnet-signer-rehearsal","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"test":"node --test *.test.mjs","proof":"node live-devnet-proof.mjs"},"dependencies":{"@solana/web3.js":"1.98.4"}}
+{"name":"herd-devnet-signer-rehearsal","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"test":"node --test *.test.mjs","proof":"node live-devnet-proof.mjs"},"dependencies":{"@solana/web3.js":"1.98.4","@turnkey/sdk-server":"8.12.0"}}
