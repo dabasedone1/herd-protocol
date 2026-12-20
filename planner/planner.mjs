@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdir,open,readFile,rename,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {RANKS} from '../analytics.mjs';
-import {baselineFeePolicy,normalizeFeePolicy,validateSchedule,feePolicyAt,scheduleFeePolicy,splitPolicyFee} from './fee-policy.mjs';
+import {launchFeePolicy,baselineFeePolicy,normalizeFeePolicy,validateSchedule,feePolicyAt,scheduleFeePolicy,splitPolicyFee} from './fee-policy.mjs';
 export const INTERVAL=900000;
 const fail=(ok,msg)=>{if(!ok)throw Error(msg)};
 const amount=x=>{fail(typeof x==='string'&&/^(0|[1-9]\d{0,19})$/.test(x),'Invalid exact integer');const n=BigInt(x);fail(n<=18446744073709551615n,'Amount exceeds u64');return n};
@@ -12,6 +12,12 @@ const millis=x=>{fail(Number.isSafeInteger(x)&&x>=0,'Invalid timestamp');return 
 const sum=xs=>xs.reduce((a,b)=>a+b,0n);
 const add=(a,b)=>String(BigInt(a)+BigInt(b));
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+// New launch campaigns use the confirmed split. Keep replay fixtures unchanged.
+export function initialLaunchState(campaign,startBoundary){
+ const state=initialState(campaign,startBoundary);
+ state.feePolicies=[launchFeePolicy(startBoundary)];
+ return state;
+}
 const blank=()=>({fees:'0',airdrop:'0',reward:'0',reserve:'0',liquidity:'0',rewardReserved:'0',airdropReserved:'0',owed:[],lots:[],dropReservations:[],seen:[],rounds:[]});
 export function initialState(campaign,startBoundary){id(campaign);millis(startBoundary);fail(startBoundary%INTERVAL===0,'Boundary alignment');return {version:2,network:'devnet',mode:'fixture-only',campaign,boundary:startBoundary,policy:null,feePolicies:[baselineFeePolicy(startBoundary)],...blank()}};
 function credit(rows,wallet,n){const row=rows.find(x=>x.wallet===wallet);if(row)row.amount=add(row.amount,n);else rows.push({wallet,amount:String(n)})}
