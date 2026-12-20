@@ -17,3 +17,5 @@ See [fixed opening and paired live validation](PAIRED-LIVE-VALIDATION.md) for th
 See [offline signed-message verification and fixed live evidence](PAIRED-LIVE-VALIDATION.md#cryptographic-signed-message-check-offline-no-new-signatures) for cryptographic checks of the existing private historical receipts (not proof of chain finality or metadata).
 
 See [runtime incident capture](RUNTIME-INCIDENT.md) for the development-only durable stop and bounded unknown-receipt evidence tool. This is not a recovery or classification authorization.
+
+See the [unified deployment, runtime and pinned Site review](ALIGNED-OBSERVATIONS.md#unified-deployment--full-log--pinned-site-report-review) for the current read-only readiness gate, which binds the fixed historical receipt projection to the previously reviewed operator evidence without authorizing launch or spending.

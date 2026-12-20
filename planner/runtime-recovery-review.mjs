@@ -13,8 +13,13 @@ export function reviewDevnetRuntimeWindow({network,mode,from,to,now,hasMore,rows
   const {observedAt,attributes:a,message}=row??{};
   check(nat(observedAt)&&observedAt>=from&&observedAt<=to&&a&&typeof a==='object'&&!Array.isArray(a)&&typeof message==='string','Invalid structured runtime row');
   // An independent discovery process is not the devnet analytics worker.
-  if(component(a)==='supervisor'&&a.child==='analytics'&&a.event==='exited')events.push({kind:'fault',observedAt,reason:'analytics-exited'});
-  if(component(a))continue;
+  if(component(a)){
+   // Component-labelled rows cannot hide a nonzero send flag behind a
+   // discovery/supervisor label, including a nonzero flag before recovery.
+   if(Object.hasOwn(a,'transactionsSent')&&a.transactionsSent!==0)events.push({kind:'fault',observedAt,reason:'unsafe-component-report',reportedTransactions:true});
+   else if(component(a)==='supervisor'&&((a.child==='analytics'&&a.event==='exited')||(a.event==='stopping'&&a.reason==='analytics-exit')))events.push({kind:'fault',observedAt,reason:'analytics-exited'});
+   continue;
+  }
   if(message.startsWith('Read-only tick failed:')||message==='Runner configuration rejected'){events.push({kind:'fault',observedAt,reason:'worker-read-failed'});continue}
   if(!Object.hasOwn(a,'status'))continue;
   if(a.status==='already processed'&&a.transactionsSent===0)continue;

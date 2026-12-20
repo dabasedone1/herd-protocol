@@ -102,3 +102,63 @@ transactions sent. The new runtime recovery reviewer returned
 at the preceding day's 20:45 boundary (updated 20:57:09), so the separate
 Site gate still returned `blocked-site-not-aligned`. These are structured
 runtime and Site reports, not independently obtained raw chain state.
+
+## Unified deployment + full log + pinned Site report review
+
+The historical Site check is now reusable independently of current runtime
+health. `checkPinnedSiteReceipts` pins the SHA-256 of a canonical projection of
+all fifteen historical receipt rows and the separate isolated funding row,
+derived from the exact previously reviewed operator export. The canonical
+projection includes receipt type/signature, slot, time, volume, claimed
+lamports, airdrop amount, and each holder purchase and reward payment. A
+redistribution that preserves the aggregate is not accepted. Reordering
+display rows does not change the digest. The pin includes no private raw
+receipt contents or new on-chain evidence. Fixed conversion and retention
+display arithmetic are checked for the one historical test recipient; they
+are not current campaign-wide retention measurements.
+
+Use `reviewCombinedDevnetReadiness` from `combined-readiness.mjs`, with:
+- `network: 'devnet', mode: 'read-only', now` (UTC epoch ms);
+- `scope: RAILWAY_SCOPE` and the complete service-scoped RailQL response
+  `query`, including environment, UTC range, warnings, page flags and columns
+  timestamp, service, deployment, message, attributes, in that order;
+- latest deployment observation `deployment` with id, status, serviceId,
+  environmentId, branch (main), commitHash and updatedAt, and its actual read
+  time `observedDeploymentAt` in epoch ms;
+- saved Site `snapshot` and `tick`.
+
+Check the source scope and complete page before calling. The reviewer checks
+all rows, including fault rows and component-labelled nonzero transaction
+flags. Four clean consecutive quarters must come from the current running
+deployment, not a former deployment; ambiguous duplicate cross-deployment
+boundaries are excluded. The Site must be current and aligned with that clean
+suffix. A missing page, invalid time or scope, crashed service, incorrect
+historical row, stale Site or unsafe log report blocks the combined gate.
+Output contains only report-level status, aggregate historical totals and
+zero authorization; even a consistent report does not confer live eligibility,
+spending, authenticated chain history, launch approval or security review.
+
+**Observed December 21, 2026, approximately 06:25 UTC+8:** The read-only
+Site report independently matched the historical export's normalized digest
+`2855261e6880a9e986693c9bb03350195c1ca67f1f9238b08933e7b38dce98d5`.
+15 receipt rows, 1,224,126,164 volume lamports, 27,828,931 claimed lamports
+and 14,757,766 paid lamports remain consistent with that historical data.
+The Site was still at the previous day's 20:45 boundary. The complete service
+log window from 04:30 to 06:25 had clean boundaries at 04:30, 04:45 and
+05:00, 11 blocked entries referring to the same unknown signature at 05:15,
+and no subsequent successful reports. Latest deployment CRASHED; zero
+reported sends and zero postincident clean quarters. The unified review
+returned blocked-review-required with deployment, consecutive-round, and
+Site freshness blockers. This is a new comparison of read-only reports
+against the known historical pin, not a new devnet settlement or independent
+RPC proof. No raw receipt for the new unknown signature has been admitted.
+
+Tests include source scope, missing pages, old/mixed deployments, unsafe
+component flags and mutated receipt projections. To include the optional
+private historical export regression, supply its existing local path via
+`HERD_PRIVATE_FIXED_EXPORT` and run
+`node --test *.test.mjs planner/*.test.mjs`. That test uses original historical
+receipt rows with synthetic deployment/log times and holder balance fixtures;
+the actual Site / Railway comparison above is separate. Do not commit the
+private export. No network calls, deployment or transaction submission are
+performed by the new reviewer.
