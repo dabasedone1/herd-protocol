@@ -44,3 +44,34 @@ test('reject tampered costs, signer, native/token deltas, duplicate/unknown reci
   x=>x.receipt.transaction.message.instructions[4].programId=SYSTEM
  ]){const f=fixture();edit(f);assert.throws(()=>auditDropPacket(f))}
 });
+
+test('durable delivery exclusion index replays identical receipts and retains repeated recipients across rounds',async t=>{
+ const {mkdtempSync,rmSync,statSync}=await import('node:fs'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const {initializeDeliveryExclusions,appendDeliveryFixtures,readDeliveryExclusions,appendObservedDeliveryReceipts}=await import('./delivery-exclusion-index.mjs');
+ const dir=mkdtempSync(join(tmpdir(),'herd-delivery-exclusions-')),path=join(dir,'db');t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const f=fixture(),scope={...f.scope,network:'devnet',mode:'fixture-only',campaign:'fixture-campaign'};delete scope.recipients;
+ const receipt=(signature,slot)=>{
+  const tx=structuredClone(f.receipt);tx.slot=slot;tx.blockTime=slot;tx.transaction.signatures=[signature,'fixture-other'];
+  return {signature,slot,time:slot*1000,finalized:true,tx};
+ };
+ initializeDeliveryExclusions(path,scope);
+ assert.equal(statSync(path).mode&0o777,0o600);
+ const r1=receipt('fixture-one',101),r2=receipt('fixture-two',102);
+ assert.equal(appendDeliveryFixtures(path,scope,[r1]).newReceipts,1);
+ const v=readDeliveryExclusions(path,scope);
+ assert.deepEqual(v.excludedWallets,['wallet1','wallet2']);assert.equal(v.deliveryCount,2);assert.equal(v.eligibleRecipients,0);
+ assert.equal(appendDeliveryFixtures(path,scope,[r1]).replays,1);assert.equal(readDeliveryExclusions(path,scope).revision,v.revision);
+ // An otherwise valid same-signature receipt at a different slot is a conflict.
+ const conflict=receipt('fixture-one',103);
+ assert.throws(()=>appendDeliveryFixtures(path,scope,[r2,conflict]),/Conflicting/);
+ assert.equal(readDeliveryExclusions(path,scope).receiptCount,1);
+ const malformed=receipt('fixture-bad',104);malformed.tx.meta.postBalances[0]++;
+ assert.throws(()=>appendDeliveryFixtures(path,scope,[r2,malformed]),/native balance/);
+ assert.equal(readDeliveryExclusions(path,scope).revision,v.revision);
+ assert.equal(appendDeliveryFixtures(path,scope,[r2]).newReceipts,1);
+ const latest=readDeliveryExclusions(path,scope);
+ assert.equal(latest.receiptCount,2);assert.equal(latest.deliveryCount,4);assert.equal(latest.repeatDeliveryCount,2);assert.deepEqual(latest.excludedWallets,v.excludedWallets);assert.notEqual(latest.revision,v.revision);assert.equal(latest.completeHistoryVerified,false);
+ assert.throws(()=>appendObservedDeliveryReceipts(path,scope,[r1]),/read-only|observations/);
+ assert.throws(()=>readDeliveryExclusions(path,{...scope,source:'other'}),/scope mismatch/);
+ assert.throws(()=>appendDeliveryFixtures(path,scope,[{...r1,finalized:false}]),/finalized/);
+});

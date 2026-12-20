@@ -239,6 +239,30 @@ test('scoped raw discovery collects only self-funded buys; exclusions and unknow
   const before=calls,excluded=await observeRankedDevnetWallets(path,config,{...opts,excludedWallets:[wallet]});
   assert.equal(excluded.observations.length,0);assert.equal(calls,before);
   await assert.rejects(observeRankedDevnetWallets(path,config,{...opts,asOf:asOf+300001,clock:()=>asOf+300001}),/stale source/);
+  // The monotone delivery exclusion index can block a wallet even if its
+  // fresh mocked token account query is empty. A concurrent delivery blocks the result.
+  const {initializeDeliveryExclusions,appendObservedDeliveryReceipts,readDeliveryExclusions}=await import('./delivery-exclusion-index.mjs');
+  const {observeRankedWithDeliveryHistory}=await import('./wallet-observation.mjs');
+  const deliveryPath=join(dir,'delivery'),deliveryScope={network:'devnet',mode:'read-only',campaign:'herdtest',mint:TESTNET.mint,treasury:TESTNET.treasury,payer:TESTNET.treasury,source:'U'.repeat(32)};
+  const dest='V'.repeat(32),names=[deliveryScope.treasury,deliveryScope.source,TESTNET.mint,wallet,dest,TOKEN],ds='Y'.repeat(64);
+  const row=(account,owner,amount)=>({accountIndex:names.indexOf(account),owner,mint:TESTNET.mint,programId:TOKEN,uiTokenAmount:{decimals:6,amount}});
+  const delivery={signature:ds,slot:11,time:asOf,finalized:true,tx:{slot:11,blockTime:asOf/1000,transaction:{signatures:[ds],message:{
+   accountKeys:names.map((pubkey,i)=>({pubkey,signer:i===0,writable:[0,1,4].includes(i)})),
+   instructions:[parsed(TOKEN,'transferChecked',{source:deliveryScope.source,destination:dest,mint:TESTNET.mint,authority:deliveryScope.treasury,tokenAmount:{decimals:6,amount:'10000000'}})]
+  }},meta:{err:null,fee:5000,innerInstructions:[],preBalances:[10000,754475,1,1000,754475,1],postBalances:[5000,754475,1,1000,754475,1],
+   preTokenBalances:[row(deliveryScope.source,deliveryScope.treasury,'20000000'),row(dest,wallet,'0')],
+   postTokenBalances:[row(deliveryScope.source,deliveryScope.treasury,'10000000'),row(dest,wallet,'10000000')]}}};
+  await assert.rejects(observeRankedWithDeliveryHistory(path,config,{...opts,deliveryPath,deliveryScope}),/ENOENT/);
+  initializeDeliveryExclusions(deliveryPath,deliveryScope);
+  let delivered=false;
+  await assert.rejects(observeRankedWithDeliveryHistory(path,config,{...opts,deliveryPath,deliveryScope,call:async(method,params)=>{
+   if(!delivered){delivered=true;appendObservedDeliveryReceipts(deliveryPath,deliveryScope,[delivery])}
+   return walletCall(method,params);
+  }}),/exclusion history changed/);
+  const priorCalls=calls,blocked=await observeRankedWithDeliveryHistory(path,config,{...opts,deliveryPath,deliveryScope});
+  assert.equal(blocked.observedPriorRecipients,1);assert.equal(blocked.observations.length,0);assert.equal(blocked.eligibleRecipients,0);assert.equal(calls,priorCalls);
+  assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).completeHistoryVerified,false);
+  assert.equal(appendObservedDeliveryReceipts(deliveryPath,deliveryScope,[delivery]).replays,1);
   // Simulate a concurrent new checkpoint during the wallet read. The results must be discarded.
   let updated=false;const anchored=stored.candidateAnchors;
   const updateCall=async(method,params)=>{

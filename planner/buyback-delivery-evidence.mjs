@@ -71,3 +71,14 @@ export function auditFixedPacketCosts(bundle){
  });
  return {digest,packets,transactionsSent:0};
 }
+
+// Bind the previously reviewed private operator export to a single public fixed
+// campaign. Raw receipt contents are used locally and never persisted in git.
+export function readFixedDeliveryObservation(bundle,campaign){
+ const {txs,digest}=inspectFixedBundle(bundle);
+ check(digest==='dcf6bc94b32a11a83b8612d06711feed1813f08446f181db20c6f76d129fed41','Unexpected fixed export digest');
+ check(Object.hasOwn(scopes,campaign),'Unknown fixed delivery campaign');
+ const s=scopes[campaign],signature=MANIFEST.find(m=>m.campaign===campaign&&m.label==='airdrop').signature,tx=txs.get(signature);
+ auditDropPacket({network:'devnet',receipt:tx,scope:{payer:s.payer,treasury:s.treasury,source:s.source,mint:s.mint,recipients:[{wallet:s.recipient,destination:s.destination}]}});
+ return {scope:{network:'devnet',mode:'read-only',campaign,payer:s.payer,treasury:s.treasury,source:s.source,mint:s.mint},receipt:{signature,slot:tx.slot,time:tx.blockTime*1000,finalized:true,tx},rawReceiptSourceAuthenticated:false,transactionsSent:0};
+}

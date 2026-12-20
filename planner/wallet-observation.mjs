@@ -89,3 +89,16 @@ export async function observeRankedDevnetWallets(path,config,{asOf,excludedWalle
  check(JSON.stringify(start.checkpoints)===JSON.stringify(end.checkpoints)&&JSON.stringify(start.queue.slice(0,limit))===JSON.stringify(end.queue.slice(0,limit)),'Discovery changed during observation; discard results');
  return {...out,rankedObservations:start.queue.length,deferredObservations:start.queue.length-wallets.length,sourceCheckpoints:start.checkpoints};
 }
+
+// Integration path for a read-only ranked observation with durable positive
+// delivery exclusions. External opt-outs/reservations are additional evidence;
+// neither source is asserted complete. Recheck the exclusion revision after reads.
+export async function observeRankedWithDeliveryHistory(path,config,{deliveryPath,deliveryScope,excludedWallets,...options}){
+ const {readDeliveryExclusions}=await import('./delivery-exclusion-index.mjs');
+ check(deliveryScope?.mode==='read-only'&&deliveryScope.mint===TESTNET.mint&&deliveryScope.treasury===TESTNET.treasury&&Array.isArray(excludedWallets),'Expected HERDTEST delivery index and external exclusions');
+ const start=readDeliveryExclusions(deliveryPath,deliveryScope);
+ const out=await observeRankedDevnetWallets(path,config,{...options,excludedWallets:[...new Set([...excludedWallets,...start.excludedWallets])]});
+ const end=readDeliveryExclusions(deliveryPath,deliveryScope);
+ check(start.revision===end.revision,'Delivery exclusion history changed during observation; discard results');
+ return {...out,observedPriorDeliveries:start.deliveryCount,observedPriorRecipients:start.excludedWallets.length,recipientHistoryVerified:false};
+}
