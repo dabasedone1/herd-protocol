@@ -15,3 +15,12 @@ function meta(){
 }
 test('exact output and fee debit preserve delivery and reward allocations',()=>{const v=verifyBuybackReceipt(meta(),d.tx,fee);assert.equal(v.boughtTokenAtomic,MINIMUM);assert.equal(v.deliveryReserveLamports,DELIVERY_RESERVE);assert.equal(v.airdropRemainingLamports,779475);assert.equal(v.uncommittedAfterDeliveryReserveLamports,20000);assert.equal(v.rewardAllocationProtectedLamports,3600000);});
 test('reject slippage, unexpected debit, rent residue or vault mismatch',()=>{for(const f of [m=>m.postBalances[0]--,m=>m.postBalances[idx(WRAPPED)]=1,m=>m.postTokenBalances[0].uiTokenAmount.amount='1',m=>m.postTokenBalances[2].uiTokenAmount.amount='1']){const m=meta();f(m);assert.throws(()=>verifyBuybackReceipt(m,d.tx,fee));}});
+import {proveExpiredBuybackAttempt} from './funded-buyback-settlement.mjs';
+test('recovery rejects unknown, potentially sent or mismatched journal before accessing signer',async()=>{
+ const p={a:USERS[0],r:USERS[1],s:SCOPE.execution,t:SCOPE.treasury,org:'311a24fb-8008-43f3-9180-65f632bdb6d6'};
+ const old={state:'reserved',activity:'01a29580-e5a8-794a-9cf4-1282b45290b4',signature:null,fee:5000,hash:h,scope:JSON.stringify([p.a,p.r,p.s,p.t,p.org])};
+ let calls=0;const client={getActivity:async()=>{calls++;return {activity:{}}}},call=async()=>{calls++;throw Error('unreachable')};
+ for(const v of [null,{...old,signature:'known'},{...old,state:'broadcast-unknown'},{...old,activity:'other'},{...old,scope:'other'}])await assert.rejects(proveExpiredBuybackAttempt({old:v,p,client,call}));
+ assert.equal(calls,0);
+ await assert.rejects(proveExpiredBuybackAttempt({old,p,client,call}));assert.equal(calls,1);
+});
