@@ -81,7 +81,7 @@ test('unknown, failed, late or cross-index-missing evidence suppresses all candi
  const f=adapter();await assert.rejects(reviewDualPoolHistory({...config,anchors:config.anchors.slice(0,-1),call:f.call}),/Missing pinned/);assert.deepEqual(f.calls,[]);
 });
 
-test('mixed continuous review checks two claims, an expected delivery and an expected reward against opening/closing balances',async()=>{
+function mixedFixture(){
  const c1=claim(dbc),c2=claim(damm,{slot:11,signature:'U'.repeat(64),claimed:200000});
  c2.tx.meta.preBalances[0]=c1.tx.meta.postBalances[0];c2.tx.meta.postBalances[0]=c2.tx.meta.preBalances[0]+195000;
  const recipient=a('V'),dest=a('W'),rewardWallet=a('X'),deliverySig='Y'.repeat(64),rewardSig='Z'.repeat(64),inventorySource=dbc.baseReceiver;
@@ -96,6 +96,10 @@ test('mixed continuous review checks two claims, an expected delivery and an exp
  ];
  const sr={source:inventorySource,opening:{slot:5,treasuryLamports:'10000000',inventoryRaw:'40000000'},closing:{slot:13,treasuryLamports:String(payerBefore-30000),inventoryRaw:'30000000'},expectedSettlements:expected};
  const mixedAnchors=[...config.anchors,{address:inventorySource,signature:old,slot:5}];
+ return {all,expected,sr,mixedAnchors,payerBefore};
+}
+test('mixed continuous review checks two claims, an expected delivery and an expected reward against opening/closing balances',async()=>{
+ const {all,expected,sr,mixedAnchors}=mixedFixture();
  const run=(receipts=all,review=sr,extra={})=>reviewDualPoolHistory({...config,anchors:mixedAnchors,settlementReview:review,call:adapter(receipts,{finalized:13}).call,...extra});
  const r=await run();
  assert.equal(r.status,'observed-not-committed');assert.deepEqual(r.observations.map(x=>x.kind),['self-paid-claim','self-paid-claim','expected-delivery','expected-reward']);
@@ -114,4 +118,65 @@ test('mixed continuous review checks two claims, an expected delivery and an exp
  await assert.rejects(run(all,sr,{anchors:config.anchors}),/Missing pinned/);
  await assert.rejects(run(all,{...sr,expectedSettlements:[...expected,expected[0]]}),/Duplicate/);
  await assert.rejects(run(all,sr,{throughSlot:12}),/window mismatch/);
+});
+
+test('snapshot-first mixed journal atomically advances claims then delivery and reward; restart, expiry, replay and tampering fail closed',async t=>{
+ const {initializeMixedCursor,readMixedCursor,refreshMixedCursor}=await import('./mixed-cursor-journal.mjs');
+ const {mkdtemp,rm,readFile,writeFile,stat}=await import('node:fs/promises'),{join}=await import('node:path'),{tmpdir}=await import('node:os');
+ const dir=await mkdtemp(join(tmpdir(),'herd-mixed-cursor-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const {all,expected,sr,mixedAnchors,payerBefore}=mixedFixture();
+ const scope={network:'devnet',mode:'read-only',campaign:'fixture-cursor'};
+ const opening={...scope,claimScopes:scopes,opening:sr.opening,anchors:mixedAnchors,supplyAtomic:'1000000000000000',limits:{pageSize:2,maxPages:5,maxReceipts:5}};
+ const snapshot=(slot,treasuryLamports,inventoryRaw)=>({context:{slot},value:[
+  {owner:SYSTEM,executable:false,lamports:treasuryLamports,data:['','base64'],space:0},
+  {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{state:'initialized',mint:dbc.mint,owner:dbc.treasury,tokenAmount:{decimals:6,amount:inventoryRaw}}}}},
+  {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,decimals:6,supply:opening.supplyAtomic,mintAuthority:null,freezeAuthority:null}}}}
+ ]});
+ const firstSnap=snapshot(11,String(payerBefore),'40000000'),lastSnap=snapshot(13,sr.closing.treasuryLamports,sr.closing.inventoryRaw);
+ const make=(snap,rows=all,opts={})=>{
+  const f=adapter(rows,{finalized:13,...opts}),calls=[];
+  return {calls,call:async(method,params)=>{
+   calls.push(method);
+   if(method==='getMultipleAccounts'){assert.deepEqual(params[0],[dbc.treasury,dbc.baseReceiver,dbc.mint]);assert.equal(params[1].commitment,'finalized');return structuredClone(snap)}
+   return f.call(method,params)
+  }};
+ };
+ const run=(source,ex=[])=>refreshMixedCursor(dir,{...scope,expectedSettlements:ex,call:source.call});
+ const journal=join(dir,'mixed-settlement-readonly.json');
+ const init=await initializeMixedCursor(dir,opening);assert.equal(init.watermark,5);
+ assert.equal((await stat(journal)).mode&0o777,0o600);
+ assert.equal(init.spendableLamports,'0');assert.equal(init.transactionsSent,0);
+ const f1=make(firstSnap),r1=await run(f1);
+ assert.equal(r1.watermark,11);assert.equal(r1.newObservedReceipts,2);assert.equal(r1.observedTotals.grossClaimLamports,'300000');assert.equal(r1.observedTotals.claimNetworkFeesLamports,'10000');
+ assert.equal(f1.calls.filter(m=>m==='getTransaction').length,2);
+ assert.equal((await readMixedCursor(dir,scope)).observedCheckpoint.treasuryLamports,String(payerBefore));
+ const before=await readFile(journal,'utf8');
+ // Untracked or missing expected receipt, cost/identity errors and failures
+ // must leave the durable checkpoint byte-for-byte unchanged.
+ const incorrect=structuredClone(expected);incorrect[1].payments[0].lamports='20001';
+ const deny=await run(make(lastSnap),incorrect);
+ assert.equal(deny.status,'blocked-unclassified');assert.equal(deny.watermark,11);assert.equal(deny.cursorCommitted,false);assert.equal(await readFile(journal,'utf8'),before);
+ const badSnap=structuredClone(lastSnap);badSnap.value[1].data.parsed.info.owner=a('2');
+ await assert.rejects(run(make(badSnap),expected),/Invalid pinned inventory/);assert.equal(await readFile(journal,'utf8'),before);
+ const badMint=structuredClone(lastSnap);badMint.value[2].data.parsed.info.mintAuthority=dbc.treasury;
+ await assert.rejects(run(make(badMint),expected),/Mint supply or authority/);
+ const wrongBalance=structuredClone(lastSnap);wrongBalance.value[0].lamports='1';
+ const badClose=await run(make(wrongBalance),expected);assert.equal(badClose.status,'blocked-unclassified');assert.equal(await readFile(journal,'utf8'),before);
+ await assert.rejects(run(make(lastSnap,all.slice(2),{missingAnchor:true}),expected),/anchor missing/);
+ const timeout=make(lastSnap);await assert.rejects(refreshMixedCursor(dir,{...scope,expectedSettlements:expected,call:async(m,p)=>m==='getTransaction'?Promise.reject(Error('fixture timeout')):timeout.call(m,p)}),/fixture timeout/);
+ assert.equal(await readFile(journal,'utf8'),before);
+ // An existing lock or stale temporary file is not reset automatically and
+ // should block before any RPC. The test removes only its own synthetic files.
+ for(const suffix of ['.lock','.tmp']){
+  const tmp=journal+suffix;await writeFile(tmp,'fixture',{flag:'wx',mode:0o600});const f=make(lastSnap);
+  await assert.rejects(run(f,expected),/EEXIST|Interrupted mixed/);assert.deepEqual(f.calls,[]);await rm(tmp);
+ }
+ const r2=await run(make(lastSnap),expected);
+ assert.equal(r2.watermark,13);assert.equal(r2.windows,2);assert.equal(r2.observedReceipts,4);assert.equal(r2.observedTotals.grossClaimLamports,'300000');assert.equal(r2.observedTotals.deliveredAtomic,'10000000');assert.equal(r2.observedTotals.rewardPaidLamports,'20000');
+ assert.equal(r2.observedCheckpoint.inventoryRaw,'30000000');assert.equal(r2.spendableTokenAmount,'0');assert.equal(r2.completeHistoryVerified,false);assert.equal(r2.transactionsSent,0);
+ const done=await readFile(journal,'utf8'),replay=make(lastSnap);await assert.rejects(run(replay,expected),/already observed/);assert.deepEqual(replay.calls,[]);
+ const unchanged=await run(make(lastSnap));assert.equal(unchanged.status,'unchanged');assert.equal(await readFile(journal,'utf8'),done);
+ const wrongScope=make(lastSnap);await assert.rejects(refreshMixedCursor(dir,{...scope,network:'mainnet-beta',expectedSettlements:[],call:wrongScope.call}),/Devnet/);assert.deepEqual(wrongScope.calls,[]);
+ const tampered=JSON.parse(done);tampered.records[1].observations[0].deliveredTokenAtomic='10000001';
+ await writeFile(journal,JSON.stringify(tampered));await assert.rejects(readMixedCursor(dir,scope),/checksum/);
 });

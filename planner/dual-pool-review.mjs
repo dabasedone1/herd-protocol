@@ -1,5 +1,6 @@
 // Bounded observation-only scan of both HERD test pool routes. Unknown activity
 // blocks the entire candidate window. No custody, cursor commit or payment intent.
+import {createHash} from 'node:crypto';
 import {collectFinalized} from './receipt-scan.mjs';
 import {inspectDbcBuyEvidence,inspectDammBuyEvidence} from './dbc-buy-evidence.mjs';
 import {inspectSelfPaidClaim,validateSelfPaidClaimScope} from './self-paid-claim.mjs';
@@ -36,11 +37,12 @@ export async function reviewDualPoolHistory({network,mode,claimScopes,anchors,pr
    try{possible.push((s.route==='dbc'?inspectDbcBuyEvidence:inspectDammBuyEvidence)(receipt,{...s,decimals:6}))}catch{}
   }
   if(possible.length!==1){reject('unsupported-or-ambiguous-receipt');continue}
+  let balanceEvidence;
   if(balanceReview){
-   try{reconcileBalanceStep(balanceReview,receipt)}catch{reject('balance-continuity-mismatch');continue}
+   try{balanceEvidence=reconcileBalanceStep(balanceReview,receipt)}catch{reject('balance-continuity-mismatch');continue}
    if(expected)balanceReview.seen.add(receipt.signature);
   }
-  observations.push({...possible[0],order:receipt.order});
+  observations.push({...possible[0],order:receipt.order,...(balanceReview?{balanceEvidence,receiptAddresses:[...receipt.addresses].sort(),receiptDigest:createHash('sha256').update(JSON.stringify(receipt.tx)).digest('hex')}: {})});
  }
  let balanceSummary=null;
  if(balanceReview){

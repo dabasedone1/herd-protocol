@@ -68,6 +68,7 @@ export function reconcileBalanceStep(review,receipt){
   check(token(m.preTokenBalances)===inventory,'Inventory opening balance discontinuity');inventory=token(m.postTokenBalances);
  }
  review.current={treasury,inventory};
+ return {before:{treasuryLamports:String(current.treasury),inventoryRaw:String(current.inventory)},after:{treasuryLamports:String(treasury),inventoryRaw:String(inventory)}};
 }
 export function finishBalanceReview(review){
  check(review.current.treasury===amount(review.closing.treasuryLamports)&&review.current.inventory===amount(review.closing.inventoryRaw),'Closing balance checkpoint mismatch');
