@@ -29,3 +29,17 @@ test('unsafe reports, worker faults, incomplete pages, stale windows and wrong s
  assert.throws(()=>run(rows,{network:'mainnet-beta'}),/Invalid bounded devnet/);
  assert.throws(()=>run([...rows,row(to+1,{})]),/Invalid structured/);
 });
+test('new supervisor degraded state cannot conceal stopped analytics behind a running discovery worker',()=>{
+ const rows=[success(b-3*I),success(b-2*I),success(b-I),success(b)];
+ const event=(child,event,extra={})=>row(b+6000,{component:'supervisor',child,event,transactionsSent:0,...extra});
+ for(const stopped of [
+  event('analytics','spawn-error'),
+  event('analytics','read-only-child-stopped',{degraded:true,analyticsStopped:true,discoveryStopped:false}),
+  event('discovery','read-only-child-stopped',{degraded:true,analyticsStopped:true,discoveryStopped:true}),
+  event('supervisor','stopping',{reason:'all-children-stopped'})
+ ]){
+  const v=run([...rows,stopped,row(b+7000,{component:'mainnet-discovery',status:'sample-indexed',transactionsSent:0})]);
+  assert.equal(v.consecutiveCleanRounds,0);assert.equal(v.status,'blocked-insufficient-consecutive-rounds');
+ }
+ assert.equal(run([...rows,event('discovery','read-only-child-stopped',{degraded:true,analyticsStopped:false,discoveryStopped:true})]).consecutiveCleanRounds,4);
+});

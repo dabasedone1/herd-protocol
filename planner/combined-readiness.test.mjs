@@ -5,7 +5,7 @@ import {TEST_RECEIPTS,TESTNET,rank,testRoundTick,classifyTestReceipt,classifyTes
 import {MANIFEST} from './export-known-devnet-receipts.mjs';
 import {inspectFixedBundle} from './fixed-receipt-reconcile.mjs';
 import {fixedSiteReceiptDigest,checkPinnedSiteReceipts,deriveOriginalActivityDigest,ORIGINAL_ACTIVITY_DIGEST} from './pinned-site-receipts.mjs';
-import {RAILWAY_SCOPE,reviewScopedRailway,reviewCombinedDevnetReadiness} from './combined-readiness.mjs';
+import {RAILWAY_SCOPE,reviewScopedRailway,reviewCombinedDevnetReadiness,reviewDevnetRecoveryReadiness} from './combined-readiness.mjs';
 const I=900000,b=1797800400000,active='a8249b38-76a6-4655-ba13-c18ac1e89405',old='12345678-1234-1234-1234-123456789abc';
 const iso=t=>new Date(t).toISOString(),stamp=t=>iso(t).replace('T',' ').replace('Z','');
 const row=(at,attrs,dep=active,msg='')=>[stamp(at),RAILWAY_SCOPE.serviceId,dep,msg,attrs];
@@ -77,10 +77,16 @@ test('original private export binds historical rows to the integrated gate; stal
  f.tick=testRoundTick(null,f.snapshot,f.now);
  const r=reviewCombinedDevnetReadiness(f);
  assert.equal(r.status,'current-fixed-devnet-reports-consistent');assert.equal(r.siteAligned,true);assert.equal(r.launchAuthorized,false);assert.equal(r.completeHistoryVerified,false);
+ const recovery=await reviewDevnetRecoveryReadiness(f);assert.equal(recovery.reportConsistencyStatus,'current-fixed-devnet-reports-consistent');assert.equal(recovery.status,'blocked-recovery-review-required');assert.equal(recovery.incidentEvidence.missing.length,2);assert.equal(recovery.restartAuthorized,false);
  const altered=structuredClone(f);const xs=altered.snapshot.activity.filter(r=>BigInt(r.volume)>0n);xs[0].volume=String(BigInt(xs[0].volume)+1n);xs[1].volume=String(BigInt(xs[1].volume)-1n);
  assert(reviewCombinedDevnetReadiness(altered).blockers.includes('fixed-site-evidence-invalid'));
  const badRetention=structuredClone(f);badRetention.snapshot.retention24h=badRetention.snapshot.retention24h===1?0:1;assert(reviewCombinedDevnetReadiness(badRetention).blockers.includes('fixed-site-evidence-invalid'));
  const stale=report(b+2*I);const rr=reviewCombinedDevnetReadiness({...stale,snapshot:f.snapshot,tick:f.tick});
  assert(rr.blockers.includes('site-report-stale'));assert.equal(rr.siteAligned,false);
  const crash=structuredClone(f);crash.deployment.status='CRASHED';assert(reviewCombinedDevnetReadiness(crash).blockers.includes('railway-deployment-not-running'));
+});
+
+test('recovery gate remains closed without incident evidence even when logs are clean',async()=>{
+ const f=report(),r=await reviewDevnetRecoveryReadiness(f);assert.equal(r.railway.latestDeploymentReady,true);assert.equal(r.incidentEvidence.status,'blocked-missing-incident-evidence');assert.equal(r.incidentEvidence.missing.length,2);assert.equal(r.restartAuthorized,false);assert.equal(r.launchAuthorized,false);
+ const invalid=await reviewDevnetRecoveryReadiness(f,[{signature:'invalid'}]);assert(invalid.blockers.includes('blocked-incompatible-incident-evidence'));assert.equal(invalid.transactionsSent,0);
 });

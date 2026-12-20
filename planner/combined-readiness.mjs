@@ -64,3 +64,21 @@ export function reviewCombinedDevnetReadiness({network,mode,now,scope,query,depl
  }
  return {...base,status:blockers.length===0&&siteAligned?'current-fixed-devnet-reports-consistent':'blocked-review-required',blockers,siteHistory,siteAligned,railway};
 }
+
+// Separate operational recovery gate: a healthy container and current Site
+// are report consistency only. Retain the known incident requirements even if
+// they fall outside a later sliding log window. No path authorizes a restart.
+export async function reviewDevnetRecoveryReadiness(input,privateIncidentBundles=[]){
+ const reports=reviewCombinedDevnetReadiness(input);
+ let incidentEvidence;
+ try{
+  const {reviewRecoveryEvidence}=await import('./review-recovery-evidence.mjs');
+  incidentEvidence=await reviewRecoveryEvidence(privateIncidentBundles);
+ }catch{
+  incidentEvidence={status:'blocked-incompatible-incident-evidence',classificationAuthorized:false,restartAuthorized:false,transactionsSent:0};
+ }
+ const blockers=[...reports.blockers];
+ if(incidentEvidence.status!=='observed-shapes-compatible-independent-review-required')blockers.push(incidentEvidence.status);
+ blockers.push('independent-incident-and-security-review-required');
+ return {...reports,status:'blocked-recovery-review-required',reportConsistencyStatus:reports.status,blockers,incidentEvidence,restartAuthorized:false,launchAuthorized:false};
+}

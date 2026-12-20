@@ -17,7 +17,7 @@ export function reviewDevnetRuntimeWindow({network,mode,from,to,now,hasMore,rows
    // Component-labelled rows cannot hide a nonzero send flag behind a
    // discovery/supervisor label, including a nonzero flag before recovery.
    if(Object.hasOwn(a,'transactionsSent')&&a.transactionsSent!==0)events.push({kind:'fault',observedAt,reason:'unsafe-component-report',reportedTransactions:true});
-   else if(component(a)==='supervisor'&&((a.child==='analytics'&&a.event==='exited')||(a.event==='stopping'&&a.reason==='analytics-exit')))events.push({kind:'fault',observedAt,reason:'analytics-exited'});
+   else if(component(a)==='supervisor'&&((a.child==='analytics'&&['exited','spawn-error','read-only-child-stopped'].includes(a.event))||(a.event==='read-only-child-stopped'&&a.analyticsStopped===true)||(a.event==='stopping'&&['analytics-exit','analytics-signal','analytics-spawn-error','all-children-stopped'].includes(a.reason))))events.push({kind:'fault',observedAt,reason:'analytics-exited'});
    continue;
   }
   if(message.startsWith('Read-only tick failed:')||message==='Runner configuration rejected'){events.push({kind:'fault',observedAt,reason:'worker-read-failed'});continue}

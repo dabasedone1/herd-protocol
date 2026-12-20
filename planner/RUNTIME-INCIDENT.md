@@ -52,3 +52,74 @@ one-round deduplication, sanitized transport failure, corrupted/local
 interrupted state and a failed durable incident write. No new real RPC read
 was performed or transaction sent. The current live unknown receipt still
 requires raw independently checked evidence and review before recovery.
+
+## Subsequent observed service recovery and independent evidence requirement
+
+At approximately 07:24 Bali time on Dec 21, 2026, the read-only Railway
+deployment list reported SUCCESS for main commit
+`f3a8eff0c704d6cda8920badcc5323c15d2dd41c`. Main was changed and deployed
+separately from this development task. A preceding deployment
+(`87e5f92014b67eb2f32e5d34cf33fdb35509b947`) identifies the 05:15 incident
+as a second exact 1,000-lamport external custody transfer, not fee revenue.
+It was itself followed by eleven blocked log entries at 06:52–06:53 for
+this additional unknown signature:
+
+```
+5waAonfax1Q9euMzMYGJy6NpeAy8fjQBa8cQHBF96zFcn3GRx2AdWKXbyN1UxnhCJQnQjyRqTRBQkcBpvJY6uJK3
+```
+
+The subsequently deployed analytics source describes this exact receipt as
+an isolated config account creation paid by an external payer,
+3,028,200 lamports in rent and 10,000 lamports fee, with zero legacy treasury
+movement. These are **claims in public deployed source code**, not new raw
+receipt evidence obtained in this review. No raw capture for either new
+incident was available here. Runtime reported three consecutive clean
+boundaries at 06:45 (reported 06:55), 07:00 and 07:15, each 15 known receipts,
+zero unclassified and zero sends. The preceding day's saved Site snapshot
+was still unchanged. No new transaction or deployment was performed by this
+task.
+
+The new supervisor keeps unrelated read-only discovery running if analytics
+stops. Its container SUCCESS status therefore cannot alone establish
+analytics health. The development reviewer now also resets clean rounds on
+the new degraded analytics-stop/spawn-error lifecycle attributes.
+
+Use the existing read-only bounded capture command at the top of this
+document for the first signature and the following for the second. Run from
+a permitted devnet RPC environment; do not retry missing/failed evidence
+blindly, share keys, or commit either private file.
+
+```sh
+node planner/validate-runtime-incident.mjs --record \
+  5waAonfax1Q9euMzMYGJy6NpeAy8fjQBa8cQHBF96zFcn3GRx2AdWKXbyN1UxnhCJQnQjyRqTRBQkcBpvJY6uJK3 \
+  "$HOME/Desktop/herd-runtime-config-incident.json"
+node planner/review-recovery-evidence.mjs \
+  "$HOME/Desktop/herd-runtime-incident.json" \
+  "$HOME/Desktop/herd-runtime-config-incident.json"
+```
+
+The new offline reviewer compares the two exact reported incident shapes,
+including the public outer instruction digest for the isolated config,
+account flags, external transfers, fee, rent and zero token changes. It
+requires replay-consistent reported treasury index and block
+membership observations, successful execution, and verification of each
+existing signed message. The config event payloads are not pinned or
+interpreted; it verifies the reported event-only account shape, not their
+authenticity or program semantics. A missing evidence file, mismatching
+receipt, incorrect signature, extra movement or contradictory metadata blocks the compatibility
+report; fabricated but internally consistent metadata is not independently
+authenticated. The structural helper can accept synthetic metadata but
+the evidence reviewer rejects fixtures with invalid actual signatures.
+Even a compatible signed message and operator-supplied metadata do not
+authenticate RPC results or prove complete account history, fee entitlement,
+custody readiness or independent review. No classification/admission is added
+to the planner, no spending or restart authorized.
+
+`reviewDevnetRecoveryReadiness(input, privateIncidentBundles)` wraps the
+existing combined read-only report gate with a separate bounded two-incident
+evidence requirement that survives sliding log windows. Four rounds and a
+fresh Site are necessary but not enough; even matched incident evidence
+returns independent incident and security review required. The normal
+combined report-only function remains available to show runtime recovery
+separately. Tests are synthetic except the existing optional historical
+export regression; no new actual raw receipt was fetched or verified.
