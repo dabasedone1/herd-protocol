@@ -77,7 +77,7 @@ const shadowDisabled=Object.entries(process.env).some(([k,v])=>k.startsWith('HER
 async function shadowTick(){
  productionSettlementShadow=await runProductionSettlementShadow();
  console.log(JSON.stringify(productionSettlementShadow));
- const delay=productionSettlementShadow.status==='funded-shadow-ledger-reconciled'?Math.max(1000,productionSettlementShadow.nextBoundary-Date.now()+1000):120000;
+ const delay=productionSettlementShadow.status==='funded-shadow-ledger-reconciled'&&productionSettlementShadow.liveFeeIntake?.status==='finalized-devnet-fees-admitted'?Math.max(1000,productionSettlementShadow.nextBoundary-Date.now()+1000):120000;
  setTimeout(()=>void shadowTick(),delay).unref();
 }
 if(!shadowDisabled)setTimeout(()=>void shadowTick(),30000).unref();
