@@ -73,3 +73,39 @@ Helius RPC network access is not available). Do not claim live validation
 until a complete fresh evidence transcript can be collected and reviewed.
 
 Run `node --test *.test.mjs planner/*.test.mjs` with Node 24.
+
+## Separately identified external custody test receipt
+
+On Dec 21, 2026 (UTC+8), the deployed read-only worker reported a fixed
+signature as unclassified beginning at the 02:45 boundary. The independently
+updated main branch's [classifier commit](https://github.com/dabasedone1/herd-protocol/commit/13103e6ab4500144266abda95461b1404b8e8f67)
+identifies it as a 1,000-lamport devnet custody test transfer, paid by a
+different source wallet (5,000 lamport network fee). Railway subsequently
+reported successful dry-run boundaries at 03:00 and 03:15 with 15 known
+campaign receipts, zero unclassified activity and zero transactions sent.
+The receipt was not in the prior private 25-receipt export. The deployed
+classifier and recovery logs are **report evidence**, not independently
+retrieved raw receipt evidence. Do not repeat the transfer.
+
+The development-only mixed cursor now checks this exact public signature
+against finalized transaction/block evidence during a normal paired scan.
+It requires the pinned test mint and treasury, exact three account flags and
+the single System Program transfer, sole treasury index membership, no token
+or inner instructions, and exact native deltas. No arbitrary new custody
+signature or transfer can use this exception. The journal separately observes
+the external treasury credit (1,000 lamports); it does not credit claim income,
+treasury-paid fees, purchases, rewards, delivery, holder age or spendable
+funds. The external fee is not the treasury's fee. Closing balance continuity
+and the existing paired holder index checks still apply. Missing or changed
+raw evidence, a conflicting settlement expectation or unexplained treasury
+balance blocks advancement. The summary adds the separate
+`externalCustodyCreditLamports` total only when observed, preserving the
+previous no-proof summary format for recorded transcripts.
+
+This version has synthetic end-to-end tests of the treasury-only receipt,
+rejection of malformed/unknown receipts and replay, including exact balance
+and inventory conservation and a rehashed but inconsistent journal record.
+It does not independently verify the new live receipt or expand the original
+export digest. The bounded live paired recording command above is still
+needed; the new receipt must be collected in the history window, not inserted
+into or used to replace the historical opening.

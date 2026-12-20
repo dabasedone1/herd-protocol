@@ -68,3 +68,28 @@ The integration tests are synthetic and the Site report comparison is observed
 report evidence, not a fresh blockchain settlement or a security review.
 
 Run `node --test *.test.mjs planner/*.test.mjs` with Node 24.
+
+## Runtime incident/recovery check
+
+`reviewDevnetRuntimeWindow` (in `runtime-recovery-review.mjs`) accepts the
+bounded, fully returned Railway query window (explicit from/to/now UTC
+milliseconds, hasMore flags, and rows containing observedAt, structured
+attributes and message). Keep blocked and failed rows; do not filter to
+successes before review. This local report review does not authenticate the
+log source or confirm the completeness of the blockchain history. It ignores
+the separate discovery component. An analytics block, exit, unsuccessful
+read, invalid receipt count, unknown status or unclassified round resets
+the successful suffix; duplicate boundary rows never increase it. A gap
+resets the suffix. A nonzero/uncertain reported transaction flag in a round
+blocks the entire reviewed window. An incomplete or stale query does not
+pass. Require at least four distinct consecutive clean reported boundaries
+after the last incident and a fresh query before passing the suffix to the
+separate Site gate. The latest safe-looking round cannot erase the incident.
+
+Observed Dec 21 at 03:25 UTC+8: the full bounded query contained repeated
+blocked rows referring to one signature from the 02:45 window until 03:03.
+A separately deployed exact custody-proof classifier was followed by resumed
+03:00 and 03:15 dry-run reports. This was only two successful quarters after
+the interruption; it did not meet the four-round recovery gate. The fixed
+campaign totals in the saved Site snapshot remained historical. No deploy,
+restart or settings change was performed by this development review.

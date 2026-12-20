@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdir,open,readFile,rename,unlink,lstat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {TESTNET} from '../analytics.mjs';
+import {checkFixedCustodyObservation} from './fixed-custody-proof.mjs';
 import {validateSelfPaidClaimScope} from './self-paid-claim.mjs';
 import {validateSettlementExpectation} from './expected-settlement-review.mjs';
 import {reviewDualPoolHistory} from './dual-pool-review.mjs';
@@ -71,7 +72,7 @@ async function readSnapshot(c,prior,call){
  const result=checkpoint({slot:r.context.slot,treasuryLamports:t.lamports,inventoryRaw:pi.info.tokenAmount.amount});
  check(amount(result.inventoryRaw)<=amount(c.supplyAtomic),'Inventory exceeds mint supply');return result;
 }
-const fields=['grossClaimLamports','claimNetworkFeesLamports','rewardPaidLamports','rewardNetworkFeesLamports','deliveredAtomic','deliveryNetworkFeesLamports','deliveryRentLamports','buyReceipts'];
+const fields=['grossClaimLamports','claimNetworkFeesLamports','rewardPaidLamports','rewardNetworkFeesLamports','deliveredAtomic','deliveryNetworkFeesLamports','deliveryRentLamports','buyReceipts','externalCustodyCreditLamports'];
 const fresh=c=>({checkpoint:c.opening,anchors:c.anchors,seen:new Set(c.anchors.map(a=>a.signature)),checksum:hash(c),count:0,windows:0,totals:Object.fromEntries(fields.map(f=>[f,0n]))});
 const byWallet=rows=>[...rows].sort((a,b)=>a.wallet.localeCompare(b.wallet));
 function applyRecord(v,c,r){
@@ -96,6 +97,10 @@ function applyRecord(v,c,r){
    check(!e&&q&&o.treasury===s.treasury&&[q.pool,q.baseVault,q.quoteVault,s.source,s.treasury,...(q.route==='damm'?[q.position,q.positionNft]:[])].every(a=>o.receiptAddresses.includes(a)),'Mixed claim scope mismatch');
    const gross=amount(o.observedFeeLamports);check(gross>0n&&di===0n&&dt===gross-fee&&String(dt)===o.observedNetTreasuryIncreaseLamports,'Mixed claim amount mismatch');
    v.totals.grossClaimLamports+=gross;v.totals.claimNetworkFeesLamports+=fee;
+  }else if(o.kind==='fixed-external-custody-proof'){
+   check(!e,'Custody receipt cannot settle a payment expectation');
+   checkFixedCustodyObservation(o,s,dt,di);
+   v.totals.externalCustodyCreditLamports+=dt;
   }else if(o.kind==='expected-delivery'||o.kind==='expected-reward'){
    check(e&&o.time>=e.notBefore&&o.time<e.expiresAt&&fee<=amount(e.maxFeeLamports)&&o.receiptAddresses.includes(s.treasury),'Mixed expected settlement mismatch');
    if(o.kind==='expected-delivery'){
@@ -124,7 +129,7 @@ function verify(state,expected){
  const c=config(state.config);check(c.campaign===scope(expected).campaign&&state.openingChecksum===hash(c),'Mixed journal opening mismatch');
  const v=fresh(c);for(const r of state.records){applyRecord(v,c,r);check(v.count<=10000,'Mixed receipt history bound')}return {v,c};
 }
-const summary=(v,c)=>({...scope(c),status:'read-only-mixed-reconciled',watermark:v.checkpoint.slot,windows:v.windows,observedReceipts:v.count,observedCheckpoint:v.checkpoint,observedTotals:Object.fromEntries(fields.map(k=>[k,String(v.totals[k])])),cursorCommitted:true,rawReceiptSourceAuthenticated:false,checkpointsSourceAuthenticated:false,completeHistoryVerified:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0});
+const summary=(v,c)=>({...scope(c),status:'read-only-mixed-reconciled',watermark:v.checkpoint.slot,windows:v.windows,observedReceipts:v.count,observedCheckpoint:v.checkpoint,observedTotals:Object.fromEntries(fields.filter(k=>k!=='externalCustodyCreditLamports'||v.totals[k]>0n).map(k=>[k,String(v.totals[k])])),cursorCommitted:true,rawReceiptSourceAuthenticated:false,checkpointsSourceAuthenticated:false,completeHistoryVerified:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0});
 async function load(dir){const p=join(dir,file),f=await lstat(p);check(f.isFile()&&(f.mode&0o077)===0&&f.size<=32*1024*1024,'Private bounded mixed journal required');return JSON.parse(await readFile(p,'utf8'))}
 async function persist(dir,state){
  const encoded=JSON.stringify(state);check(Buffer.byteLength(encoded)<=32*1024*1024,'Mixed journal size limit');

@@ -1,6 +1,7 @@
 // Bounded observation-only scan of both HERD test pool routes. Unknown activity
 // blocks the entire candidate window. No custody, cursor commit or payment intent.
 import {createHash} from 'node:crypto';
+import {FIXED_CUSTODY_SIGNATURE,inspectFixedCustodyProof} from './fixed-custody-proof.mjs';
 import {collectFinalized} from './receipt-scan.mjs';
 import {inspectDbcBuyEvidence,inspectDammBuyEvidence} from './dbc-buy-evidence.mjs';
 import {inspectSelfPaidClaim,validateSelfPaidClaimScope} from './self-paid-claim.mjs';
@@ -32,6 +33,9 @@ export async function reviewDualPoolHistory({network,mode,claimScopes,anchors,pr
   const possible=[],expected=balanceReview?.expected.get(receipt.signature);
   if(expected){
    try{possible.push(inspectExpectedSettlement(receipt,balanceReview.scope,expected))}catch{reject('expected-settlement-mismatch');continue}
+  }else if(receipt.signature===FIXED_CUSTODY_SIGNATURE){
+   // No generic transfer allowlist, nor conversion of external funding to fees.
+   try{possible.push(inspectFixedCustodyProof(receipt,{network,mode,mint:dbc.mint,treasury:dbc.treasury}))}catch{reject('fixed-custody-proof-mismatch');continue}
   }else for(const s of scopes){
    try{possible.push(inspectSelfPaidClaim(receipt,s))}catch{}
    try{possible.push((s.route==='dbc'?inspectDbcBuyEvidence:inspectDammBuyEvidence)(receipt,{...s,decimals:6}))}catch{}
@@ -52,7 +56,8 @@ export async function reviewDualPoolHistory({network,mode,claimScopes,anchors,pr
  const common={network,mode,priorWatermark,snapshotSlot:scan.watermark,observedReceipts:scan.receipts.length,unclassified,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleTradersVerified:0,spendableLamports:'0',spendableTokenAmount:'0',cursorCommitted:false,transactionsSent:0};
  if(unclassified.length)return {...common,status:'blocked-unclassified',observations:[],candidateAnchors:[],observedFeeLamports:'0',claimFeeLamports:'0'};
  const claims=observations.filter(o=>o.kind==='self-paid-claim'),sum=k=>claims.reduce((n,o)=>n+BigInt(o[k]),0n).toString();
+ const proofs=observations.filter(o=>o.kind==='fixed-external-custody-proof');
  const rewards=observations.filter(o=>o.kind==='expected-reward'),deliveries=observations.filter(o=>o.kind==='expected-delivery');
  const total=(rows,k)=>rows.reduce((n,o)=>n+BigInt(o[k]),0n).toString();
- return {...common,status:'observed-not-committed',observations,candidateAnchors:scan.candidateAnchors,observedFeeLamports:sum('observedFeeLamports'),claimFeeLamports:sum('transactionFeeLamports'),...(balanceReview?{balanceSummary,observedRewardPaidLamports:total(rewards,'paidLamports'),observedRewardNetworkFeesLamports:total(rewards,'transactionFeeLamports'),observedDeliveryAtomic:total(deliveries,'deliveredTokenAtomic'),observedDeliveryNetworkFeesLamports:total(deliveries,'transactionFeeLamports'),observedDeliveryRentLamports:total(deliveries,'rentLamports')}: {})};
+ return {...common,status:'observed-not-committed',observations,candidateAnchors:scan.candidateAnchors,observedFeeLamports:sum('observedFeeLamports'),claimFeeLamports:sum('transactionFeeLamports'),...(proofs.length?{observedExternalCustodyCreditLamports:total(proofs,'observedExternalCreditLamports')}:{}),...(balanceReview?{balanceSummary,observedRewardPaidLamports:total(rewards,'paidLamports'),observedRewardNetworkFeesLamports:total(rewards,'transactionFeeLamports'),observedDeliveryAtomic:total(deliveries,'deliveredTokenAtomic'),observedDeliveryNetworkFeesLamports:total(deliveries,'transactionFeeLamports'),observedDeliveryRentLamports:total(deliveries,'rentLamports')}: {})};
 }
