@@ -20,6 +20,7 @@ export function fundedDevnetRpc(fetchImpl=fetch,reviewer=false){
   check(['getGenesisHash','getLatestBlockhash','getBalance','getMinimumBalanceForRentExemption','getFeeForMessage','simulateTransaction','isBlockhashValid','sendTransaction','getSignatureStatuses','getTransaction'].includes(method)&&id<64);
   if(method==='sendTransaction')check(!reviewer&&++send===1);
   const requestId=++id,r=await fetchImpl('https://api.devnet.solana.com',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:requestId,method,params}),redirect:'error',signal:AbortSignal.timeout(10000)});
+  if(r.status===429)throw Error('rpc-rate-limit');
   check(r.ok&&!r.redirected);const b=await r.json();check(b.jsonrpc==='2.0'&&b.id===requestId&&!b.error&&Object.hasOwn(b,'result'));return b.result;
  };
 }
@@ -132,12 +133,16 @@ export async function runFundedBuybackSigner({env=process.env,preflight,clientFa
   out.stage='verify-two-votes';verifyActivity(final,p,{completed:true,activityId});
   const signed=Transaction.from(Buffer.from(final.result.signTransactionResult.signedTransaction,'hex')),sig=bs58.encode(signed.signature),wire=signed.serialize().toString('base64');
   out.stage='signed-simulation';await freshAndSimulate(call,p,wire,true);
-  out.stage='pre-broadcast';await readReview(review,pause);await freshAndSimulate(call,p,wire,true);check(clock()-p.start<WINDOW&&await call('getGenesisHash')===GENESIS);
+  out.stage='pre-broadcast-scope';await readReview(review,pause);
+  out.stage='pre-broadcast-blockhash-and-simulation';await freshAndSimulate(call,p,wire,true);
+  out.stage='pre-broadcast-window';check(clock()-p.start<WINDOW);
+  out.stage='pre-broadcast-genesis';check(await call('getGenesisHash')===GENESIS);
+  out.stage='pre-broadcast-durable-reservation';
   const saved=db.prepare("UPDATE attempt SET signature=?,state='broadcast-unknown' WHERE id=1 AND activity=? AND state='reserved'").run(sig,activityId);check(saved.changes===1);
   out.stage='broadcast';out.broadcastAttempted=true;
   check(await call('sendTransaction',[wire,{encoding:'base64',skipPreflight:false,preflightCommitment:'confirmed',maxRetries:0}])===sig);out.transactionsSent=1;
   return await reconcile(call,db,p,sig,fee,pause,out);
- }catch{return out}finally{db?.close()}
+ }catch(e){return {...out,failureClass:/429|rate-limit/i.test(e?.message)?'rpc-rate-limit':/timeout|timed out/i.test(e?.message)?'rpc-timeout':'validation-or-rpc-failure'}}finally{db?.close()}
 }
 export async function runFundedBuybackReviewer({env=process.env,preflight,clientFactory=e=>clientFor(e,true),call=fundedDevnetRpc(fetch,true),pause=wait,clock=now,review=liveBuybackReview}={}){
  const out={component:'herd-funded-buyback-reviewer',status:'funded-buyback-review-blocked',stage:'configuration',mainnetSigningEnabled:false,transactionsSent:0};
