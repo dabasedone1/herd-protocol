@@ -56,10 +56,12 @@ export function classifyTestFunding(sig,t){
 }
 // Exact separately authorized Turnkey devnet proof; not campaign income or a payout.
 export const TURNKEY_DEVNET_PROOF='2F9Mae89dbUpRv95T3s7UMNXPcfmn5WhZTnKuRfpizj9ypxMfkBMT6vBJ1UHvhEfevv2JkSkrJsURj57mSG1ruwy';
+export const TURNKEY_DEVNET_DUAL_PROOF='2KDzpfJed2dKXZAaCy55GU6tBdjqiQXpkbWaRYDNnsbXMAXmoXoMnDvahKjN3F7XDktKvfC5rCA4pzwLziPi3WRh';
+const custodyReceiptAllowlist=new Set([TURNKEY_DEVNET_PROOF,TURNKEY_DEVNET_DUAL_PROOF]);
 export function classifyTurnkeyDevnetProof(sig,t){
  try{
   const source='FdAch9AJ35ZkJ1EWRJxiwT5rJ6BpXSV6gp1HFLMeCneQ',m=t?.meta,msg=t?.transaction?.message,keys=msg?.accountKeys,ix=msg?.instructions;
-  if(sig!==TURNKEY_DEVNET_PROOF||t.transaction.signatures.length!==1||t.transaction.signatures[0]!==sig||!m||m.err!==null||!Number.isSafeInteger(t.slot)||!Number.isSafeInteger(t.blockTime))return null;
+  if(!custodyReceiptAllowlist.has(sig)||t.transaction.signatures.length!==1||t.transaction.signatures[0]!==sig||!m||m.err!==null||!Number.isSafeInteger(t.slot)||!Number.isSafeInteger(t.blockTime))return null;
   if(keys?.length!==3||keys[0].pubkey!==source||keys[0].signer!==true||keys[0].writable!==true||keys[1].pubkey!==TESTNET.treasury||keys[1].signer!==false||keys[1].writable!==true||keys[2].pubkey!=='11111111111111111111111111111111'||keys[2].signer!==false||keys[2].writable!==false)return null;
   if(ix?.length!==1||ix[0].programId!==keys[2].pubkey||ix[0].parsed?.type!=='transfer'||ix[0].parsed.info.source!==source||ix[0].parsed.info.destination!==TESTNET.treasury||testInt(ix[0].parsed.info.lamports)!==1000n||testInt(m.fee)!==5000n)return null;
   if((m.innerInstructions??[]).some(x=>x.instructions?.length)||(m.preTokenBalances??[]).length||(m.postTokenBalances??[]).length||m.preBalances.length!==3||m.postBalances.length!==3)return null;
@@ -81,7 +83,7 @@ export async function readTestAnalytics(call=devnetRpc,now=Date.now(),previous=n
  const list=await call('getSignaturesForAddress',[TESTNET.treasury,{limit:40,commitment:'finalized'}]);
  const finalized=new Set(list.filter(x=>!x.err&&x.confirmationStatus==='finalized').map(x=>x.signature));
  const known=new Set(TEST_RECEIPTS.map(x=>x[1]));const poolLists=await Promise.all([TESTNET.dbc,TESTNET.damm].map(a=>call('getSignaturesForAddress',[a,{limit:40,commitment:'finalized'}])));const candidates=[...new Set([...list,...poolLists.flat()].filter(x=>!known.has(x.signature)&&x.signature!=='5ZMfngrUikm1LzT7ojxgzvv4KKc45g81PU5ZTDtAnhU4PfpLNyvDauirQDc9MunRHCQNhx1URKzunNavvpu2LAqT').map(x=>x.signature))];
- const funding=[],custodyProofs=[],unclassified=[];for(const sig of candidates){const t=await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);const poolActivity=poolLists.flat().some(x=>x.signature===sig);const proof=classifyTurnkeyDevnetProof(sig,t);const row=classifyTestFunding(sig,t);if(proof&&!poolActivity&&finalized.has(sig)&&custodyProofs.length===0)custodyProofs.push(proof);else if(row&&funding.length===0&&!poolActivity)funding.push(row);else unclassified.push(sig)}
+ const funding=[],custodyProofs=[],unclassified=[];for(const sig of candidates){const t=await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);const poolActivity=poolLists.flat().some(x=>x.signature===sig);const proof=classifyTurnkeyDevnetProof(sig,t);const row=classifyTestFunding(sig,t);if(proof&&!poolActivity&&finalized.has(sig)&&!custodyProofs.some(p=>p.signature===sig))custodyProofs.push(proof);else if(row&&funding.length===0&&!poolActivity)funding.push(row);else unclassified.push(sig)}
  const rows=[];for(let i=0;i<TEST_RECEIPTS.length;i+=4){const chunk=TEST_RECEIPTS.slice(i,i+4);const out=await Promise.all(chunk.map(async ([type,sig])=>{testAssert(finalized.has(sig),'Known test transaction missing from finalized page');const cached=previous?.network==='devnet'?previous.activity?.find(r=>r.signature===sig&&r.type===type):null;return cached??classifyTestReceipt(type,sig,await call('getTransaction',[sig,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]))}));rows.push(...out)}
  const balance=(await call('getBalance',[TESTNET.treasury,{commitment:'finalized'}])).value;
  const holders=await Promise.all(TESTNET.holders.map(async wallet=>{
