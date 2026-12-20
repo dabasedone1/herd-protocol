@@ -36,7 +36,7 @@ setInterval(check,300000).unref();
 
 // Independent read-only chain replay, never a production balance or signing path.
 async function historicalCheck(){historicalSettlement=await runHistoricalSettlementReplay();console.log(JSON.stringify(historicalSettlement))}
-void historicalCheck();
+if(process.env.HERD_FUNDED_BUYBACK_MODE!=='reviewer')void historicalCheck();
 const historyTimer=setInterval(()=>{if(historicalSettlement.status==='funded-devnet-replay-blocked')void historicalCheck()},300000);historyTimer.unref();
 
 if(process.env.HERD_FUNDED_DUAL_MODE==='reviewer'){fundedDualSettlement=await runFundedDualReviewer({preflight:state});console.log(JSON.stringify(fundedDualSettlement));}
