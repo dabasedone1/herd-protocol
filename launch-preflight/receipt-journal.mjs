@@ -115,3 +115,28 @@ export function simulateOfflineSettlementRound({directory,scope,boundary,activit
   }catch(e){db.exec('ROLLBACK');throw e}
  }finally{db.close()}
 }
+
+// Connect reviewed, assigned fee evidence to the synthetic cohort/quote review.
+// Cumulative offline evidence assumes ZERO actual spending; this is explicitly
+// not a settlement balance. A production ledger must debit finalized outflows,
+// reserve in-flight obligations and independently verify every receipt.
+export async function previewOfflineFeeFundedCohort({directory,scope,boundary,balances,costs,candidates,quotes,pool,observedSlot,maxQuoteAgeSlots,transactionsEnabled}){
+ check(transactionsEnabled===false&&nat(boundary)&&boundary%INTERVAL===0,'Disabled fixture boundary required');
+ const c=campaign(scope),db=open(directory);
+ let budget;
+ try{
+  db.exec('BEGIN');
+  try{
+   check(db.prepare('SELECT 1 FROM dry_rounds WHERE campaign=? AND boundary=?').get(c,boundary),'No reviewed budget round');
+   check(db.prepare('SELECT MAX(boundary) AS b FROM dry_rounds WHERE campaign=?').get(c).b===boundary,'Old budget round cannot be previewed');
+   const rows=db.prepare('SELECT fee,airdrop,reward FROM dry_budget WHERE campaign=? AND assigned_boundary<=? ORDER BY evidence_id').all(c,boundary);
+   let air=0n,reward=0n;
+   for(const r of rows){const split=splitNetNativeFee(r.fee);check(r.airdrop===split.airdropLamports&&r.reward===split.rewardLamports,'Stored allocation mismatch');air+=BigInt(r.airdrop);reward+=BigInt(r.reward)}
+   budget={airdropBudgetLamports:String(air),holderRewardLiabilityLamports:String(reward)};
+   db.exec('COMMIT');
+  }catch(e){db.exec('ROLLBACK');throw e}
+ }finally{db.close()}
+ const {reviewFixtureCohort}=await import('../signer-rehearsal/fee-funded-cohort.mjs');
+ const result=reviewFixtureCohort({budget,balances,costs,candidates,quotes,pool,observedSlot,maxQuoteAgeSlots,transactionsEnabled:false});
+ return {...result,boundary,source:'offline-assigned-receipts-zero-actual-spend',notASettlementBalance:true};
+}
