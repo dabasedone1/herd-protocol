@@ -3,6 +3,7 @@
 import {Connection,PublicKey,Transaction} from '@solana/web3.js';
 import {deriveDbcPoolAuthority,deriveDbcTokenVaultAddress,DYNAMIC_BONDING_CURVE_PROGRAM_ID} from '@meteora-ag/dynamic-bonding-curve-sdk';
 import bs58 from 'bs58';
+import {readFinalizedHistory,verifyHistoryHead,MAX_HISTORY_ROWS} from './finalized-history.mjs';
 import {SCOPE,GENESIS} from './claim-route-scope.mjs';
 import {RECIPIENT,RECIPIENT_ATA} from './airdrop-route-scope.mjs';
 import {BUYER,BUYER_ATA,AIRDROP_SIG,AIRDROP_SLOT} from './reward-route-scope.mjs';
@@ -15,7 +16,7 @@ const check=(x,m)=>{if(!x)throw Error(m)},nat=x=>Number.isSafeInteger(x)&&x>=0;
 const amount=x=>{check(typeof x==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(x)&&BigInt(x)<2n**64n,'invalid atomic amount');return BigInt(x)};
 const RANKS=[[900,100],[1800,125],[3600,150],[7200,175],[14400,200],[28800,250],[57600,300],[86400,400]];
 export function reconcileHolderLots({events,currentAtomic,chainTime,completeHistoryVerified,excluded=false}){
- check(completeHistoryVerified===true&&nat(chainTime)&&Array.isArray(events)&&events.length<=40,'incomplete holder history');
+ check(completeHistoryVerified===true&&nat(chainTime)&&Array.isArray(events)&&events.length<=MAX_HISTORY_ROWS,'incomplete holder history');
  let balance=0n,lastSlot=-1,lastTime=-1,everReceived=false,everDelivered=false;
  const lots=[],seen=new Set();
  for(const e of events){
@@ -87,16 +88,16 @@ export async function scanHolder(conn,wallet){
  check(pk(wallet).toBase58()===wallet&&![SCOPE.execution,SCOPE.treasury,SCOPE.mint,SCOPE.config,SCOPE.dbcPool].includes(wallet),'excluded holder');
  const account=tokenAta(wallet,SCOPE.mint);
  const state=accountState(await conn.getTokenAccountsByOwner(pk(wallet),{mint:pk(SCOPE.mint)},'finalized'),wallet,account);
- const rows=await conn.getSignaturesForAddress(pk(account),{limit:40},'finalized');
- check(Array.isArray(rows)&&rows.length<40&&rows.every((r,i)=>nat(r.slot)&&r.slot<=state.slot&&r.confirmationStatus==='finalized'&&r.err===null&&(i===0||r.slot<rows[i-1].slot)),'truncated or ambiguous holder history');
+ const history=await readFinalizedHistory(conn,pk(account),{maxSlot:state.slot});
+ const rows=history.rows;check(rows.every(r=>r.err===null),'failed or ambiguous holder history');
  const events=[];
  for(const h of rows.slice().reverse())events.push(classifyHolderReceipt(await conn.getTransaction(h.signature,{commitment:'finalized',maxSupportedTransactionVersion:0}),h,wallet,account));
  const second=accountState(await conn.getTokenAccountsByOwner(pk(wallet),{mint:pk(SCOPE.mint)},'finalized'),wallet,account);
- const recheck=await conn.getSignaturesForAddress(pk(account),{limit:40},'finalized');
- check(second.slot>=state.slot&&second.amount===state.amount&&historiesMatch(rows,recheck),'holder history changed during review');
+ await verifyHistoryHead(conn,pk(account),history.head);
+ check(second.slot>=state.slot&&second.amount===state.amount,'holder history changed during review');
  const chainTime=await conn.getBlockTime(state.slot);
  const report=reconcileHolderLots({events,currentAtomic:state.amount,chainTime,completeHistoryVerified:true});
- return {...report,historyCount:events.length,observedSlot:state.slot,airdropReceiptSeen:events.some(e=>e.kind==='airdrop'&&e.signature===AIRDROP_SIG&&e.slot===AIRDROP_SLOT)};
+ return {...report,historyCount:events.length,historyPages:history.pages,observedSlot:state.slot,airdropReceiptSeen:events.some(e=>e.kind==='airdrop'&&e.signature===AIRDROP_SIG&&e.slot===AIRDROP_SLOT)};
 }
 export async function reviewDevnetRecipients(conn=new Connection('https://api.devnet.solana.com',{commitment:'finalized',disableRetryOnRateLimit:true})){
  const base={component:'herd-live-recipient-review',network:'devnet',mainnetReady:false,eligibleRecipients:0,transactionsSent:0};
@@ -105,6 +106,6 @@ export async function reviewDevnetRecipients(conn=new Connection('https://api.de
   check(tokenAta(BUYER,SCOPE.mint)===BUYER_ATA&&tokenAta(RECIPIENT,SCOPE.mint)===RECIPIENT_ATA,'wrong known ATA');
   const buyer=await scanHolder(conn,BUYER),recipient=await scanHolder(conn,RECIPIENT);
   check(buyer.holderRewardCandidate&&recipient.airdropReceiptSeen&&!recipient.holderRewardCandidate&&recipient.repeatAirdropExcluded,'funded eligibility comparison failed');
-  return {...base,status:'funded-devnet-holder-review-verified',verifiedHolderCandidates:1,verifiedPriorAirdropExclusions:1,airdropOnlyRewardCandidates:0,holderHistoryReceipts:buyer.historyCount+recipient.historyCount,buyerMaturePurchasedAtomic:buyer.maturePurchasedAtomic,buyerWeightHundredths:buyer.weightHundredths,airdropOnlyPurchasedAtomic:recipient.retainedPurchasedAtomic,independentProviderVerified:false};
+  return {...base,status:'funded-devnet-holder-review-verified',verifiedHolderCandidates:1,verifiedPriorAirdropExclusions:1,airdropOnlyRewardCandidates:0,holderHistoryReceipts:buyer.historyCount+recipient.historyCount,historyPages:buyer.historyPages+recipient.historyPages,buyerMaturePurchasedAtomic:buyer.maturePurchasedAtomic,buyerWeightHundredths:buyer.weightHundredths,airdropOnlyPurchasedAtomic:recipient.retainedPurchasedAtomic,independentProviderVerified:false};
  }catch(e){const safe=new Set(['wrong genesis','wrong known ATA','excluded holder','multiple or unverified token accounts','unexpected token account','truncated or ambiguous holder history','unverified holder transaction','invalid holder signature','invalid holder metadata','invalid token account metadata','missing token evidence','unverified swap buyer','unexpected purchase accounts','purchase vault movement mismatch','buyer native funding mismatch','holder history changed during review','missing balance history','current holdings differ from finalized history','funded eligibility comparison failed','incomplete holder history','invalid or ambiguous holder event']);return {...base,status:'recipient-review-blocked',reason:safe.has(e?.message)?e.message:'rpc or unsupported receipt'}}
 }
