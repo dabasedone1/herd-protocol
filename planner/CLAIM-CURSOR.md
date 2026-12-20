@@ -46,9 +46,9 @@ fixtures, not live traffic. The two fixed historical signer DBC claim
 receipts from the operator-supplied 25-receipt export were separately checked
 against the stricter envelope and native settlement at development time:
 5,280,000 and 2,642,640 fee lamports, with 754,475 account-funding lamports
-excluded on each. The export SHA-256 was
+excluded on each. The fixed receipt auditor's response-string digest was
 `dcf6bc94b32a11a83b8612d06711feed1813f08446f181db20c6f76d129fed41`.
-No raw export is included. The export does not contain finalized block order;
+This is not the SHA-256 of the surrounding JSON file. No raw export is included. The export does not contain finalized block order;
 the envelope checks do not prove an actual continuous scan, independently
 authenticated RPC results, complete account history or claim entitlement.
 

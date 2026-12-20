@@ -1,0 +1,127 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {inspectDbcBuyEvidence} from './dbc-buy-evidence.mjs';
+const DBC='dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN',AUTH='FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM',SOL='So11111111111111111111111111111111111111112',TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',SYSTEM='11111111111111111111111111111111',ATA='ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',CB='ComputeBudget111111111111111111111111111111';
+const s={network:'devnet',mode:'read-only',decimals:6,pool:'A'.repeat(32),config:'B'.repeat(32),baseVault:'C'.repeat(32),quoteVault:'D'.repeat(32),mint:'E'.repeat(32),eventAuthority:'F'.repeat(32),treasury:'G'.repeat(32)};
+const wrapped='H'.repeat(32),base='J'.repeat(32),wallet='K'.repeat(32),sponsor='L'.repeat(32),signature='M'.repeat(64);
+function encode(bytes){let n=BigInt('0x'+bytes.toString('hex')),out='';while(n){out='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'[Number(n%58n)]+out;n/=58n}for(const b of bytes){if(b)break;out='1'+out}return out}
+const parsed=(programId,type,info)=>({programId,parsed:{type,info}});
+function fixture({buyer=wallet,payer=sponsor,existing=false,sponsored=payer!==buyer&&buyer!==s.treasury}={}){
+ const input=100000n,output=20000000n,rent=754475n,fee=10000n,funding=sponsored?104000n:0n;
+ const names=[...new Set([payer,buyer,wrapped,base,s.pool,s.baseVault,s.quoteVault,s.config,s.mint,SOL,TOKEN,SYSTEM,AUTH,DBC,s.eventAuthority,ATA,CB])];
+ const accountKeys=names.map(pubkey=>({pubkey,writable:[payer,buyer,wrapped,base,s.pool,s.baseVault,s.quoteVault].includes(pubkey),signer:pubkey===payer||pubkey===buyer}));
+ const instructions=[],innerInstructions=[];
+ const add=(ix,children)=>{if(children)innerInstructions.push({index:instructions.length,instructions:children});instructions.push(ix)};
+ const system=(source,destination,lamports)=>parsed(SYSTEM,'transfer',{source,destination,lamports:Number(lamports)});
+ const ata=(account,mint)=>add(parsed(ATA,'createIdempotent',{source:payer,wallet:buyer,mint,account,tokenProgram:TOKEN,systemProgram:SYSTEM}),[
+  parsed(TOKEN,'getAccountDataSize',{mint}),parsed(SYSTEM,'createAccount',{source:payer,newAccount:account,lamports:Number(rent),space:165,owner:TOKEN}),parsed(TOKEN,'initializeImmutableOwner',{account}),parsed(TOKEN,'initializeAccount3',{account,mint,owner:buyer})
+ ]);
+ add({programId:CB,accounts:[],data:'1'});
+ if(sponsored)add(system(payer,buyer,funding));
+ ata(wrapped,SOL);if(!existing)ata(base,s.mint);
+ add(system(buyer,wrapped,input));add(parsed(TOKEN,'syncNative',{account:wrapped}));
+ const raw=Buffer.alloc(25);Buffer.from('414b3f4ceb5b5b88','hex').copy(raw);raw.writeBigUInt64LE(input,8);raw.writeBigUInt64LE(output-1n,16);
+ const transfer=(source,destination,authority,mint,decimals,qty)=>parsed(TOKEN,'transferChecked',{source,destination,authority,mint,tokenAmount:{amount:String(qty),decimals}});
+ const ev=[[170,'e445a52e51cb9a1d1b3c15d58aaabb93'],[195,'e445a52e51cb9a1dbd4233a826507599'],[172,'e445a52e51cb9a1dbb77f80dafff403f']].map(([n,p])=>{const b=Buffer.alloc(n);Buffer.from(p,'hex').copy(b);return {programId:DBC,accounts:[s.eventAuthority],data:encode(b)}});
+ add({programId:DBC,accounts:[AUTH,s.config,s.pool,wrapped,base,s.baseVault,s.quoteVault,s.mint,SOL,buyer,TOKEN,TOKEN,DBC,s.eventAuthority,DBC],data:encode(raw)},[transfer(wrapped,s.quoteVault,buyer,SOL,9,input),transfer(s.baseVault,base,AUTH,s.mint,6,output),...ev]);
+ add(parsed(TOKEN,'closeAccount',{account:wrapped,owner:buyer,destination:buyer}));
+ const preBalances=names.map(k=>k===wrapped||k===base&&!existing?0:10000000);
+ const postBalances=[...preBalances];const move=(k,n)=>{postBalances[names.indexOf(k)]+=Number(n)};
+ move(payer,-fee-rent-(existing?0n:rent)-funding);move(buyer,funding-input+rent);move(s.quoteVault,input);if(!existing)move(base,rent);
+ const row=(account,mint,owner,decimals,amount)=>({accountIndex:names.indexOf(account),mint,owner,programId:TOKEN,uiTokenAmount:{decimals,amount:String(amount)}});
+ const preTokenBalances=[row(s.baseVault,s.mint,AUTH,6,50000000n),row(s.quoteVault,SOL,AUTH,9,500000n)];
+ if(existing)preTokenBalances.push(row(base,s.mint,buyer,6,10000000n));
+ const postTokenBalances=[row(s.baseVault,s.mint,AUTH,6,50000000n-output),row(s.quoteVault,SOL,AUTH,9,500000n+input),row(base,s.mint,buyer,6,(existing?10000000n:0n)+output)];
+ const tx={slot:10,blockTime:5,transaction:{signatures:payer===buyer?[signature]:[signature,'N'.repeat(64)],message:{accountKeys,instructions}},meta:{err:null,fee:Number(fee),innerInstructions,preBalances,postBalances,preTokenBalances,postTokenBalances}};
+ return {signature,slot:10,time:5000,order:0,status:'unclassified',tx};
+}
+const inspect=(r=fixture())=>inspectDbcBuyEvidence(r,s);
+const swap=(r)=>r.tx.transaction.message.instructions.find(i=>i.programId===DBC);
+const children=(r)=>r.tx.meta.innerInstructions.find(g=>r.tx.transaction.message.instructions[g.index].programId===DBC).instructions;
+test('sponsored buys reconcile exact token, fee, account funding and native balances; never eligible trader or spendable inventory',()=>{
+ const r=inspect();assert.equal(r.kind,'sponsored-buy');assert.equal(r.tokenCredit,'20000000');assert.equal(r.swapInputLamports,'100000');assert.equal(r.sponsorFundingLamports,'104000');assert.equal(r.wrappedAccountFundingLamports,'754475');assert.equal(r.baseAccountFundingLamports,'754475');assert.equal(r.spendableTokenAmount,'0');assert.equal(r.eligibleTraderVerified,false);assert.equal(r.holdingAgeVerified,false);assert.equal(r.transactionsSent,0);
+});
+test('separates treasury buybacks from buyer observations; existing airdrop balance never counted as purchased',()=>{
+ const inv=inspect(fixture({buyer:s.treasury,existing:true}));assert.equal(inv.kind,'treasury-buyback');assert.equal(inv.tokenCredit,'20000000');assert.equal(inv.preTokenAmount,'10000000');assert.equal(inv.postTokenAmount,'30000000');
+ const self=inspect(fixture({buyer:wallet,payer:wallet,existing:true}));assert.equal(self.kind,'self-funded-buy');assert.equal(self.eligibleTraderVerified,false);assert.equal(self.sponsorFundingLamports,'0');
+});
+test('rejects changes to scope, signer, selector, amount, direction or event envelope',()=>{
+ const mutations=[
+  r=>swap(r).accounts[2]='P'.repeat(32),r=>swap(r).accounts[12]='P'.repeat(32),r=>swap(r).data='1',
+  r=>r.tx.transaction.message.accountKeys[1].signer=false,r=>r.tx.transaction.signatures.pop(),
+  r=>children(r)[0].parsed.info.tokenAmount.amount='99999',r=>children(r).reverse(),
+  r=>children(r)[1].parsed.info.destination=wrapped,r=>children(r)[2].data='1',
+  r=>children(r).push(children(r)[2]),r=>r.tx.meta.err={InstructionError:[0,'Failed']}
+ ];
+ for(const mutate of mutations){const r=fixture();mutate(r);assert.throws(()=>inspect(r))}
+ assert.throws(()=>inspectDbcBuyEvidence(fixture(),{...s,network:'mainnet-beta'}),/Devnet/);
+ assert.throws(()=>inspectDbcBuyEvidence(fixture(),{...s,treasury:s.baseVault}),/aliased/);
+});
+test('blocks airdrops, ambiguous additional transactions, unexpected rent or native/holder balance changes',()=>{
+ const mutations=[
+  r=>r.tx.transaction.message.instructions.push(parsed(TOKEN,'transferChecked',{source:base,destination:wrapped,authority:wallet,mint:s.mint})),
+  r=>r.tx.transaction.message.instructions.pop(),r=>r.tx.meta.postBalances[1]++,
+  r=>r.tx.meta.postTokenBalances[0].uiTokenAmount.amount='30000001',
+  r=>r.tx.meta.postTokenBalances[2].owner=s.treasury,
+  r=>r.tx.meta.postTokenBalances.push(r.tx.meta.postTokenBalances[2]),
+  r=>r.tx.meta.preTokenBalances.pop(),r=>r.tx.meta.innerInstructions[0].instructions[1].parsed.info.lamports++,
+  r=>r.tx.meta.innerInstructions.push(r.tx.meta.innerInstructions[0]),r=>r.time++
+ ];
+ for(const mutate of mutations){const r=fixture();mutate(r);assert.throws(()=>inspect(r))}
+});
+
+import {reviewDbcPoolHistory} from './dbc-pool-history-review.mjs';
+import {fixture as claimFixture} from './claim-fixture.mjs';
+import {TESTNET} from '../analytics.mjs';
+const claimSig='Q'.repeat(64),receiver='R'.repeat(32),baseReceiver='S'.repeat(32),oldSig='T'.repeat(64);
+const claimScope={network:'devnet',route:'dbc',program:DBC,config:s.config,pool:s.pool,receiver,baseVault:s.baseVault,quoteVault:s.quoteVault,mint:s.mint,quoteMint:SOL,claimer:sponsor,baseTokenProgram:TOKEN,quoteTokenProgram:TOKEN,eventAuthority:s.eventAuthority,treasury:s.treasury,payer:sponsor};
+function makeClaim(){
+ const map={config:s.config,pool:s.pool,receiver,baseVault:s.baseVault,quoteVault:s.quoteVault,mint:s.mint,claimer:sponsor,baseProgram:TOKEN,event:s.eventAuthority,unusedBaseReceiver:baseReceiver};
+ const raw=claimFixture('dbc'),r=JSON.parse(JSON.stringify(raw.receipt),(_k,v)=>typeof v==='string'&&Object.hasOwn(map,v)?map[v]:v);
+ r.signature=claimSig;r.slot=11;r.tx.slot=11;r.tx.blockTime=6;r.tx.transaction.signatures=[claimSig];const msg=r.tx.transaction.message,m=r.tx.meta;
+ const old=msg.accountKeys;msg.accountKeys=[old.find(k=>k.pubkey===sponsor),...old.filter((k,i)=>k.pubkey!==sponsor&&old.findIndex(o=>o.pubkey===k.pubkey)===i),{pubkey:s.treasury,signer:false}];
+ const names=msg.accountKeys.map(k=>k.pubkey);
+ for(const rows of [m.preTokenBalances,m.postTokenBalances])for(const row of rows)row.accountIndex=names.indexOf(old[row.accountIndex].pubkey);
+ const ri=names.indexOf(receiver),ti=names.indexOf(s.treasury);m.preBalances=names.map(()=>0);m.postBalances=names.map(()=>0);m.preBalances[0]=10000000;m.postBalances[0]=9995000;m.fee=5000;m.preBalances[ri]=754475;m.postBalances[ti]=6034475;
+ m.preTokenBalances.push({accountIndex:ri,mint:SOL,owner:sponsor,uiTokenAmount:{amount:'0'}});
+ msg.instructions.push(parsed(TOKEN,'closeAccount',{account:receiver,owner:sponsor,destination:s.treasury}));
+ return r;
+}
+const anchors=[s.pool,s.baseVault,s.quoteVault,s.treasury].map(address=>({address,signature:oldSig,slot:5}));
+function mockHistory(receipts,{omitAddress}={}){
+ const requests=[];
+ const call=async(method,params)=>{
+  requests.push(method);
+  if(method==='getGenesisHash')return TESTNET.genesis;
+  if(method==='getSlot')return 11;
+  if(method==='getSignaturesForAddress'){
+   const [address,o]=params;assert.equal(o.commitment,'finalized');
+   const history=[...receipts].reverse().filter(r=>address!==omitAddress&&r.tx.transaction.message.accountKeys.some(k=>k.pubkey===address)).map(r=>({signature:r.signature,slot:r.slot,err:r.tx.meta.err,confirmationStatus:'finalized'}));
+   history.push({signature:oldSig,slot:5,err:null,confirmationStatus:'finalized'});
+   return history.slice(o.before?history.findIndex(r=>r.signature===o.before)+1:0,(o.before?history.findIndex(r=>r.signature===o.before)+1:0)+o.limit);
+  }
+  if(method==='getTransaction')return receipts.find(r=>r.signature===params[0])?.tx??null;
+  if(method==='getBlock'){const r=receipts.find(r=>r.slot===params[0]);return {blockTime:r.tx.blockTime,signatures:[r.signature]}}
+  throw Error('Unexpected method');
+ };
+ return {call,requests};
+}
+const review=(source,extra={})=>reviewDbcPoolHistory({network:'devnet',mode:'read-only',buyScope:s,claimScope,anchors,priorWatermark:5,pageSize:2,maxPages:4,maxReceipts:10,call:source.call,...extra});
+test('mixed anchored scan classifies one sponsored buy and one fee claim in block order; no cursor commit or credits',async()=>{
+ const source=mockHistory([fixture(),makeClaim()]);const r=await review(source);
+ assert.equal(r.status,'observed-not-committed');assert.equal(r.observedReceipts,2);
+ assert.deepEqual(r.observations.map(o=>o.kind),['sponsored-buy','fee-claim']);
+ assert.equal(r.observations[1].observedFeeLamports,'5280000');assert.equal(r.candidateAnchors.length,4);assert.equal(r.cursorCommitted,false);assert.equal(r.spendableLamports,'0');assert.equal(r.spendableTokenAmount,'0');assert.equal(r.transactionsSent,0);assert.equal(r.eligibleTradersVerified,0);
+ assert.equal(source.requests.filter(m=>m==='getTransaction').length,2);
+});
+test('mixed scan suppresses all proposed cursors/observations on missing cross-index, unknown, failed or late receipt',async()=>{
+ const bad=fixture();swap(bad).data='1';const failed=fixture();failed.tx.meta.err={InstructionError:[0,'Failed']};
+ const cases=[
+  [mockHistory([fixture(),makeClaim()],{omitAddress:s.baseVault}),{},'missing-cross-anchor-evidence'],
+  [mockHistory([bad,makeClaim()]),{},'unsupported-or-ambiguous-receipt'],
+  [mockHistory([failed,makeClaim()]),{},'failed-receipt-review-required'],
+  [mockHistory([fixture(),makeClaim()]),{priorWatermark:10},'late-history-or-replay']
+ ];
+ for(const [source,extra,reason] of cases){const r=await review(source,extra);assert.equal(r.status,'blocked-unclassified');assert.deepEqual(r.candidateAnchors,[]);assert.deepEqual(r.observations,[]);assert.ok(r.unclassified.some(x=>x.reason===reason));assert.equal(r.transactionsSent,0)}
+ const source=mockHistory([]);await assert.rejects(review(source,{network:'mainnet-beta'}),/Devnet/);assert.deepEqual(source.requests,[]);
+ await assert.rejects(review(source,{anchors:anchors.slice(1)}),/Mandatory/);
+});
