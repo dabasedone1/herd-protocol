@@ -220,5 +220,38 @@ test('scoped raw discovery collects only self-funded buys; exclusions and unknow
   const stored=await refreshDevnetDiscovery(path,config,'pool1',{asOf,call:mockHistory(selected).call});
   assert.equal(stored.index.inserted,1);const ranked=readDiscoveryRanking(path,config,{asOf});assert.equal(ranked.queue[0].wallet,wallet);assert.equal(ranked.queue.length,1);assert.equal(ranked.eligibleRecipients,0);assert.equal(ranked.checkpoints[0].watermark,11);
   await assert.rejects(previewDiscoveryFixtureBatch(path,config,{asOf,screening:new Map(),minBalanceLamports:0n}),/Fixture/);
+  const {observeRankedDevnetWallets}=await import('./wallet-observation.mjs');
+  let calls=0;
+  const walletCall=async(method,params)=>{
+   calls++;
+   const ctx=value=>({context:{slot:11},value});
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return 11;
+   if(method==='getBlock')return {blockTime:asOf/1000};
+   if(method==='getAccountInfo')return ctx({owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{decimals:6,isInitialized:true,freezeAuthority:null}}}});
+   if(method==='getMultipleAccounts'){assert.deepEqual(params[0],[wallet]);return ctx([{owner:SYSTEM,executable:false,data:['','base64'],space:0,lamports:1000}])}
+   if(method==='getTokenAccountsByOwner')return ctx([]);
+   throw Error('Unexpected wallet read');
+  };
+  const opts={asOf,excludedWallets:[],minimumBalanceLamports:1n,clock:()=>asOf,call:walletCall};
+  const observed=await observeRankedDevnetWallets(path,config,opts);
+  assert.equal(observed.observations[0].status,'no-herdtest-account-observed');assert.equal(observed.eligibleRecipients,0);
+  const before=calls,excluded=await observeRankedDevnetWallets(path,config,{...opts,excludedWallets:[wallet]});
+  assert.equal(excluded.observations.length,0);assert.equal(calls,before);
+  await assert.rejects(observeRankedDevnetWallets(path,config,{...opts,asOf:asOf+300001,clock:()=>asOf+300001}),/stale source/);
+  // Simulate a concurrent new checkpoint during the wallet read. The results must be discarded.
+  let updated=false;const anchored=stored.candidateAnchors;
+  const updateCall=async(method,params)=>{
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return 12;
+   if(method==='getSignaturesForAddress'){const a=anchored.find(a=>a.address===params[0]);return [{signature:a.signature,slot:a.slot,confirmationStatus:'finalized',err:failed.signature===a.signature?failed.tx.meta.err:null}]}
+   throw Error('Unexpected update read');
+  };
+  await assert.rejects(observeRankedDevnetWallets(path,config,{...opts,call:async(method,params)=>{
+   if(!updated){updated=true;await refreshDevnetDiscovery(path,config,'pool1',{asOf,call:updateCall})}
+   return walletCall(method,params);
+  }}),/Discovery changed/);
+  assert.equal(readDiscoveryRanking(path,config,{asOf}).checkpoints[0].watermark,12);
+
  }finally{rmSync(dir,{recursive:true,force:true})}
 });
