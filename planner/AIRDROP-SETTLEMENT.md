@@ -1,0 +1,9 @@
+# Synthetic buyback/distribution settlement
+
+Rebuilds non-executable airdrop intent fixtures and checks independently supplied **synthetic receipt assertions**. Successful buyback evidence must be finalized, scoped, ordered, match the selected obligation and quote fingerprint, and report token inventory at least the quoted minimum with input and fee within bounds. Distribution evidence is accepted only after successful buyback evidence; it must record the full exact recipient-token list and debit, with adequate acquired inventory and bounded fee/rent. Surplus inventory remains tracked, not distributed automatically. Total simulated costs must fit the reserved budget. Executions must fall in the frozen quote window; observation may occur later.
+
+An exact repeated synthetic signature has no effect; conflicts, unknown or unfinalized receipts, incomplete/partial transfers, out-of-order stages, wrong scope and cost mismatches halt. A finalized failed fixture may record only a bounded fee, not asset movement; the batch enters halted status without authorizing any retry. Failure does not free the reservation or consume remaining inventory. No partial delivery is reconciled as success.
+
+This is a pure replay check of supplied synthetic data. It does not persist state, authenticate signatures, prove that a receipt history is complete, identify actual token accounts, decode raw program instructions, reconcile real treasury balances, implement fee payer custody, approve retries or settle actual transactions. Cross-round durable replay and rollback protection, authentic on-chain evidence, approved failure handling and independent security review remain necessary. No network, signer, transaction builder, or send. Original website and Railway unchanged.
+
+Run: `node --test runner.test.mjs planner/*.test.mjs`.
