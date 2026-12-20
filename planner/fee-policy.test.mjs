@@ -76,3 +76,20 @@ test('atomic scheduling, restart, exact replay and conflicting update leave hist
   assert.equal(await readFile(path,'utf8'),before);assert.equal(first.state.liquidity,'0');
  }finally{await rm(dir,{recursive:true,force:true})}
 });
+
+import {initialLaunchState} from './planner.mjs';
+import {LAUNCH_BPS,launchFeePolicy} from './fee-policy.mjs';
+test('launch fees match website and do not change historical campaigns',()=>{
+ const p=launchFeePolicy(0);
+ assert.equal(LAUNCH_BPS.gross,LAUNCH_BPS.meteora+p.airdrop+p.reward);
+ const s=initialLaunchState('fee-fixture',0);
+ const {state}=planRound(s,request(INTERVAL,[fee(1,1,'2640000000')]));
+ assert.deepEqual([state.airdrop,state.reward,state.reserve,state.liquidity],['1200000000','1440000000','0','0']);
+ assert.throws(()=>scheduleFeePolicy([p],proposal(),INTERVAL));
+ for(const n of [0n,1n,263n,264n,265n,18446744073709551615n]){
+  const f=splitPolicyFee(String(n),p);
+  assert.equal(BigInt(f.airdrop),n*120n/264n);
+  assert.equal(BigInt(f.reward)+BigInt(f.airdrop),n);
+  assert.equal(f.reserve,'0');
+ }
+});
