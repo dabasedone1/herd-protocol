@@ -11,7 +11,7 @@ export function planAirdrop({pending, decimals, availableRaw, walletLamports,
   for (const key of pending)
     if (typeof key !== 'string' || !key.trim() || key.trim() !== key)
       throw Error('Invalid recipient');
-  const perWalletRaw = 10n * 10n ** BigInt(decimals);
+  const perWalletRaw = 20n * 10n ** BigInt(decimals);
   // Bind delivery reserves and quotes to this same prefix. Leave the queue intact.
   const recipients = pending.slice(0, MAX_RECIPIENTS);
   const required = BigInt(recipients.length) * perWalletRaw;
