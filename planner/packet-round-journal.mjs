@@ -83,6 +83,22 @@ function replay(state,expected){
  const status=halted?'halted-review-required':pending?'awaiting-finality-fixture':packet===p.packets.length?'settled-fixture-only':'review-next-fixture';
  return {events,chain,lastTime,result:{network:'devnet',mode:'fixture-only',status,nextOperation:next(),pending,packetCount:p.packets.length,settledPackets:packet,deliveredRecipients:delivered,boughtRaw:String(bought),remainingInventoryRaw:String(inventory),spentLamports:String(spent),reservedLamports:p.reservedLamports,unspentLamports:String(amount(input.walletLamports)-spent),reservedRecipientCount:input.recipients.length,receiptCount:signatures.size,liveSettlementVerified:false,retryAuthorized:false,transactionsSent:0}};
 }
+// Pure transitions shared with the campaign journal. Both inputs and outputs are
+// fixture data, never serialized transactions. Keep the campaign's entire
+// accounting and packet state in one atomic write rather than two files.
+export function createPacketFixture(input){
+ const frozen=structuredClone(input);prepare(frozen);
+ return {version:1,input:frozen,openingChecksum:hash(frozen),events:[]};
+}
+export function inspectPacketFixture(state,expected){return replay(state,expected).result}
+export function applyPacketFixture(state,expected,event){
+ const e=structuredClone(event);check(id(e?.eventId),'Invalid packet event ID');
+ const v=replay(state,expected),known=v.events.get(e.eventId);
+ if(known){check(known===hash(e),'Conflicting packet event replay');return {state,result:v.result,replayed:true}}
+ const body={event:e,previousChecksum:v.chain},record={...body,checksum:hash(body)};
+ const updated={...state,events:[...state.events,record]},next=replay(updated,expected);
+ return {state:updated,result:next.result,replayed:false};
+}
 const file='packet-round-fixture.json';
 async function load(dir){return JSON.parse(await readFile(join(dir,file),'utf8'))}
 async function persist(dir,state){
@@ -95,10 +111,9 @@ async function locked(dir,fn){
  try{return await fn()}finally{await fd.close();await unlink(path)}
 }
 export async function initializePacketRound(dir,input){
- prepare(input);const frozen=structuredClone(input);await mkdir(dir,{recursive:true,mode:0o700});
+ const state=createPacketFixture(input),frozen=state.input;await mkdir(dir,{recursive:true,mode:0o700});
  return locked(dir,async()=>{
   try{await load(dir);throw Error('Packet round already exists')}catch(e){if(e.code!=='ENOENT')throw e}
-  const state={version:1,input:frozen,openingChecksum:hash(frozen),events:[]};
   const v=replay(state,frozen);await persist(dir,state);return v.result;
  });
 }
@@ -111,10 +126,8 @@ export async function readPacketRound(dir,expected,{asOf}={}){
 export async function appendPacketEvent(dir,expected,event){
  const e=structuredClone(event);check(id(e?.eventId),'Invalid packet event ID');
  return locked(dir,async()=>{
-  const state=await load(dir),v=replay(state,expected),known=v.events.get(e.eventId);
-  if(known){check(known===hash(e),'Conflicting packet event replay');return {...v.result,replayed:true}}
-  const body={event:e,previousChecksum:v.chain},record={...body,checksum:hash(body)};
-  const updated={...state,events:[...state.events,record]},next=replay(updated,expected);
-  await persist(dir,updated);return {...next.result,replayed:false};
+  const next=applyPacketFixture(await load(dir),expected,e);
+  if(!next.replayed)await persist(dir,next.state);
+  return {...next.result,replayed:next.replayed};
  });
 }
