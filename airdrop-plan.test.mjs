@@ -18,3 +18,16 @@ test('only quote the deficit and preserve delivery SOL',()=>{
   assert.throws(()=>plan({pending:['a','a']}));
   assert.throws(()=>plan({availableRaw:-1n}));
 });
+
+test('cap at 5000 without consuming the next wallet or buying for it',()=>{
+  for (const count of [4999,5000,5001]) {
+    const pending=Array.from({length:count},(_,i)=>String(i));
+    const batch=plan({pending,availableRaw:0n});
+    assert.deepEqual(batch.recipients,pending.slice(0,5000));
+    assert.equal(batch.deferredCount,Math.max(0,count-5000));
+    assert.equal(batch.deficit,BigInt(Math.min(count,5000))*10000000n);
+    assert.equal(pending.length,count);
+    if(count===5001) assert.throws(()=>plan({pending,availableRaw:0n,
+      exactOutQuote:{outRaw:50010000000n,maxInLamports:1n}}));
+  }
+});
