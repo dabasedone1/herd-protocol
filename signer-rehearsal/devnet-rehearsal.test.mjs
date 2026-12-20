@@ -11,3 +11,11 @@ test('reject network, key secret, enabled transactions, fee cap, stale blockhash
  await assert.rejects(runDevnetRehearsal({env,call:rpc().call,signFixture:()=>{}}),/Signature mismatch/);
 });
 test('RPC guard refuses transport of transactions',async()=>{const call=devnetReadOnlyRpc(()=>{throw Error('network invoked')});await assert.rejects(call('sendTransaction'),/budget\/method/)});
+test('sign-only attempt uses a durable reservation before fixture signing',async()=>{
+ const {mkdtempSync,rmSync}=await import('node:fs'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const {DatabaseSync}=await import('node:sqlite');
+ const d=mkdtempSync(join(tmpdir(),'herd-sign-guard-'));const statePath=join(d,'attempts.sqlite');
+ try{const r=await runDevnetRehearsal({env,call:rpc().call,statePath,signFixture:(tx,key)=>{const db=new DatabaseSync(statePath);try{assert.equal(db.prepare('SELECT status FROM attempts').get().status,'reserved-unknown')}finally{db.close()}tx.sign(key)}});
+ assert.equal(r.durableReservationUsed,true);const db=new DatabaseSync(statePath);try{assert.equal(db.prepare('SELECT status FROM attempts').get().status,'verified-not-broadcast')}finally{db.close()}
+ }finally{rmSync(d,{recursive:true,force:true})}
+});
