@@ -13,3 +13,22 @@ First independent backend milestone: a read-only 15-minute HERDTEST analytics ru
 Run npm test before deploying. Local test: HERD_NETWORK=devnet HERD_DEVNET_RPC_URL=<your secret RPC> node runner.mjs --once. This is a read-only DEVNET test. Do not fund any wallet, enter a seed phrase, or configure mainnet.
 
 The separately hosted Site retains its bounded, already finalized devnet signer experiment. This repository does not contain that signing key or a production transfer engine. Production signer custody, generalized indexing and migration-aware fee claims, recurring acquisition/reward execution, recipient policy, and security review remain separate deployment milestones.
+
+## Development-only incident latch (not deployed)
+
+The development branch now preserves an `incident.json` stop record on the
+first unclassified round, failed read, or invalid previous state. It retains
+the preceding successful snapshot on a read failure and records the blocked
+snapshot for unclassified activity. The latch is written with an exclusive
+temporary file, fsync and atomic replacement; if persistence fails the round
+lock is retained. An existing incident, a legacy blocked snapshot, interrupted
+temporary file, or stale lock blocks all further RPC reads after restart. A
+restarted worker may report the same blocked state but cannot make a fresh
+attempt. No automatic reset, receipt approval or clearing command is included.
+Raw exception detail is withheld. This does not alter Railway restart policy,
+the deployed worker, or funding/signing permissions.
+
+A full receipt/history review and an explicit reviewed recovery procedure are
+required before service restart or releasing any existing stop. Do **not**
+use the old stale-lock step above to clear an unresolved incident. See
+[incident evidence capture](planner/RUNTIME-INCIDENT.md).

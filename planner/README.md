@@ -15,3 +15,5 @@ See [paired cursor and Site readiness review](ALIGNED-OBSERVATIONS.md) for the s
 See [fixed opening and paired live validation](PAIRED-LIVE-VALIDATION.md) for the disposable read-only operator evidence command.
 
 See [offline signed-message verification and fixed live evidence](PAIRED-LIVE-VALIDATION.md#cryptographic-signed-message-check-offline-no-new-signatures) for cryptographic checks of the existing private historical receipts (not proof of chain finality or metadata).
+
+See [runtime incident capture](RUNTIME-INCIDENT.md) for the development-only durable stop and bounded unknown-receipt evidence tool. This is not a recovery or classification authorization.
