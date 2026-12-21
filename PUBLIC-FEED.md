@@ -118,3 +118,44 @@ live ledger or authorization to publish on mainnet. The separate production
 store still requires trusted finalized history/lineage, actual deployed mint
 and pool, approved private ledger wiring, independent review and a separate
 production activation decision.
+
+#### Independent indexed checkpoint audit
+
+The production review candidate `mainnet-generation-store` at
+`6b775326e03f282d07d193ed44a18b3d5f441f38` adds an offline expected-checkpoint
+audit. Its production expected checkpoint must originate from a separately
+retained authenticated finalized settlement ledger, **never from the indexed
+database being audited**. Until that trusted ledger exists, this is not a
+production integrity or activation gate that has passed.
+
+The isolated devnet implementation now supports the equivalent contract:
+
+1. `deriveIndexedDevnetExpectedCheckpoint(scope, pairedInput)` independently
+   replays the paired source journals, and commits the exact metadata,
+   analytics, sorted wallet summaries and all ordered histories with framed
+   SHA-256; binds both source lineage endpoints, slot, campaign, mint, pools,
+   counts and observation clock. There is no indexed DB input.
+2. Retain the resulting small checkpoint in a private, separately controlled
+   store. Never replace it based on the database's current watermark. On a
+   subsequent journal advance, independently verify the monotonic paired
+   checkpoint and retain the newer expected digest. The existing private
+   continuous checkpoint supplies the lineage checks; this additional content
+   commitment is not proof of RPC authenticity.
+3. `auditIndexedDevnetGeneration(file, scope, expected)` opens the database
+   read-only and compares every row, row checksum, row count, scope and
+   complete generation commitment in a single transaction. An older restored
+   DB, a fork, a missing or added row, or a modified row with a recomputed
+   row checksum cannot match the retained expected commitment.
+4. The writer now also verifies the full projection before committing a new
+   generation and checks every row on same-slot replay. Failed readback or
+   silent write corruption rolls back without advancing the generation.
+   Fast readers still check per-row integrity and generation stamps; the full
+   offline independent audit is separate and must not be inferred from a
+   successful fast lookup.
+
+Tests exercise independently derived checkpoints before any DB generation,
+retained checkpoint read after reopening, prior generation restoration,
+same-slot fork, recomputed history checksum, missing wallet, added history,
+silent write corruption and actual archived claim/buyback receipt payloads
+with explicitly synthetic opening/history/clock evidence. No production
+publishing, network call, signing or transaction submission is involved.

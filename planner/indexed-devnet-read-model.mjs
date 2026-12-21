@@ -38,11 +38,12 @@ function assertScope(db,s){check(db.prepare('SELECT scope FROM deployment WHERE 
 function readHead(db,s){
  assertScope(db,s);const row=db.prepare('SELECT * FROM generation WHERE id=1').get();
  if(!row)return null;
- check(sha(row.metadata)===row.metadata_hash&&sha(row.analytics)===row.analytics_hash,'Indexed generation checksum mismatch');
+ check(Buffer.byteLength(row.metadata)<=MAX_ROW_BYTES&&Buffer.byteLength(row.analytics)<=MAX_ROW_BYTES&&sha(row.metadata)===row.metadata_hash&&sha(row.analytics)===row.analytics_hash,'Indexed generation checksum mismatch');
  const meta=JSON.parse(row.metadata),analytics=JSON.parse(row.analytics);
  check(digest(meta.viewDigest)&&scope(meta)===scope(s)&&meta.slot===row.slot&&nat(meta.observedThrough)&&analytics.viewDigest===meta.viewDigest&&analytics.slot===meta.slot&&analytics.observedThrough===meta.observedThrough&&analytics.network==='devnet'&&analytics.campaign===s.campaign&&analytics.mint===s.mint&&json([...analytics.pools].sort())===json([...s.pools].sort())&&analytics.publicFeedEligible===false&&analytics.transactionsEnabled===false&&analytics.transactionsSent===0&&analytics.updatedAt===null,'Invalid indexed generation stamp');
  for(const k of ['mixed','holder'])check(nat(meta[k]?.index)&&digest(meta[k]?.opening)&&digest(meta[k]?.head),'Invalid indexed lineage');
- return {meta,analytics};
+ check(nat(meta.slot)&&json(meta)===row.metadata&&json(analytics)===row.analytics,'Noncanonical indexed generation');
+ return {meta,analytics,metadataBody:row.metadata,analyticsBody:row.analytics};
 }
 export function initializeIndexedDevnetModel(file,s){
  const pinned=scope(s);privatePath(file,true);const db=open(file);
@@ -57,39 +58,123 @@ export function initializeIndexedDevnetModel(file,s){
   });
  }finally{db.close()}
 }
-export async function advanceIndexedDevnetModel(file,s,input){
+async function pairedProjection(s,input){
  const pinned=scope(s);
  check(input?.network===s.network&&input.mode===s.mode&&input.campaign===s.campaign,'Indexed source scope mismatch');
+ const next=await derivePairedDevnetProjection(input);
+ check(scope(next.metadata)===pinned,'Indexed projection scope mismatch');return next;
+}
+function boundedRows(){
+ let rows=0,bytes=0;
+ return str=>{check(typeof str==='string','Invalid indexed body');const size=Buffer.byteLength(str);bytes+=size;check(++rows<=MAX_ROWS&&size<=MAX_ROW_BYTES&&bytes<=MAX_BYTES,'Indexed projection size bound');return str};
+}
+const sortKeys=xs=>[...xs].sort();
+function* projectionRows(next){
+ const meta=next.metadata,bounded=boundedRows();
+ yield ['metadata',bounded(json(meta))];
+ yield ['analytics',bounded(json({...next.analytics,viewDigest:meta.viewDigest}))];
+ const wallets=sortKeys(next.wallets.keys());
+ function parts(w){
+  const r=next.wallets.get(w);check(address(w)&&r.address===w,'Invalid indexed wallet');
+  const {records,...base}=r,{payouts,airdrops,observedBuys,observedLots,...fields}=records;
+  return {base,fields,lists:{payouts,airdrops,observedBuys,observedLots}};
+ }
+ for(const w of wallets){
+  const {base,fields,lists}=parts(w),counts=Object.fromEntries(WALLET_HISTORY.map(k=>[k,lists[k]===null?null:lists[k].length]));
+  const body=bounded(json({...base,viewDigest:meta.viewDigest,records:fields,historyCounts:counts}));
+  yield ['wallet',w,body,sha(json([meta.viewDigest,w,body]))];
+ }
+ function* history(owner,kind,items){
+  check(Array.isArray(items),'Invalid indexed history');
+  for(let i=0;i<items.length;i++){const body=bounded(json(items[i]));yield ['history',owner,kind,i,body,sha(json([meta.viewDigest,owner,kind,i,body]))]}
+ }
+ for(const k of sortKeys(HISTORY))yield* history('',k,next.histories[k]);
+ for(const w of wallets){const {lists}=parts(w);for(const k of sortKeys(WALLET_HISTORY))if(lists[k]!==null)yield* history(w,k,lists[k])}
+}
+// The expected checkpoint is computed over ordered, framed canonical rows
+// from paired source journals, not from database metadata or stored checksums.
+function commitRows(meta,rows){
+ const hash=createHash('sha256');hash.update('herd-private-devnet-indexed-checkpoint-v1\n');
+ const bounded=boundedRows();let walletCount=0,historyCount=0,headers=0,sourceCheckpoint;
+ for(const row of rows){
+  const kind=row[0],body=bounded(row.at(kind==='metadata'||kind==='analytics'?1:-2));
+  if(kind==='metadata'||kind==='analytics'){
+   check(headers===(kind==='metadata'?0:1),'Invalid indexed commitment headers');headers++;
+   if(kind==='metadata')sourceCheckpoint=sha(body);
+  }else if(kind==='wallet'){
+   check(headers===2&&address(row[1])&&row[3]===sha(json([meta.viewDigest,row[1],body])),'Indexed wallet checksum mismatch');walletCount++;
+  }else{
+   check(headers===2&&kind==='history'&&(row[1]===''?HISTORY.includes(row[2]):address(row[1])&&WALLET_HISTORY.includes(row[2]))&&nat(row[3])&&row[5]===sha(json([meta.viewDigest,row[1],row[2],row[3],body])),'Indexed history checksum mismatch');historyCount++;
+  }
+  // JSON framing binds every field and the complete row body; even a
+  // recomputed row checksum cannot replace the separately kept digest.
+  hash.update(JSON.stringify(row)+'\n');
+ }
+ check(headers===2,'Missing indexed commitment headers');
+ return Object.freeze({version:1,...JSON.parse(scope(meta)),slot:meta.slot,observedThrough:meta.observedThrough,viewDigest:meta.viewDigest,sourceCheckpoint,contentDigest:hash.digest('hex'),walletCount,historyCount,publicFeedEligible:false,transactionsSent:0});
+}
+export async function deriveIndexedDevnetExpectedCheckpoint(s,input){
+ const next=await pairedProjection(s,input);
+ return commitRows(next.metadata,projectionRows(next));
+}
+function auditInTransaction(db,s,expected){
+ check(expected?.version===1&&scope(expected)===scope(s)&&nat(expected.slot)&&nat(expected.observedThrough)&&digest(expected.viewDigest)&&digest(expected.sourceCheckpoint)&&digest(expected.contentDigest)&&nat(expected.walletCount)&&nat(expected.historyCount)&&expected.walletCount+expected.historyCount+2<=MAX_ROWS&&expected.publicFeedEligible===false&&expected.transactionsSent===0,'Independent devnet checkpoint required');
+ const g=readHead(db,s);check(g&&g.meta.slot===expected.slot&&g.meta.observedThrough===expected.observedThrough&&g.meta.viewDigest===expected.viewDigest&&sha(g.metadataBody)===expected.sourceCheckpoint,'Independent indexed checkpoint mismatch');
+ function* storedRows(){
+  yield ['metadata',g.metadataBody];yield ['analytics',g.analyticsBody];
+  let count=0;
+  for(const r of db.prepare('SELECT address,body,checksum FROM wallet ORDER BY address COLLATE BINARY').iterate()){
+   check(++count<=expected.walletCount,'Independent indexed wallet count mismatch');
+   yield ['wallet',r.address,r.body,r.checksum];
+  }
+  check(count===expected.walletCount,'Independent indexed wallet count mismatch');count=0;
+  for(const r of db.prepare('SELECT owner,kind,ordinal,body,checksum FROM history ORDER BY owner COLLATE BINARY,kind COLLATE BINARY,ordinal').iterate()){
+   check(++count<=expected.historyCount,'Independent indexed history count mismatch');
+   yield ['history',r.owner,r.kind,r.ordinal,r.body,r.checksum];
+  }
+  check(count===expected.historyCount,'Independent indexed history count mismatch');
+ }
+ const actual=commitRows(g.meta,storedRows());
+ check(actual.contentDigest===expected.contentDigest,'Independent indexed content mismatch');
+ return Object.freeze({status:'matches-independent-devnet-checkpoint',...actual});
+}
+// Offline, read-only, single SQL snapshot. The expected argument must be
+// retained independently, or re-derived from independently validated evidence.
+// No database method can produce a new trusted expected checkpoint.
+export function auditIndexedDevnetGeneration(file,s,expected){
+ scope(s);const db=open(file,true);
+ try{return tx(db,false,()=>auditInTransaction(db,s,expected))}finally{db.close()}
+}
+export async function advanceIndexedDevnetModel(file,s,input){
  const parent=dirname(privatePath(file));
  check(parent!==realpathSync(input.mixedDir)&&parent!==realpathSync(input.holderDir),'Separate indexed projection directory required');
- // Replay and cross-check actual durable mixed and holder evidence. No caller-
- // supplied projection or source checkpoint is accepted by the storage API.
- const next=await derivePairedDevnetProjection(input),meta=next.metadata;
- check(scope(meta)===pinned,'Indexed projection scope mismatch');
+ const next=await pairedProjection(s,input),meta=next.metadata;
  const db=open(file);
  try{
   db.exec('PRAGMA synchronous=FULL;');
   return tx(db,true,()=>{
    const prior=readHead(db,s);
-   if(prior){assertDevnetProjectionAdvance(prior.meta,next);if(prior.meta.slot===meta.slot)return {status:'replay',slot:meta.slot,viewDigest:meta.viewDigest,transactionsSent:0}}
-   let rows=0,bytes=0;
-   function bounded(x){const str=json(x),size=Buffer.byteLength(str);bytes+=size;check(++rows<=MAX_ROWS&&size<=MAX_ROW_BYTES&&bytes<=MAX_BYTES,'Indexed projection size bound');return str}
-   const metadata=bounded(meta),analytics=bounded({...next.analytics,viewDigest:meta.viewDigest});
+   if(prior){
+    assertDevnetProjectionAdvance(prior.meta,next);
+    if(prior.meta.slot===meta.slot){
+     // A replay is successful only if every row still agrees with the source.
+     auditInTransaction(db,s,commitRows(meta,projectionRows(next)));
+     return {status:'replay',slot:meta.slot,viewDigest:meta.viewDigest,transactionsSent:0}
+    }
+   }
    db.exec('DELETE FROM history; DELETE FROM wallet;');
    const insert=db.prepare('INSERT INTO history VALUES(?,?,?,?,?)'),wallet=db.prepare('INSERT INTO wallet VALUES(?,?,?)');
-   const history=(owner,kind,items)=>{
-    check(Array.isArray(items),'Invalid indexed history');
-    items.forEach((x,i)=>{const body=bounded(x);insert.run(owner,kind,i,body,sha(json([meta.viewDigest,owner,kind,i,body])))})
-   };
-   for(const k of HISTORY)history('',k,next.histories[k]);
-   for(const [w,r] of next.wallets){
-    check(address(w)&&r.address===w,'Invalid indexed wallet');
-    const {records,...base}=r,{payouts,airdrops,observedBuys,observedLots,...fields}=records,lists={payouts,airdrops,observedBuys,observedLots};
-    const counts=Object.fromEntries(WALLET_HISTORY.map(k=>[k,lists[k]===null?null:lists[k].length]));
-    const body=bounded({...base,viewDigest:meta.viewDigest,records:fields,historyCounts:counts});wallet.run(w,body,sha(json([meta.viewDigest,w,body])));
-    for(const k of WALLET_HISTORY)if(lists[k]!==null)history(w,k,lists[k]);
+   let metadata,analytics;
+   for(const row of projectionRows(next)){
+    const [kind,...fields]=row;
+    if(kind==='metadata')metadata=fields[0];else if(kind==='analytics')analytics=fields[0];
+    else if(kind==='wallet')wallet.run(...fields);else insert.run(...fields);
    }
    db.prepare('INSERT OR REPLACE INTO generation VALUES(1,?,?,?,?,?)').run(meta.slot,metadata,sha(metadata),analytics,sha(analytics));
+   // Read back every row in the same uncommitted transaction; silent storage
+   // corruption or incomplete inserts cannot move the published watermark.
+   auditInTransaction(db,s,commitRows(meta,projectionRows(next)));
+
    return {status:'indexed-private-observation',slot:meta.slot,viewDigest:meta.viewDigest,walletCount:next.wallets.size,transactionsSent:0};
   });
  }finally{db.close()}
