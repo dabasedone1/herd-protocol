@@ -226,6 +226,14 @@ test('historical actual buyback and delivery receipt bind candidate budget revie
  assert.equal(r.spendableLamports,'0');assert.equal(r.spendableTokenAmount,'0');assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
  assert.equal(importFixedDeliveryHistory(deliveryPath,deliveryScope,bundle,'analytics').replays,1);
  assert.deepEqual(reviewFixedImportedFunding(input,bundle),r);
+ const {reviewStagedFixedFunding}=await import('../ops/staged-candidate-bridge.mjs');
+ const bytes=readFileSync(path),csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
+ const manifest={sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length,candidates:3};
+ const checkpoint={csvPath,revision:1,expectedDigest:createHash('sha256').update(readFileSync(csvPath)).digest('hex'),expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]};
+ const staged=await reviewStagedFixedFunding(input,{manifest,checkpoint},bundle);
+ assert.equal(staged.transferVerified,true);assert.equal(staged.candidateCheckpointVerified,true);assert.equal(staged.illustrativeWalletCeilingAtHistoricalCost,2);assert.equal(staged.transactionsSent,0);assert.equal(staged.eligibleRecipients,0);assert.deepEqual(readFileSync(path),bytes);
+ await assert.rejects(reviewStagedFixedFunding(input,{manifest,checkpoint:{...checkpoint,revision:2}},bundle),/revision mismatch/);
+
  assert.throws(()=>reviewFixedImportedFunding({...input,deliveryScope:{...deliveryScope,mint:TESTNET.dbc}},bundle),/scope mismatch/);
  assert.throws(()=>reviewFixedImportedFunding({...input,network:'mainnet-beta'},bundle),/Devnet|devnet/);
  assert.throws(()=>reviewFixedImportedFunding(input,{...bundle,receipts:bundle.receipts.slice(1)}));

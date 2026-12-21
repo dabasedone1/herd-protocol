@@ -565,6 +565,23 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  assert.equal(r.status,'delivery-cost-comparison-not-authorization');assert.equal(r.observedNoAccountCount,1);assert.equal(r.illustrativeWalletCeiling,1);
  assert.equal(r.illustrativeDeliveryReserveLamports,'760875');assert.equal(r.spendableLamports,'0');assert.equal(r.transactionsSent,0);assert.equal(r.paymentAuthorized,false);
  assert.deepEqual(await reviewFundedCandidateObservation({...baseInput,call:observation()}),r);
+ // Simulated staged transfer uses actual archived claim/buy receipts with
+ // synthetic trade/account observations. Staging never enables payment.
+ const {reviewStagedFundedObservation,reviewStagedAlignedFunding}=await import('../ops/staged-candidate-bridge.mjs');
+ const {createHash}=await import('node:crypto');
+ const stagedBytes=readFileSync(inventoryPath),transfer={manifest:{sha256:createHash('sha256').update(stagedBytes).digest('hex'),bytes:stagedBytes.length,candidates:1},checkpoint:candidateCheckpoint};
+ const staged=await reviewStagedFundedObservation({...baseInput,call:observation()},transfer);
+ assert.deepEqual(staged,{...r,transferVerified:true,stagedCandidateDigest:imported.digest,remoteImported:false});
+ const accounting=await reviewStagedAlignedFunding(baseInput,transfer);
+ assert.equal(accounting.transferVerified,true);assert.equal(accounting.spendableLamports,'0');
+ assert.deepEqual(readFileSync(inventoryPath),stagedBytes);
+ // Concurrent opt-out changes the original stage, not the immutable copy;
+ // the wrapper must withhold the result even if downstream reads succeed.
+ await assert.rejects(reviewStagedFundedObservation({...baseInput,call:observation({exclude:true})},transfer),/transfer receipt|snapshot/);
+ writeFileSync(inventoryPath,stagedBytes);
+ assert.deepEqual(await reviewStagedFundedObservation({...baseInput,call:observation()},transfer),staged);
+ let stagedReads=0;await assert.rejects(reviewStagedFundedObservation({...baseInput,call:()=>{stagedReads++;throw Error('no calls expected')}},{...transfer,manifest:{...transfer.manifest,sha256:'0'.repeat(64)}}),/transfer receipt/);assert.equal(stagedReads,0);
+
  for(const mutate of [v=>v[0].lamports++,v=>v[0].data=['abcdef','base64'],v=>v[1].data.parsed.info.delegate=walletId,v=>v[2].data.parsed.info.mintAuthority=walletId,v=>v[2].data.parsed.info.supply='1']){
   await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:observation({mutate})}));
  }

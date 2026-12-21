@@ -133,3 +133,28 @@ at least the lag through the start of that observation date. This is a
 consistency lower-bound check, not verification of the provider's claimed age.
 No SOL-to-USD conversion or verified profit is inferred; every wallet remains
 a research candidate subject to separate finalized eligibility checks.
+
+## Staged transfer bridge (unsigned review only)
+
+`ops/staged-candidate-bridge.mjs` composes a separately verified transfer
+receipt (byte count, SHA-256 and active candidate count) with the independent
+CSV checkpoint and custody/opt-out manifest. A linked or non-private file,
+SQLite sidecar, changed digest or incomplete exclusion evidence fails closed.
+The audit reads a disposable private copy of exactly the pinned bytes, never
+the staged DB itself as mutable planning state. The caller must supply the
+transfer receipt and the current separately retained exclusion manifest;
+neither is discovered from the staged database.
+
+The three aggregate review entrypoints, `reviewStagedFixedFunding`,
+`reviewStagedAlignedFunding` and `reviewStagedFundedObservation`, explicitly
+use that same copy for historical receipt accounting, aligned observation
+accounting or a bounded devnet delivery-cost review, respectively. They
+recheck the original transfer bytes and the audited copy after the review;
+an intervening stage opt-out/change or differing CSV fails instead of
+returning a stale result. Neither source file is updated. The historical
+route still compares archived costs only. The positive delivery test uses
+actual archived claim/buyback receipts with synthetic recipient discovery,
+rent and account responses; it rejects concurrent stage modification and a
+wrong receipt before RPC. These are local read-only checks, not a hosted
+integration or an eligibility decision. A current independently reviewed
+exclusion checkpoint and complete finalized live history are still required.

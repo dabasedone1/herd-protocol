@@ -112,7 +112,7 @@ export function reviewFixedImportedFunding(input,bundle){
  check(pair.buySignature===buys[0].signature&&pair.dropSignature===r.signature&&amount(buys[0].postTokenAmount)-tokenPerWallet===n,'Invalid historical inventory');
  const rows=[...auditFixedSelfPaidClaims(bundle).observations,...buys,{kind:'expected-delivery',signature:r.signature,slot:r.slot,time:r.time,recipients:[{wallet:recipient}],deliveredTokenAtomic:'10000000',transactionFeeLamports:packet.feeLamports,rentLamports:packet.rentLamports,transactionsSent:0}].sort((a,b)=>a.slot-b.slot).map(o=>({...o,order:0}));
  const review=compareObservedAcquisition({...safety,observations:rows,closingInventoryRaw:String(n)});
- const result=compareQueue(input,review);
+ const result=compareQueue(input,review,input.candidateCheckpoint!==undefined);
  const cost=amount(packet.feeLamports)+amount(packet.rentLamports);
  const byHistoricalCost=amount(result.remainingAccountingLamports)/cost;
  const count=Math.min(result.observationTokenCeiling,Number(min(byHistoricalCost,BigInt(MAX_RECIPIENTS))));
