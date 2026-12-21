@@ -63,7 +63,7 @@ class FakeMarket{
   const transactions=total>0n&&total>=min?[{kind:'claim-curve',estimate:total,tx:fakeTx({sol:total,onLand:()=>{this.w.unclaimed=0n}})}]:[];
   return {unclaimed:{curve:total,pool:0n,total},transactions};
  }
- async buyback(lamports){const herd=lamports/100n;return {venue:'curve',expected:herd,minimum:herd,tx:fakeTx({sol:-lamports,herd})}}
+ async buyback(lamports){const herd=lamports;return {venue:'curve',expected:herd,minimum:herd,tx:fakeTx({sol:-lamports,herd})}}
 }
 
 function setup({balance=SOL/10n,holders=[],airdropList=[]}={}){
@@ -91,7 +91,8 @@ test('a claim is split 120/144, holders are paid by size and rank, the airdrop p
  assert.equal(store.pot('buyback'),120_000_000n-RENT,'120/264 bought HERD, keeping rent for one new token account');
  assert.equal(store.pot('rent'),RENT);
  assert.equal(store.pot('airdrop'),0n);
- assert.ok(world.holders.get(c)>0n,'newcomer received HERD');
+ assert.equal(world.holders.get(c),10_000_000n,'newcomer received exactly 10 HERD');
+ assert.ok(store.pot('inventory')>0n,'surplus inventory remains for later recipients');
  assert.ok(store.delivered(c));
 
  const r2=await engine.round(T0+INTERVAL);
@@ -202,4 +203,16 @@ test('excluded wallets earn nothing; dust holders stay owed until they reach the
  assert.ok((store.owed().get(a)??0n)<s.rewardMin);
  assert.equal(world.paid.get(big)+(store.owed().get(a)??0n),144_000_000n,'the whole pot went to real holders');
  assert.ok(store.checkLedger());
+});
+
+
+test('unknown outcome cannot release funds or close an open payment', async()=>{
+ const a=addr(),{engine,world,store,chain}=setup({holders:[[a,5n*1_000_000n]]});
+ world.unclaimed=264_000_000n;await engine.round(T0);
+ chain.next.push('crash-lost');await assert.rejects(engine.round(T0+INTERVAL),/connection lost/);
+ const j=store.journalOpen()[0];chain.outcomes.set(j.signature,{status:'unknown'});
+ const before=chain.sent.length;
+ await assert.rejects(engine.round(T0+2*INTERVAL),/Unresolved settlement/);
+ assert.equal(chain.sent.length,before);assert.equal(store.journalOpen().length,1);
+ assert.equal(store.owedTotal(),0n);assert.ok(store.checkLedger());
 });
