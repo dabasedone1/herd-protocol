@@ -241,7 +241,7 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const {cleanAnalytics,cleanWallet}=await import('../worker/public-feed.mjs');
  const {writeFile,copyFile,mkdir}=await import('node:fs/promises');
  const readDir=join(root,'private-model'),cp=join(readDir,'private-devnet-read-model-checkpoint.json');
- const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,indexedDevnetReaders,deriveIndexedDevnetExpectedCheckpoint,auditIndexedDevnetGeneration}=await import('./indexed-devnet-read-model.mjs');
+ const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,indexedDevnetReaders,deriveIndexedDevnetExpectedCheckpoint,auditIndexedDevnetGeneration,checkpointBoundDevnetReaders}=await import('./indexed-devnet-read-model.mjs');
  const {DatabaseSync}=await import('node:sqlite');
  const indexedFile=join(root,'indexed.sqlite'),indexedScope={...ctx,mint:dbc.mint,pools:scopes.map(q=>q.pool)};
  assert.throws(()=>initializeIndexedDevnetModel(indexedFile,{...indexedScope,network:'mainnet-beta'}),/Devnet|devnet/);
@@ -265,6 +265,12 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const i1=await advanceIndexedDevnetModel(indexedFile,indexedScope,config);
  const snapshot1=join(root,'indexed-prior.sqlite');await copyFile(indexedFile,snapshot1);
  const audited1=auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected1);
+ assert.throws(()=>checkpointBoundDevnetReaders(indexedFile,indexedScope),/Independent devnet checkpoint required/);
+ assert.throws(()=>checkpointBoundDevnetReaders(indexedFile,indexedScope,{...independentlyExpected1,contentDigest:'0'.repeat(64)}),/content mismatch/);
+ const bound1=checkpointBoundDevnetReaders(indexedFile,indexedScope,independentlyExpected1);t.after(()=>bound1.close());
+ assert.deepEqual(bound1.readAnalytics(),view1);
+ assert.deepEqual(bound1.readHistory('receipts',{limit:1}),model1.readHistory('receipts',{limit:1}));
+
  assert.deepEqual(audited1,{status:'matches-independent-devnet-checkpoint',...independentlyExpected1});
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,null),/Independent devnet checkpoint required/);
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,{...indexedScope,network:'mainnet-beta'},independentlyExpected1),/devnet/);
@@ -329,6 +335,15 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const restarted=indexedDevnetReaders(indexedFile,indexedScope);assert.deepEqual(restarted.readAnalytics(),view2);restarted.close();
  assert.deepEqual(auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected2),{status:'matches-independent-devnet-checkpoint',...independentlyExpected2});
  const retained=JSON.parse(await readFile(retainedPath,'utf8'));
+ assert.throws(()=>bound1.readAnalytics(),/Audited devnet generation changed/);
+ assert.throws(()=>checkpointBoundDevnetReaders(snapshot1,indexedScope,retained),/checkpoint mismatch/);
+ const bound2=checkpointBoundDevnetReaders(indexedFile,indexedScope,retained);t.after(()=>bound2.close());
+ assert.deepEqual(bound2.readAnalytics(),view2);
+ for(const k of Object.keys(view2.historyCounts))assert.deepEqual(bound2.readHistory(k),model2.readHistory(k));
+ assert.deepEqual(bound2.readHistory('receipts',{offset:1,limit:1,viewDigest:retained.viewDigest}),model2.readHistory('receipts',{offset:1,limit:1}));
+ for(const w of [a('X'),recipient,a('K')])assert.deepEqual(bound2.readWallet(w),model2.readWallet(w));
+ assert.deepEqual(bound2.readWalletHistory(a('X'),'payouts'),model2.readWalletHistory(a('X'),'payouts'));
+
  assert.deepEqual(retained,independentlyExpected2);
  assert.deepEqual(auditIndexedDevnetGeneration(indexedFile,indexedScope,retained),{status:'matches-independent-devnet-checkpoint',...retained});
  assert.throws(()=>auditIndexedDevnetGeneration(snapshot1,indexedScope,retained),/checkpoint mismatch/); // restored older DB
@@ -395,6 +410,9 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  // the independently derived complete generation commitment and source replay.
  update.run(changedBody,changedChecksum);
  assert.deepEqual(indexed.readHistory('receipts',{limit:1}).rows,[{}]);
+ assert.throws(()=>bound2.readHistory('receipts',{limit:1}),/Audited devnet history mismatch/);
+ assert.throws(()=>checkpointBoundDevnetReaders(indexedFile,indexedScope,retained),/content mismatch/);
+
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected2),/content mismatch/);
  await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,config),/content mismatch/);
  update.run(oldRow.body,oldRow.checksum);
@@ -403,12 +421,16 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const walletBody=JSON.parse(oldWallet.body);walletBody.records.observedPaidLamports='999999';
  const walletAltered=JSON.stringify(walletBody);
  tamper.prepare('UPDATE wallet SET body=?,checksum=? WHERE address=?').run(walletAltered,sha(JSON.stringify([independentlyExpected2.viewDigest,oldWallet.address,walletAltered])),oldWallet.address);
+ assert.throws(()=>bound2.readWallet(oldWallet.address),/Audited devnet wallet mismatch/);
+
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected2),/content mismatch/);
  tamper.prepare('UPDATE wallet SET body=?,checksum=? WHERE address=?').run(oldWallet.body,oldWallet.checksum,oldWallet.address);
  const storedGeneration=tamper.prepare('SELECT metadata,metadata_hash,analytics,analytics_hash FROM generation WHERE id=1').get();
  const analyticsAltered=JSON.parse(storedGeneration.analytics);analyticsAltered.metrics.observedPaidLamports='123456';
  const analyticsBody=JSON.stringify(analyticsAltered);
  tamper.prepare('UPDATE generation SET analytics=?,analytics_hash=? WHERE id=1').run(analyticsBody,sha(analyticsBody));
+ assert.throws(()=>bound2.readAnalytics(),/Audited devnet generation changed/);
+
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected2),/content mismatch/);
  tamper.prepare('UPDATE generation SET analytics=?,analytics_hash=? WHERE id=1').run(storedGeneration.analytics,storedGeneration.analytics_hash);
  const metadataAltered=JSON.parse(storedGeneration.metadata);metadataAltered.holder.head='0'.repeat(64);
@@ -418,8 +440,16 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  tamper.prepare('UPDATE generation SET metadata=?,metadata_hash=? WHERE id=1').run(storedGeneration.metadata,storedGeneration.metadata_hash);
 
  tamper.prepare('DELETE FROM wallet WHERE address=?').run(oldWallet.address);
+ assert.throws(()=>bound2.readWallet(oldWallet.address),/Audited devnet wallet mismatch/);
+
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected2),/wallet count mismatch/);
  tamper.prepare('INSERT INTO wallet VALUES(?,?,?)').run(oldWallet.address,oldWallet.body,oldWallet.checksum);
+ const injectedAddress=a('K'),injectedBody=JSON.stringify({...JSON.parse(oldWallet.body),address:injectedAddress});
+ tamper.prepare('INSERT INTO wallet VALUES(?,?,?)').run(injectedAddress,injectedBody,sha(JSON.stringify([retained.viewDigest,injectedAddress,injectedBody])));
+ assert.throws(()=>bound2.readWallet(injectedAddress),/Audited devnet wallet mismatch/);
+ tamper.prepare('DELETE FROM wallet WHERE address=?').run(injectedAddress);
+ assert.deepEqual(bound2.readAnalytics(),view2);assert.equal(bound2.readWallet(injectedAddress),null);
+
  const oldHistory=tamper.prepare('SELECT * FROM history ORDER BY owner,kind,ordinal LIMIT 1').get();
  tamper.prepare('INSERT INTO history VALUES(?,?,?,?,?)').run(oldHistory.owner,oldHistory.kind,99999,oldHistory.body,sha(JSON.stringify([independentlyExpected2.viewDigest,oldHistory.owner,oldHistory.kind,99999,oldHistory.body])));
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected2),/history count mismatch|content mismatch/);

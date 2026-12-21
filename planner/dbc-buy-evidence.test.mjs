@@ -494,12 +494,18 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  assert.equal(paired.status,'aligned-observations-not-eligibility',JSON.stringify(paired));assert.equal(paired.matchedReceipts,2);
  // Archived actual claim+buyback payloads, with synthetic openings, snapshot,
  // history adapter and clock, not an independently authenticated live feed.
- const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,indexedDevnetReaders,deriveIndexedDevnetExpectedCheckpoint,auditIndexedDevnetGeneration}=await import('./indexed-devnet-read-model.mjs');
+ const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,indexedDevnetReaders,deriveIndexedDevnetExpectedCheckpoint,auditIndexedDevnetGeneration,checkpointBoundDevnetReaders}=await import('./indexed-devnet-read-model.mjs');
  const indexedFile=join(root,'indexed.sqlite'),indexedScope={...config,mint:TESTNET.mint,pools:scopes.map(q=>q.pool)};
  const independent=await deriveIndexedDevnetExpectedCheckpoint(indexedScope,cfg);
  initializeIndexedDevnetModel(indexedFile,indexedScope);
  const indexedResult=await advanceIndexedDevnetModel(indexedFile,indexedScope,cfg);
  assert.deepEqual(auditIndexedDevnetGeneration(indexedFile,indexedScope,independent),{status:'matches-independent-devnet-checkpoint',...independent});
+ const witnessRehearsal=checkpointBoundDevnetReaders(indexedFile,indexedScope,independent);t.after(()=>witnessRehearsal.close());
+ assert.deepEqual(witnessRehearsal.readAnalytics(),indexedDevnetReadersForTest());
+ function indexedDevnetReadersForTest(){const r=indexedDevnetReaders(indexedFile,indexedScope);try{return r.readAnalytics()}finally{r.close()}}
+ assert.equal(witnessRehearsal.readHistory('receipts').rows[0].signature,claimId);
+ assert.equal(witnessRehearsal.readHistory('buybacks').rows[0].signature,buyId);
+
  assert.equal(independent.slot,pairSlot);assert.equal(independent.publicFeedEligible,false);
 
  const indexed=indexedDevnetReaders(indexedFile,indexedScope);t.after(()=>indexed.close());

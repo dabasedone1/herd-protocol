@@ -159,3 +159,32 @@ same-slot fork, recomputed history checksum, missing wallet, added history,
 silent write corruption and actual archived claim/buyback receipt payloads
 with explicitly synthetic opening/history/clock evidence. No production
 publishing, network call, signing or transaction submission is involved.
+
+#### Checkpoint-bound private reader rehearsal
+
+The separate production review branch at
+`fad4e68ba84f0361b358c6390a1c60c9af6c391b` introduces independently
+authenticated checkpoint verification with a separate witness, not a
+transaction signer. The actual independent production checkpoint provider
+and external security approval remain prerequisites.
+
+The unsigned devnet equivalent `checkpointBoundDevnetReaders(file, scope,
+expected)` requires the independently retained expected checkpoint. It
+fully audits the database before opening, retains private commitments for
+each wallet and history row, and validates the generation header and served
+rows in the same SQL snapshot on each read. It rejects absent or added
+wallets that contradict the audited set, substituted row contents, and a
+changed generation. It does not silently adopt a newer database: explicitly
+reopen with a newer independently reconciled retained checkpoint. Missing
+or invalid expected checkpoints fail closed. Fast unbound readers remain
+internal diagnostic tools only.
+
+This is an archived, local, unsigned rehearsal; no witness signing,
+live freshness, network route, or production authentication is provided.
+The retained checkpoint is trusted input, not proof of Solana finality or
+an independent security assessment. The paired test covers checkpoint
+scope, generation replacement, restored snapshots and selected row
+integrity after opening. The archive integration uses actual historical
+claim and purchase payloads with synthetic opening and account history.
+An authenticated latest production checkpoint and approval are required
+before connecting any public feed.

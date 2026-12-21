@@ -117,26 +117,37 @@ export async function deriveIndexedDevnetExpectedCheckpoint(s,input){
  const next=await pairedProjection(s,input);
  return commitRows(next.metadata,projectionRows(next));
 }
-function auditInTransaction(db,s,expected){
+function auditInTransaction(db,s,expected,{captureProof=false}={}){
  check(expected?.version===1&&scope(expected)===scope(s)&&nat(expected.slot)&&nat(expected.observedThrough)&&digest(expected.viewDigest)&&digest(expected.sourceCheckpoint)&&digest(expected.contentDigest)&&nat(expected.walletCount)&&nat(expected.historyCount)&&expected.walletCount+expected.historyCount+2<=MAX_ROWS&&expected.publicFeedEligible===false&&expected.transactionsSent===0,'Independent devnet checkpoint required');
  const g=readHead(db,s);check(g&&g.meta.slot===expected.slot&&g.meta.observedThrough===expected.observedThrough&&g.meta.viewDigest===expected.viewDigest&&sha(g.metadataBody)===expected.sourceCheckpoint,'Independent indexed checkpoint mismatch');
+ const walletProof=captureProof?new Map():null,historyProof=captureProof?new Map():null;
  function* storedRows(){
   yield ['metadata',g.metadataBody];yield ['analytics',g.analyticsBody];
   let count=0;
   for(const r of db.prepare('SELECT address,body,checksum FROM wallet ORDER BY address COLLATE BINARY').iterate()){
    check(++count<=expected.walletCount,'Independent indexed wallet count mismatch');
+   if(walletProof)walletProof.set(r.address,r.checksum);
    yield ['wallet',r.address,r.body,r.checksum];
   }
   check(count===expected.walletCount,'Independent indexed wallet count mismatch');count=0;
   for(const r of db.prepare('SELECT owner,kind,ordinal,body,checksum FROM history ORDER BY owner COLLATE BINARY,kind COLLATE BINARY,ordinal').iterate()){
    check(++count<=expected.historyCount,'Independent indexed history count mismatch');
+   if(historyProof)historyProof.set(json([r.owner,r.kind,r.ordinal]),r.checksum);
    yield ['history',r.owner,r.kind,r.ordinal,r.body,r.checksum];
   }
   check(count===expected.historyCount,'Independent indexed history count mismatch');
  }
  const actual=commitRows(g.meta,storedRows());
  check(actual.contentDigest===expected.contentDigest,'Independent indexed content mismatch');
- return Object.freeze({status:'matches-independent-devnet-checkpoint',...actual});
+ if(!captureProof)return Object.freeze({status:'matches-independent-devnet-checkpoint',...actual});
+ // Proofs never leave the private reader. They bind row bodies to an
+ // independently supplied commitment that was fully audited in one snapshot.
+ const metadataDigest=sha(g.metadataBody),analyticsDigest=sha(g.analyticsBody);
+ return Object.freeze({
+  head(x){check(sha(x.metadataBody)===metadataDigest&&sha(x.analyticsBody)===analyticsDigest,'Audited devnet generation changed; obtain a new independent checkpoint')},
+  wallet(w,row){check(walletProof.has(w)?row&&row.checksum===walletProof.get(w):row===undefined,'Audited devnet wallet mismatch')},
+  history(owner,kind,row){check(historyProof.get(json([owner,kind,row.ordinal]))===row.checksum,'Audited devnet history mismatch')}
+ });
 }
 // Offline, read-only, single SQL snapshot. The expected argument must be
 // retained independently, or re-derived from independently validated evidence.
@@ -182,12 +193,29 @@ export async function advanceIndexedDevnetModel(file,s,input){
 // Read a single consistent SQL snapshot per call; require the same digest for
 // subsequent pages. No re-stamping, no evidence replay and no public route.
 export function indexedDevnetReaders(file,s){
+ return openPrivateReaders(file,s);
+}
+// A separate unsigned local rehearsal of witness-bound serving. The retained
+// expected checkpoint must come from the paired journals or an independent
+// trusted source, never the database. This is a static archived generation,
+// not an authenticated live witness or public endpoint. Explicit reopen is
+// necessary to use an independently reviewed newer generation.
+export function checkpointBoundDevnetReaders(file,s,expected){
+ check(expected&&typeof expected==='object','Independent devnet checkpoint required');
+ return openPrivateReaders(file,s,structuredClone(expected));
+}
+function openPrivateReaders(file,s,expectedCheckpoint){
  const pinned=JSON.parse(scope(s)),db=open(file,true);
- try{assertScope(db,pinned)}catch(e){db.close();throw e}let closed=false;
+ let proof=null;
+ try{
+  assertScope(db,pinned);
+  if(expectedCheckpoint!==undefined)proof=tx(db,false,()=>auditInTransaction(db,pinned,expectedCheckpoint,{captureProof:true}));
+ }catch(e){db.close();throw e}let closed=false;
  function read(fn,expected){
   check(!closed,'Indexed reader closed');
   return tx(db,false,()=>{
    const g=readHead(db,pinned);check(g,'No indexed generation');
+   if(proof)proof.head(g);
    check(expected===undefined||expected===g.meta.viewDigest,'Indexed generation changed; restart pagination');
    return fn(g)
   });
@@ -197,10 +225,11 @@ export function indexedDevnetReaders(file,s){
   check(nat(total)&&nat(offset)&&offset<=total&&Number.isSafeInteger(limit)&&limit>=1&&limit<=100&&(offset===0||viewDigest===g.meta.viewDigest),'Invalid indexed page or missing generation digest');
   const rows=db.prepare('SELECT ordinal,body,checksum FROM history WHERE owner=? AND kind=? AND ordinal>=? ORDER BY ordinal LIMIT ?').all(owner,kind,offset,limit);
   check(rows.length===Math.min(limit,total-offset),'Indexed history count mismatch');
-  return {rows:rows.map((r,i)=>{check(r.ordinal===offset+i&&r.checksum===sha(json([g.meta.viewDigest,owner,kind,r.ordinal,r.body])),'Indexed history checksum mismatch');return JSON.parse(r.body)}),total,nextOffset:offset+rows.length<total?offset+rows.length:null,viewDigest:g.meta.viewDigest};
+  return {rows:rows.map((r,i)=>{check(r.ordinal===offset+i&&r.checksum===sha(json([g.meta.viewDigest,owner,kind,r.ordinal,r.body])),'Indexed history checksum mismatch');if(proof)proof.history(owner,kind,r);return JSON.parse(r.body)}),total,nextOffset:offset+rows.length<total?offset+rows.length:null,viewDigest:g.meta.viewDigest};
  }
  function wallet(g,w){
   check(address(w),'Invalid indexed wallet');const r=db.prepare('SELECT body,checksum FROM wallet WHERE address=?').get(w);
+  if(proof)proof.wallet(w,r);
   if(!r)return null;
   check(r.checksum===sha(json([g.meta.viewDigest,w,r.body])),'Indexed wallet checksum mismatch');
   const x=JSON.parse(r.body);check(x.address===w&&x.slot===g.meta.slot&&x.viewDigest===g.meta.viewDigest&&x.network==='devnet'&&x.publicFeedEligible===false&&x.transactionsSent===0,'Invalid indexed wallet stamp');return x;
@@ -211,6 +240,6 @@ export function indexedDevnetReaders(file,s){
   readWallet:(w,expected)=>read(g=>{const x=wallet(g,w);if(!x)return null;const {historyCounts,...base}=x;
    for(const k of WALLET_HISTORY)base.records[k]=historyCounts[k]===null?null:page(g,w,k,historyCounts[k]).rows;return base},expected),
   readWalletHistory:(w,kind,opts={})=>read(g=>{check(WALLET_HISTORY.includes(kind),'Unknown indexed wallet history');const x=wallet(g,w);if(!x||x.historyCounts[kind]===null)return null;return page(g,w,kind,x.historyCounts[kind],opts)},opts.viewDigest),
-  close:()=>{if(!closed){closed=true;db.close()}}
+  close:()=>{if(!closed){closed=true;proof=null;db.close()}}
  });
 }
