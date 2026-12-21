@@ -251,3 +251,31 @@ test('historical actual buyback and delivery receipt bind candidate budget revie
  assert.throws(()=>reviewFixedImportedFunding({...input,network:'mainnet-beta'},bundle),/Devnet|devnet/);
  assert.throws(()=>reviewFixedImportedFunding(input,{...bundle,receipts:bundle.receipts.slice(1)}));
 });
+
+test('broad recent provider trade-count evidence imports without asserting individualized last trade, profit or eligibility',t=>{
+ const {path,put,dir}=setup(t),keys=Array.from({length:6},(_,i)=>wallet(9000+i)),old=put(keys.slice(0,1),1);
+ function recent(r,i,over={},primary={}){
+  const venues=['photon','bloom','gmgn'],sorts=['wallets','bots','win-rate'],venue=venues[i],sort=venue?'provider PnL ranking':sorts[i-3];
+  const source=venue?'https://thrive.fi/leaderboards/'+venue:'https://app.dedge.pro/wallets'+(sort==='wallets'?'':'/'+sort);
+  const platform=venue?venue+'; provider fee attribution':'pumpfun/pumpswap; provider coverage';
+  const time=venue?'2026-12-21T18:00:00+00:00':'2026-12-20T02:00:00+00:00',count=venue?12:45,age=venue?25:403;
+  const activity=venue?`${count} provider-reported swaps in displayed 24h board; board last included swap Dec 21, 18:00 UTC; individual last trade unknown`:`${count} provider-reported closed trades in 15d report updated 2026-12-20T02:00:00Z; individual last trade unknown`;
+  const e={platform,source,wallet_link:(venue?'https://thrive.fi/leaderboards/wallet/solana/':'https://app.dedge.pro/w/')+r[1],source_rank:3,source_sort:sort,source_displayed_trade_count:count,trade_count_window_days:venue?1:15,board_or_report_updated_utc:time,activity_as_reported:activity,activity_hours_approx:age,coverage_caveat:venue?'Provider credits trade signers through app fee attribution; board coverage may be shorter than 24h; wallet detail link resolves the full public address. PnL/volume not independently verified and not used.':'Provider 15d closed trade history and cached report date; exact individual last-trade time, USD volume and profitability unverified.',observed_date_Bali:'2026-12-22'};
+  Object.assign(r,{2:'new candidate 2026-12-22; broad recent trade evidence',3:platform,4:activity,5:age,6:venue?'within 7d; conservative provider window bound':'within 30d; conservative provider window bound',7:'unknown; not independently audited',8:'',9:'',10:'',11:platform,12:3,13:sort,14:count,15:source,16:'2026-12-22',17:'',19:JSON.stringify([{...e,...over}])},primary);
+ }
+ for(const i of [0,3]){
+  for(const e of [{wallet_link:'https://app.dedge.pro/w/'+wallet(2)},{source_rank:4},{source_displayed_trade_count:1},{trade_count_window_days:90},{board_or_report_updated_utc:'2026-12-23T00:00:00+00:00'},{activity_hours_approx:1},{coverage_caveat:'verified profit'},{profit_usd:100},{source:'https://example.invalid'}]){
+   assert.throws(()=>put(keys,2,(r,j)=>recent(r,j,j===i?e:{})),/evidence/);
+   assert.equal(readCandidateInventory(path,scope).digest,old.digest);
+  }
+ }
+ for(const p of [{8:'7'},{9:'12'},{10:'5'},{17:'2'},{18:'eligible'},{4:'1h'},{5:1},{6:'within 24h'},{15:'https://thrive.fi/leaderboards/fake'},{19:'[]'}]){
+  assert.throws(()=>put(keys,2,(r,j)=>recent(r,j,{},j===0?p:{})),/evidence/);
+  assert.equal(readCandidateInventory(path,scope).digest,old.digest);
+ }
+ const r=put(keys,2,recent);assert.equal(r.candidates,6);assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
+ const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
+ assert.equal(auditCandidateInventory(path,scope,{csvPath,revision:2,expectedDigest:r.digest}).activeRowsVerified,6);
+ assert.equal(put(keys,2,recent).inserted,0);
+ const db=new DatabaseSync(path,{readOnly:true});try{assert.equal(db.prepare('SELECT COUNT(*) AS n FROM candidates WHERE score=0').get().n,6)}finally{db.close()}
+});

@@ -203,3 +203,25 @@ A successful receipt demonstrates the observed staged bytes and independent
 checkpoint agree at audit time, not that the hosted engine uses them. Live
 finalized holder and eligibility evidence, production scope verification,
 independent review, and operator approval are separate requirements.
+
+### Broad recent provider trade-count observations
+
+The candidate-only parser accepts the separately identified broad recent trade
+evidence cohort for the Thrive Photon, Bloom and GMGN displayed 24-hour
+boards (at least five provider-attributed swaps) and dEdge wallets, bots and
+win-rate cached 15-day closed-trade reports (at least 20 trades). Exact wallet
+detail links must identify the same canonical wallet. The primary row and
+companion must match venue/coverage, rank, sort, count, observation date,
+report timestamp and reported activity; conservative age cannot be shorter
+than the provider window plus the lag through the beginning of the Bali
+observation day. These are consistency bounds, not independently verified
+individual trading timestamps. Future reports, different wallet links,
+inconsistent windows and stale or understated ages reject the entire import.
+
+The new cohort requires blank profit window, USD profit, volume and score,
+an explicit unknown-profit status, and neutral stored score. It cannot
+assert audited profit, actual recipient eligibility, delivery or spending.
+Existing narrower positive-PnL and other broad research schemas keep their
+previous validation. Only the independently pinned private CSV and DB
+contain research addresses or source evidence; these never enter public
+test fixtures, feeds or logs.

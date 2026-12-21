@@ -32,6 +32,14 @@ const trackerSource=x=>typeof x==='string'&&/^https:\/\/www\.solanatracker\.io\/
 const thriveVenue=x=>typeof x==='string'?(/^https:\/\/thrive\.fi\/leaderboards\/(photon|bloom)$/.exec(x)?.[1]??null):null;
 const dedgeSource=x=>x==='https://app.dedge.pro/wallets';
 const source=x=>trackerSource(x)||thriveVenue(x)!==null||dedgeSource(x);
+// The broader research inventory may retain a provider trade-count report
+// without profit/volume or an individual last-trade timestamp. This is not
+// interchangeable with the older attributed PnL schemas.
+const recentThriveVenue=x=>typeof x==='string'?(/^https:\/\/thrive\.fi\/leaderboards\/(photon|bloom|gmgn)$/.exec(x)?.[1]??null):null;
+const recentDedgeSort=x=>typeof x==='string'?(/^https:\/\/app\.dedge\.pro\/wallets(?:\/(bots|win-rate))?$/.test(x)?(x.split('/').at(-1)):null):null;
+const recentCohort=x=>/^new candidate \d{4}-\d{2}-\d{2}; broad recent trade evidence$/.test(x);
+const recentKeys=['platform','source','wallet_link','source_rank','source_sort','source_displayed_trade_count','trade_count_window_days','board_or_report_updated_utc','activity_as_reported','activity_hours_approx','coverage_caveat','observed_date_Bali'];
+
 const numeric=x=>typeof x==='string'&&/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(x)&&Number.isFinite(Number(x));
 const positiveInt=x=>/^[1-9][0-9]*$/.test(x)&&nat(Number(x));
 const date=x=>/^\d{4}-\d{2}-\d{2}$/.test(x)&&Number.isFinite(Date.parse(x))&&new Date(Date.parse(x)).toISOString().slice(0,10)===x;
@@ -91,6 +99,29 @@ function broadTrackerRow({cohort,url,asOf,platforms,profitPlatform,activity,hour
  });
 }
 
+function recentProviderEvidence(e,w){
+ if(!e||typeof e!=='object'||Array.isArray(e)||Object.keys(e).length!==recentKeys.length||!recentKeys.every(k=>Object.hasOwn(e,k)))return false;
+ const venue=recentThriveVenue(e.source),sort=recentDedgeSort(e.source),time=e.board_or_report_updated_utc;
+ if(!venue&&!sort||typeof time!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$/.test(time)||!Number.isFinite(Date.parse(time))||!date(e.observed_date_Bali))return false;
+ const d=new Date(time);
+ if(d.toISOString()!==time.replace('+00:00','.000Z'))return false;
+ const start=Date.parse(e.observed_date_Bali)-8*3600000,period=venue?1:15;
+ if(d.getTime()>=start+86400000)return false;
+ const minimum=period*24+Math.max(0,start-d.getTime())/3600000;
+ if(!Number.isFinite(e.activity_hours_approx)||e.activity_hours_approx<minimum||e.activity_hours_approx>(venue?168:720)||!Number.isSafeInteger(e.source_rank)||e.source_rank<1||!Number.isSafeInteger(e.source_displayed_trade_count)||e.source_displayed_trade_count<(venue?5:20)||e.trade_count_window_days!==period)return false;
+ const count=e.source_displayed_trade_count;
+ if(venue){
+  const stamp=`${monthNames[d.getUTCMonth()]} ${d.getUTCDate()}, ${time.slice(11,16)} UTC`;
+  return time.slice(17,19)==='00'&&e.platform===venue+'; provider fee attribution'&&e.source_sort==='provider PnL ranking'&&e.wallet_link==='https://thrive.fi/leaderboards/wallet/solana/'+w&&e.activity_as_reported===`${count} provider-reported swaps in displayed 24h board; board last included swap ${stamp}; individual last trade unknown`&&e.coverage_caveat==='Provider credits trade signers through app fee attribution; board coverage may be shorter than 24h; wallet detail link resolves the full public address. PnL/volume not independently verified and not used.';
+ }
+ return e.platform==='pumpfun/pumpswap; provider coverage'&&e.source_sort===sort&&e.wallet_link==='https://app.dedge.pro/w/'+w&&e.activity_as_reported===`${count} provider-reported closed trades in 15d report updated ${time.replace('+00:00','Z')}; individual last trade unknown`&&e.coverage_caveat==='Provider 15d closed trade history and cached report date; exact individual last-trade time, USD volume and profitability unverified.';
+}
+function recentProviderRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},extra){
+ if(cohort!==`new candidate ${asOf}; broad recent trade evidence`||!date(asOf)||!numeric(hours)||!positiveInt(sourceRank)||!positiveInt(trades)||profit!=='unknown; not independently audited'||[window,volume,pnl,score].some(x=>x!=='')||status!==candidateOnly)return false;
+ const label=recentThriveVenue(url)?'within 7d; conservative provider window bound':'within 30d; conservative provider window bound';
+ return priority===label&&extra.some(e=>recentProviderEvidence(e,w)&&e.source===url&&e.observed_date_Bali===asOf&&e.platform===platforms&&e.platform===profitPlatform&&e.activity_as_reported===activity&&e.activity_hours_approx===Number(hours)&&e.source_rank===Number(sourceRank)&&e.source_sort===sort&&e.source_displayed_trade_count===Number(trades));
+}
+
 // Strict RFC-style quotes, CRLF/LF, escaped quotes. Do not interpret formulas,
 // source URLs, addresses or embedded evidence as executable input.
 function* csvRows(text){
@@ -114,14 +145,15 @@ export function parseCandidateInventory(bytes){
   check(a.length===header.length&&rows.length<MAX_ROWS,'Invalid candidate row count');
   const [rank,w,cohort,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,asOf,score,status,evidence]=a;
   check(positiveInt(rank)&&Number(rank)<=MAX_ROWS&&!ranks.has(Number(rank))&&canonicalWallet(w)&&!wallets.has(w),'Noncanonical wallet or duplicate wallet/rank');
-  const broad=broadCohort(cohort);
-  check(broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
+  const broad=broadCohort(cohort),recent=recentCohort(cohort);
+  check(recent||broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
   if(broad)check(positiveInt(sourceRank)&&['win','tokens','trades'].includes(sort)&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&status===candidateOnly,'Invalid broad candidate-only research row');
   const extra=JSON.parse(evidence);
-  check(Array.isArray(extra)&&extra.length<=100&&extra.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&source(x.source)&&date(x.observed_date_Bali)&&(!thriveVenue(x.source)||validThriveEvidence(x))&&(!dedgeSource(x.source)||validDedgeEvidence(x))),'Invalid candidate supplemental evidence');
+  check(Array.isArray(extra)&&extra.length<=100&&extra.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&(Object.hasOwn(x,'board_or_report_updated_utc')?recentProviderEvidence(x,w):source(x.source)&&date(x.observed_date_Bali)&&(!thriveVenue(x.source)||validThriveEvidence(x))&&(!dedgeSource(x.source)||validDedgeEvidence(x)))),'Invalid candidate supplemental evidence');
   if(broad)check(broadTrackerRow({cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score},extra),'Invalid broad activity evidence');
-  if(thriveVenue(url))check(extra.some(e=>matchingThrivePrimary(e,{url,asOf,activity,hours,priority,window,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching attributed board evidence');
-  if(dedgeSource(url))check(extra.some(e=>matchingDedgePrimary(e,{url,asOf,activity,hours,priority,profit,window,volume,pnl,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching cached SOL research evidence');
+  if(recent)check(recentProviderRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},extra),'Invalid broad recent trade evidence');
+  if(!recent&&thriveVenue(url))check(extra.some(e=>matchingThrivePrimary(e,{url,asOf,activity,hours,priority,window,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching attributed board evidence');
+  if(!recent&&dedgeSource(url))check(extra.some(e=>matchingDedgePrimary(e,{url,asOf,activity,hours,priority,profit,window,volume,pnl,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching cached SOL research evidence');
   rows.push({wallet:w,rank:Number(rank),score:Number(score),source:url,observedDate:asOf,activityHours:Number(hours),rowDigest:hash(JSON.stringify(a))});
   ranks.add(Number(rank));wallets.add(w);
  }
