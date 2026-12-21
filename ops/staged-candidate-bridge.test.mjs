@@ -30,3 +30,44 @@ test('staged receipt, independent CSV and scope/exclusions compose to candidate-
  bytes[bytes.length-1]^=1;writeFileSync(path,bytes);assert.throws(()=>readStagedCandidateQueue(path,scope,{manifest,checkpoint}),/transfer receipt/);
 });
 
+
+// Exercise the actual offline acceptance entrypoint in a subprocess: no rows,
+// source paths or raw error messages may escape through stdout/stderr.
+test('private stage CLI emits only candidate aggregates, rejects stale manifest and stage without mutation',async t=>{
+ const {spawnSync}=await import('node:child_process');
+ const dir=mkdtempSync(join(tmpdir(),'herd-stage-cli-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const path=join(dir,'staged.sqlite'),csvPath=join(dir,'checkpoint.csv'),descriptor=join(dir,'manifest.json'),wallets=[addr(11),addr(12)];
+ const csv=Buffer.from(header+'\n'+wallets.map((w,i)=>row(w,i).map(x=>'"'+String(x).replaceAll('"','""')+'"').join(',')).join('\n')+'\n');
+ writeFileSync(csvPath,csv,{mode:0o600});initializeCandidateInventory(path,scope);importCandidateInventory(path,scope,{csvPath,revision:1});
+ const bytes=readFileSync(path),manifest={scope,transfer:{sha256:h(bytes),bytes:bytes.length,candidates:2},checkpoint:{revision:1,expectedDigest:h(csv),expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]}};
+ const write=x=>{const b=Buffer.from(JSON.stringify(x));writeFileSync(descriptor,b,{mode:0o600});return h(b)};
+ const cli=(sha,extra=[])=>spawnSync(process.execPath,[new URL('./audit-staged-candidates.mjs',import.meta.url).pathname,'--db',path,'--csv',csvPath,'--manifest',descriptor,'--manifest-sha256',sha,...extra],{encoding:'utf8'});
+ const digest=write(manifest),good=cli(digest);assert.equal(good.status,0,good.stderr);
+ const accepted=JSON.parse(good.stdout);assert.equal(accepted.candidateCount,2);assert.equal(accepted.activeRowsVerified,2);assert.equal(accepted.pendingCandidates,2);assert.equal(accepted.eligibleRecipients,0);assert.equal(accepted.transactionsEnabled,false);assert.equal(accepted.engineActivated,false);assert.equal(accepted.completeHistoryVerified,false);assert.equal(accepted.transactionsSent,0);
+ assert.deepEqual(JSON.parse(cli(digest).stdout),accepted);
+ for(const w of wallets)assert.ok(!good.stdout.includes(w));assert.ok(!good.stdout.includes(dir));
+ const reject=r=>{assert.equal(r.status,1);assert.equal(r.stdout,'');assert.ok(r.stderr.includes('audit rejected'));for(const w of wallets)assert.ok(!r.stderr.includes(w));assert.ok(!r.stderr.includes(dir))};
+ reject(cli('0'.repeat(64)));reject(cli(digest,['--fixed-export',csvPath]));reject(cli(digest,['--db',path]));
+ reject(cli(write({...manifest,scope:{...scope,network:'mainnet-beta'}})));
+ reject(cli(write({...manifest,checkpoint:{...manifest.checkpoint,expectedExclusionRevision:1}})));
+ reject(cli(write({...manifest,transfer:{...manifest.transfer,candidates:3}})));
+ reject(cli(write({...manifest,checkpoint:{...manifest.checkpoint,expectedDigest:'a'.repeat(64)}})));
+ const restored=write(manifest);assert.equal(restored,digest);assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(csvPath),csv);
+ assert.equal(readdirSync(dir).some(x=>x.startsWith('.audit-')||x.startsWith('.historical-audit-')),false);
+});
+
+test('offline acceptance composes private historical receipt accounting with a synthetic candidate checkpoint', {skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
+ const {auditStagedCandidates}=await import('./audit-staged-candidates.mjs');
+ const dir=mkdtempSync(join(tmpdir(),'herd-stage-archive-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const path=join(dir,'staged.sqlite'),csvPath=join(dir,'checkpoint.csv'),descriptor=join(dir,'manifest.json'),archive=join(dir,'archive.json'),wallets=[addr(31),addr(32)];
+ const csv=Buffer.from(header+'\n'+wallets.map((w,i)=>row(w,i).map(x=>'"'+String(x).replaceAll('"','""')+'"').join(',')).join('\n')+'\n');
+ writeFileSync(csvPath,csv,{mode:0o600});initializeCandidateInventory(path,scope);importCandidateInventory(path,scope,{csvPath,revision:1});
+ const bytes=readFileSync(path),manifest={scope,transfer:{sha256:h(bytes),bytes:bytes.length,candidates:2},checkpoint:{revision:1,expectedDigest:h(csv),expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]}};
+ const manifestBytes=Buffer.from(JSON.stringify(manifest));writeFileSync(descriptor,manifestBytes,{mode:0o600});
+ const evidence=readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT);writeFileSync(archive,evidence,{mode:0o600});
+ const input={db:path,csv:csvPath,manifest:descriptor,manifestSha256:h(manifestBytes),fixedExport:archive,fixedSha256:h(evidence)};
+ const r=await auditStagedCandidates(input);assert.equal(r.candidateCount,2);assert.equal(r.historical.observedBuybackCount,1);assert.equal(r.historical.observedDeliveryCount,1);assert.equal(r.historical.illustrativeWalletCeilingAtHistoricalCost,2);assert.equal(r.historical.spendableLamports,'0');assert.equal(r.historical.spendableTokenAmount,'0');assert.equal(r.historical.currentQuoteVerified,false);assert.equal(r.historical.rawReceiptSourceAuthenticated,false);assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
+ await assert.rejects(auditStagedCandidates({...input,fixedSha256:'a'.repeat(64)}),/Pinned source/);
+ const bad=Buffer.from('{}');writeFileSync(archive,bad);await assert.rejects(auditStagedCandidates({...input,fixedSha256:h(bad)}));
+ assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(csvPath),csv);assert.equal(readdirSync(dir).some(x=>x.startsWith('.audit-')||x.startsWith('.historical-audit-')),false);
+});

@@ -166,3 +166,40 @@ fields. The latter may retain provider-displayed text only as evidence.
 Missing broad ranking scores are stored as neutral zero; the saved rank
 controls the queue. Neither profitability nor venue nor an eligibility
 decision is inferred from these research records.
+
+### Offline staging acceptance receipt
+
+Before integrating a staged candidate snapshot, run the aggregate-only command
+on a private, trusted worker with the exact staged database, separately retained
+CSV and independently approved JSON descriptor. It is not a production route or
+an import/activation command. The descriptor has exactly these keys:
+
+- `scope`: `network` (`devnet`), `mode` (`candidate-only`), `campaign`.
+- `transfer`: `sha256`, `bytes`, `candidates` from the independent transfer receipt.
+- `checkpoint`: `revision`, `expectedDigest` (CSV SHA-256),
+  `expectedExclusionRevision`, `expectedInitialCustodyWallets`,
+  `expectedAdditionalExclusions`, including explicit empty arrays if appropriate.
+
+Supply the independently retained descriptor digest, not a digest computed from
+an untrusted staged descriptor. Keep all files outside the repository, within
+private non-symlink directories; descriptor and archive must be mode 0600 or
+stricter. Never disclose descriptor content or candidate addresses in logs.
+
+```sh
+node ops/audit-staged-candidates.mjs --db "$STAGED_DB" --csv "$PRIVATE_CSV" \
+  --manifest "$INDEPENDENT_DESCRIPTOR" --manifest-sha256 "$EXPECTED_DESCRIPTOR_SHA256"
+```
+
+Optionally append `--fixed-export "$PRIVATE_ARCHIVE" --fixed-sha256 "$EXPECTED_ARCHIVE_FILE_SHA256"`
+with the raw-file digest from separately retained evidence; the existing fixed
+receipt parser separately checks its canonical content digest. This rebuilds the
+historical delivery exclusions in a temporary private database and performs the
+receipt-backed funding comparison using the audited stage. The temporary copy
+is removed and neither source file is changed. Historical cost ceilings are not
+current quotes and the output has zero spendable amounts, zero eligible
+recipients, disabled transactions and no engine activation. Only whitelisted
+aggregate fields are emitted; failures emit a generic error with nonzero exit.
+A successful receipt demonstrates the observed staged bytes and independent
+checkpoint agree at audit time, not that the hosted engine uses them. Live
+finalized holder and eligibility evidence, production scope verification,
+independent review, and operator approval are separate requirements.
