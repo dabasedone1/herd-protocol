@@ -223,6 +223,27 @@ list (`HERD_AIRDROP_LIST`, a file with one wallet per line, e.g. on its own volu
 the engine in the same service as discovery. The engine always keeps its own record of who
 received an airdrop, so nobody gets two either way.
 
+**One service for both (recommended):** `mainnet/railway-service.mjs` runs the discovery
+worker and the engine side by side on one volume, so the engine reads discovery's candidate
+queue directly. Use these settings instead of the table above:
+
+| Setting | Value |
+|---|---|
+| Build command | `cd mainnet && npm ci` |
+| Start command | `node mainnet/railway-service.mjs` |
+| Volume | One, at `/data` |
+| Replicas | **1** |
+| Restart policy | On failure |
+
+- Discovery starts when `HERD_MAINNET_RPC_URL` is set (a mainnet Helius URL). Start it
+  before the launch, so candidates are ready for the first airdrop.
+- The engine starts only when `HERD_ENGINE_LIVE=1`. Set that after the launch, once
+  `HERD_MINT`, `HERD_DBC_CONFIG`, `HERD_LAUNCH_TIME`, `HERD_RPC_URL` and the Turnkey
+  variables are in place. Until then the service stays up and logs what it is waiting for.
+- If the engine exits, the service exits too and Railway restarts it from the saved state.
+  If discovery stops (three failed samples), the engine keeps running on the candidates
+  already collected; check the logs, then redeploy.
+
 ### 5d. Check on it
 
 ```bash
