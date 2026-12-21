@@ -25,18 +25,24 @@ export function compareCandidateDeliveryCoverage({funding,observedNoAccountCount
 const allowed=new Set(['getGenesisHash','getSlot','getBlock','getAccountInfo','getMultipleAccounts','getTokenAccountsByOwner','getMinimumBalanceForRentExemption']);
 const finalized={commitment:'finalized'};
 export async function reviewFundedCandidateObservation(input){
- const {call,clock=Date.now}=input;
- check(input?.network==='devnet'&&input.mode==='read-only'&&typeof call==='function'&&typeof clock==='function'&&nat(input.asOf)&&nat(input.limit)&&input.limit>0&&input.limit<=100,'Bounded devnet delivery review required');
+ const {call,clock=Date.now,maxReadCalls=120}=input;
+ check(input?.network==='devnet'&&input.mode==='read-only'&&typeof call==='function'&&typeof clock==='function'&&nat(input.asOf)&&nat(input.limit)&&input.limit>0&&input.limit<=5000&&input.cursor==null&&nat(maxReadCalls)&&maxReadCalls>0&&maxReadCalls<=5100&&(input.limit<=100||Object.hasOwn(input,'maxReadCalls')),'Bounded devnet delivery review required');
  check(exact(input.assumedFeePerWalletLamports)>0n,'Positive assumed fee ceiling required');
- const opts={...input,excludedWallets:structuredClone(input.excludedWallets),reviewedAcquisitionSignatures:structuredClone(input.reviewedAcquisitionSignatures),call:async(method,params)=>{check(allowed.has(method),'Read-only delivery RPC required');return call(method,params)},clock};
  const begin=clock();check(nat(begin)&&input.asOf<=begin&&begin-input.asOf<=maxAge,'Stale delivery review');
+ let reads=0,lastClock=begin;
+ const opts={...input,excludedWallets:structuredClone(input.excludedWallets),reviewedAcquisitionSignatures:structuredClone(input.reviewedAcquisitionSignatures),call:async(method,params)=>{
+  const now=clock();check(allowed.has(method),'Read-only delivery RPC required');
+  check(nat(now)&&now>=lastClock&&now-input.asOf<=maxAge,'Delivery read window expired');
+  check(reads<maxReadCalls,'Delivery read budget exhausted; discard partial observations');reads++;lastClock=now;
+  return call(method,params)
+ },clock};
  const funding=await reviewAlignedCandidateFunding(opts);
  check(validFunding(funding),'Invalid aligned funding observation');
  const base={...safe,candidateRevision:funding.candidateRevision,importedCandidates:funding.importedCandidates,fundingWatermark:funding.watermark};
- if(!funding.observationTokenCeiling||exact(funding.remainingAccountingLamports)===0n||exact(funding.remainingObservedAcquiredRaw)===0n)return {...base,status:'no-observed-acquisition-coverage',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:false};
+ if(!funding.observationTokenCeiling||exact(funding.remainingAccountingLamports)===0n||exact(funding.remainingObservedAcquiredRaw)===0n)return {...base,status:'no-observed-acquisition-coverage',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:false,readCalls:reads};
  const snapshot=await observeImportedCandidates(opts.inventoryPath,opts.inventoryScope,opts);
  const count=snapshot.observations.filter(x=>x.status==='no-herdtest-account-observed').length;
- if(!count)return {...base,status:'no-matching-new-account-observation',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:snapshot.status!=='no-observations'};
+ if(!count)return {...base,status:'no-matching-new-account-observation',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:snapshot.status!=='no-observations',readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation};
  check(nat(snapshot.startSlot)&&snapshot.startSlot>=funding.watermark,'Recipient observations precede funding watermark');
  const accounts=await opts.call('getMultipleAccounts',[[TESTNET.treasury,opts.deliveryScope.source,TESTNET.mint],{...finalized,encoding:'jsonParsed',minContextSlot:snapshot.endingSlot}]);
  const slot=accounts?.context?.slot;
@@ -52,5 +58,5 @@ export async function reviewFundedCandidateObservation(input){
  const after=await reviewAlignedCandidateFunding(opts),end=clock();
  check(JSON.stringify(after)===JSON.stringify(funding)&&readImportedCandidateSelectionDigest(opts.inventoryPath,opts.inventoryScope,opts)===snapshot.selectionDigest,'Funding or candidate selection changed during review');
  check(nat(end)&&end>=begin&&end-begin<=maxAge&&end-input.asOf<=maxAge&&nat(endBlock?.blockTime)&&endBlock.blockTime*1000>=funding.asOf&&endBlock.blockTime*1000<=end&&end-endBlock.blockTime*1000<=maxAge,'Expired delivery cost observation');
- return {...base,...result,rpcObservationMade:true,endingSlot:endSlot,observedAt:end};
+ return {...base,...result,rpcObservationMade:true,readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation,endingSlot:endSlot,observedAt:end};
 }

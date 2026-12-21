@@ -551,5 +551,39 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:observation({exclude:true})}),/changed during review/);
  const after=await reviewFundedCandidateObservation({...baseInput,call:observation()});assert.equal(after.illustrativeWalletCeiling,0);
  assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).receiptCount,0);
+ // A single review now covers multiple 100-account batches and retains
+ // one shared historical funding ceiling; independent page budgets cannot
+ // be added. These 105 traders and all current account responses are fixtures.
+ const extra=Array.from({length:105},(_,i)=>{const b=Buffer.alloc(32);b[0]=42;b.writeUInt32BE(i+1,28);return encode(b)});
+ const records=extra.map((w,i)=>{const x=fixture({buyer:w,payer:w,existing:true});const sig=Buffer.alloc(64);sig[0]=42;sig.writeUInt32BE(i+1,60);x.signature=encode(sig);x.tx.transaction.signatures=[x.signature];x.tx.slot=pairSlot+1;x.tx.blockTime=purchase.blockTime+1;return x});
+ const scalePath=join(root,'scaled-discovery.sqlite');initializeDiscoveryIndex(scalePath,discoveryScope);
+ const scaled=await refreshDevnetDiscovery(scalePath,discoveryScope,'synthetic',{asOf,call:history(records,pairSlot,pairSlot+1),maxReceipts:200});
+ assert.equal(scaled.index?.inserted,105,JSON.stringify(scaled));
+ writeFileSync(csvPath,header+'\n'+extra.map((w,i)=>[String(i+1),w,...row.slice(2)].map(x=>'"'+x+'"').join(',')).join('\n')+'\n',{mode:0o600});
+ importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:2});
+ const scaleOpts={...baseInput,discoveryPath:scalePath,limit:105,maxReadCalls:120},nativeBatches=[],walletChecks=[];
+ const scaleCall=async(m,p)=>{
+  if(m==='getMultipleAccounts'&&p[1].encoding==='base64'){nativeBatches.push(p[0].length);return {context:{slot},value:p[0].map(()=>native(1000000))}}
+  if(m==='getTokenAccountsByOwner'){walletChecks.push(p[0]);assert(extra.includes(p[0]));return {context:{slot},value:[]}}
+  return observation()(m,p);
+ };
+ const scale=await reviewFundedCandidateObservation({...scaleOpts,call:scaleCall});
+ assert.deepEqual(nativeBatches,[100,5]);assert.equal(new Set(walletChecks).size,105);assert.equal(scale.screenedCandidates,105);assert.equal(scale.observedNoAccountCount,105);assert.equal(scale.deferredCandidates,0);
+ assert.equal(scale.illustrativeWalletCeiling,4);assert.equal(scale.illustrativeDeliveryReserveLamports,'3043500');assert.equal(scale.transactionsSent,0);assert(!scale.paymentAuthorized);
+ const {maxReadCalls:ignoredBudget,...defaultOpts}=scaleOpts;
+ const prefix=await reviewFundedCandidateObservation({...defaultOpts,limit:100,call:scaleCall});
+ assert.equal(prefix.screenedCandidates,100);assert.equal(prefix.deferredCandidates,5);assert.equal(prefix.illustrativeWalletCeiling,4);assert(prefix.readCalls<=120);
+ const {observeImportedCandidates}=await import('./candidate-inventory.mjs');
+ const obsOpts={...defaultOpts,limit:100,call:scaleCall};
+ const firstPage=await observeImportedCandidates(inventoryPath,inventoryScope,obsOpts);
+ assert.equal(firstPage.observations.length,100);assert(firstPage.nextCursor);
+ const lastPage=await observeImportedCandidates(inventoryPath,inventoryScope,{...obsOpts,cursor:firstPage.nextCursor});
+ assert.equal(lastPage.observations.length,5);assert.equal(lastPage.nextCursor,null);assert.equal(lastPage.observationOffset,100);
+ assert.equal(new Set([...firstPage.observations,...lastPage.observations].map(o=>o.wallet)).size,105);
+ await assert.rejects(reviewFundedCandidateObservation({...defaultOpts,limit:100,cursor:firstPage.nextCursor,call:async()=>{throw Error('no calls expected')}}),/Bounded/);
+
+ let attempted=0;await assert.rejects(reviewFundedCandidateObservation({...scaleOpts,maxReadCalls:12,call:async(m,p)=>{attempted++;return scaleCall(m,p)}}),/read budget exhausted/);assert.equal(attempted,12);
+ const {maxReadCalls,...missingBudget}=scaleOpts;await assert.rejects(reviewFundedCandidateObservation({...missingBudget,call:async()=>{throw Error('No calls expected')}}),/Bounded/);
+ assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).receiptCount,0);
  assert(!requests.some(m=>/send|sign|requestAirdrop/i.test(m)));
 });

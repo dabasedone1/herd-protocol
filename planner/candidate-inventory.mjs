@@ -13,6 +13,7 @@ import {planAirdrop} from '../airdrop-plan.mjs';
 const check=(x,m)=>{if(!x)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const hash=x=>createHash('sha256').update(x).digest('hex');
+const ordered=x=>Array.isArray(x)?x.map(ordered):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,ordered(x[k])])):x;
 const B58='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 export function canonicalWallet(x){
  if(typeof x!=='string'||x.length<32||x.length>44)return false;
@@ -143,21 +144,42 @@ export function readCandidatePage(path,input,{limit=100,afterRank=0,revision,exc
 }
 // Research ranking is only a tie/order hint; independently indexed finalized
 // devnet trades and delivery exclusions must exist first.
-function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,excludedWallets,limit},mode){
+function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,excludedWallets,limit,cursor=null},mode){
  check(discoveryScope?.network==='devnet'&&discoveryScope.mode===mode&&deliveryScope?.network==='devnet'&&deliveryScope.mode===mode&&Array.isArray(excludedWallets)&&excludedWallets.length<=MAX_PERSISTED&&excludedWallets.every(canonicalWallet)&&nat(limit)&&limit>0&&limit<=5000,'Invalid candidate observation sources');
  if(mode==='read-only')check(deliveryScope.mint===TESTNET.mint&&deliveryScope.treasury===TESTNET.treasury,'Wrong devnet delivery scope');
- const d=readDeliveryExclusions(deliveryPath,deliveryScope),r=readDiscoveryRanking(discoveryPath,discoveryScope,{asOf,excludedWallets:[...new Set([...excludedWallets,...d.excludedWallets,...fixedExcluded])]});
+ const excluded=[...new Set([...excludedWallets,...fixedExcluded])].sort();
+ const d=readDeliveryExclusions(deliveryPath,deliveryScope),r=readDiscoveryRanking(discoveryPath,discoveryScope,{asOf,excludedWallets:[...new Set([...excluded,...d.excludedWallets])]});
  const eligibleObservation=new Set(r.queue.map(x=>x.wallet));
  const c=use(path,input,(db,m)=>tx(db,false,()=>{
   m=db.prepare('SELECT * FROM metadata').get();const status=counts(db,m);check(m.revision!==null,'Missing candidate import');
-  const rows=db.prepare('SELECT c.wallet FROM candidates c LEFT JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=? AND e.wallet IS NULL ORDER BY c.rank').all(m.revision);
-  return {...status,matched:rows.filter(x=>eligibleObservation.has(x.wallet)).map(x=>x.wallet).slice(0,limit)}
+  const matches=[];
+  // No unbounded SQL IN list or duplicate joins. Only the bounded set of
+  // independently observed wallets can enter the private research view.
+  for(const row of db.prepare('SELECT c.wallet,c.rank FROM candidates c LEFT JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=? AND e.wallet IS NULL ORDER BY c.rank').iterate(m.revision)){
+   if(eligibleObservation.has(row.wallet))matches.push([row.rank,row.wallet]);
+  }
+  const generation=hash(JSON.stringify(ordered([input,discoveryScope,deliveryScope,asOf,excluded,status.revision,status.exclusionRevision,status.digest,r.checkpoints,d.revision,matches])));
+  let offset=0;
+  if(cursor!==null){
+   check(cursor?.version===1&&cursor.generation===generation&&cursor.asOf===asOf&&cursor.limit===limit&&nat(cursor.offset)&&cursor.offset>0&&cursor.offset<matches.length&&cursor.offset%limit===0&&cursor.previousRank===matches[cursor.offset-1][0],'Stale or invalid candidate observation cursor');
+   offset=cursor.offset;
+  }
+  const selected=matches.slice(offset,offset+limit),end=offset+selected.length;
+  const nextCursor=end<matches.length?{version:1,generation,asOf,limit,offset:end,previousRank:selected.at(-1)[0]}:null;
+  return {...status,matched:selected.map(x=>x[1]),matchedTotal:matches.length,offset,generation,nextCursor};
  }));
  return {inventory:c,discovery:r,delivery:d};
 }
-const selectionStamp=x=>JSON.stringify([x.inventory.revision,x.inventory.exclusionRevision,x.inventory.digest,x.inventory.matched,x.discovery.checkpoints,x.delivery.revision]);
+const selectionStamp=x=>JSON.stringify([x.inventory.generation,x.inventory.offset,x.inventory.matched,x.inventory.nextCursor]);
 export function readImportedCandidateSelectionDigest(path,input,opts){
  return hash(selectionStamp(select(path,input,opts,'read-only')));
+}
+// Private observation pagination; cursor detects accidental stale generations,
+// never serves as an authorization token or a reservation. No RPC or writes.
+export function readImportedCandidateObservationPage(path,input,opts){
+ const mode=opts?.discoveryScope?.mode;check(['read-only','fixture-only'].includes(mode),'Devnet observation sources required');
+ const {inventory}=select(path,input,opts,mode);
+ return {network:'devnet',mode,asOf:opts.asOf,inventoryRevision:inventory.revision,matchedTotal:inventory.matchedTotal,offset:inventory.offset,wallets:inventory.matched,nextCursor:inventory.nextCursor,eligibleRecipients:0,transactionsSent:0};
 }
 // No candidate becomes eligible from a CSV or from these incomplete on-chain
 // observations. Screening/opt-out completeness and review remain mandatory.
@@ -166,11 +188,12 @@ export async function observeImportedCandidates(path,input,opts){
  check(start.discovery.checkpoints.length>0&&start.discovery.checkpoints.every(x=>nat(x.observed_at)&&x.observed_at<=asOf&&asOf-x.observed_at<=300000),'Stale finalized discovery checkpoint');
  const out=await observeDevnetWalletBalances({network:'devnet',mode:'read-only',asOf,priorWatermark:Math.max(...start.discovery.checkpoints.map(x=>x.watermark)),wallets:start.inventory.matched,minimumBalanceLamports,call,clock});
  check(selectionStamp(start)===selectionStamp(select(path,input,opts,'read-only')),'Candidate, discovery or delivery state changed during observation');
- return {...out,importedCandidates:start.inventory.candidates,matchedForObservation:start.inventory.matched.length,selectionDigest:hash(selectionStamp(start)),deliveryHistoryComplete:false,eligibleRecipients:0,transactionsSent:0};
+ return {...out,importedCandidates:start.inventory.candidates,matchedForObservation:start.inventory.matched.length,totalMatchedCandidates:start.inventory.matchedTotal,observationOffset:start.inventory.offset,nextCursor:start.inventory.nextCursor,selectionDigest:hash(selectionStamp(start)),deliveryHistoryComplete:false,eligibleRecipients:0,transactionsSent:0};
 }
 // Synthetic budget connection only. Read observed delivery exclusions and
 // finalized trade fixtures; never mark a candidate sent or grant custody.
 export async function previewImportedCandidateFixtures(path,input,opts){
+ check(opts.cursor==null,'Budget previews require one prefix; do not sum per-page budgets');
  const start=select(path,input,opts,'fixture-only');
  check(opts.screening instanceof Map&&typeof opts.minBalanceLamports==='bigint'&&opts.minBalanceLamports>=0n,'Fixture-only clearance required');
  const pending=start.inventory.matched.filter(w=>{

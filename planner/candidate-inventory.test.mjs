@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync,writeFileSync,statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TESTNET} from '../analytics.mjs';
-import {canonicalWallet,parseCandidateInventory,initializeCandidateInventory,importCandidateInventory,readCandidateInventory,appendCandidateExclusions,readCandidatePage,previewImportedCandidateFixtures} from './candidate-inventory.mjs';
+import {canonicalWallet,parseCandidateInventory,initializeCandidateInventory,importCandidateInventory,readCandidateInventory,appendCandidateExclusions,readCandidatePage,readImportedCandidateObservationPage,previewImportedCandidateFixtures} from './candidate-inventory.mjs';
 import {initializeDiscoveryIndex,ingestDiscoveryFixture} from './discovery-index.mjs';
 import {initializeDeliveryExclusions,appendDeliveryFixtures,readDeliveryExclusions} from './delivery-exclusion-index.mjs';
 const scope={network:'devnet',mode:'candidate-only',campaign:'fixture'};
@@ -66,6 +66,34 @@ test('unsigned fixture preview intersects finalized trade and delivery journals,
  assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).receiptCount,1);
  await assert.rejects(()=>previewImportedCandidateFixtures(path,scope,{...opts,estimateReserve:async p=>{appendCandidateExclusions(path,scope,[{wallet:wallets[2],reason:'blocked'}]);return 100n*BigInt(p.length)}}),/state changed/);
  assert.equal(readCandidateInventory(path,scope).eligibleRecipients,0);
+});
+
+test('40,497 candidate intersection pages reopen without duplicates and invalidate on rank, opt-out, discovery and delivery changes',t=>{
+ const {dir,path,put}=setup(t),wallets=Array.from({length:40497},(_,i)=>wallet(i));
+ put(wallets,1);
+ const asOf=120*86400000,discoveryPath=join(dir,'scale-discovery.sqlite'),deliveryPath=join(dir,'scale-delivery.sqlite'),discoveryScope={network:'devnet',mode:'fixture-only',sources:[{id:'a',watermark:0}]},deliveryScope={network:'devnet',mode:'fixture-only',campaign:'fixture',mint:'mint',treasury:'treasury',payer:'treasury',source:'source'};
+ initializeDiscoveryIndex(discoveryPath,discoveryScope);initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ for(let i=0;i<9;i++){
+  const observations=wallets.slice(i*5000,(i+1)*5000).map((w,j)=>({wallet:w,signature:'scale-'+i+'-'+j,slot:i+1,time:asOf,order:j}));
+  assert.equal(ingestDiscoveryFixture(discoveryPath,discoveryScope,'a',{priorWatermark:i,proposedWatermark:i+1,asOf,observations}).inserted,observations.length);
+ }
+ const opts={discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,limit:5000,excludedWallets:[wallets[0]]};
+ const read=(cursor=null)=>readImportedCandidateObservationPage(path,scope,{...opts,cursor});
+ const first=read(),seen=new Set();let page=first;
+ assert.equal(first.matchedTotal,40496);assert.equal(first.wallets[0],wallets[1]);
+ do{
+  assert(page.wallets.length<=5000);assert.equal(page.offset,seen.size);for(const w of page.wallets){assert(!seen.has(w));seen.add(w)}
+  if(!page.nextCursor)break;
+  const cursor=structuredClone(page.nextCursor);page=read(cursor);assert.deepEqual(read(cursor),page)
+ }while(true);
+ assert.equal(seen.size,40496);
+ for(const cursor of [{...first.nextCursor,offset:100},{...first.nextCursor,previousRank:9},{...first.nextCursor,generation:'0'.repeat(64)}])assert.throws(()=>read(cursor),/cursor/);
+ assert.throws(()=>readImportedCandidateObservationPage(path,scope,{...opts,limit:4,cursor:first.nextCursor}),/cursor/);
+ appendCandidateExclusions(path,scope,[{wallet:wallets[5001],reason:'optout'}]);assert.throws(()=>read(first.nextCursor),/cursor/);assert.equal(read().matchedTotal,40495);
+ const beforeDelivery=read();appendDeliveryFixtures(deliveryPath,deliveryScope,[delivered(wallets[5002])]);assert.throws(()=>read(beforeDelivery.nextCursor),/cursor/);
+ const beforeDiscovery=read();ingestDiscoveryFixture(discoveryPath,discoveryScope,'a',{priorWatermark:9,proposedWatermark:10,asOf,observations:[]});assert.throws(()=>read(beforeDiscovery.nextCursor),/cursor/);
+ const beforeRank=read();put(wallets.slice().reverse(),2);assert.throws(()=>read(beforeRank.nextCursor),/cursor/);
+ assert.equal(read().wallets[0],wallets.at(-1));assert.equal(read().transactionsSent,0);assert.equal(read().eligibleRecipients,0);
 });
 
 test('historical actual buyback and delivery receipt bind candidate budget review without crediting opening custody', {skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
