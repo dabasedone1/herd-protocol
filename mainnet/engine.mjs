@@ -23,9 +23,11 @@ import {loadSettings,isAddress} from './settings.mjs';
 import {Store} from './store.mjs';
 import {Chain,makeSigner} from './chain.mjs';
 import {Market} from './pool.mjs';
+import {assertMainnetLiveClosed} from './release-guard.mjs';
 import {INTERVAL,aggregateHolders,updateLots,weightsAt,allocate,rankSummary} from './holders.mjs';
 
 export const POLICY=launchFeePolicy(0); // airdrop 120, reward 144 of 264 bp
+export const AIRDROP_ATOMIC=10_000_000n;
 const FEE_RESERVE=5_000_000n; // 0.005 SOL: a one-time token account (0.002) plus a few network fees
 const SYSTEM='11111111111111111111111111111111';
 const fmt=n=>(Number(n)/1e9).toFixed(6)+' SOL';
@@ -35,11 +37,13 @@ export const quarter=t=>Math.floor(t/INTERVAL)*INTERVAL;
 
 export class Engine{
  constructor(s,{store,chain,market,signer=null,dry=true,log=defaultLog}){
+  assertMainnetLiveClosed(s,!dry);
   Object.assign(this,{s,store,chain,market,signer,dry,log});
   this.exec=new PublicKey(s.execution);this.mint=new PublicKey(s.mint);
  }
 
  static async open(s,{dry=true,log=defaultLog}={}){
+  assertMainnetLiveClosed(s,!dry);
   const real=join(s.stateDir,'engine.sqlite');
   let path=real,tmp=null;
   if(dry){
@@ -65,6 +69,7 @@ export class Engine{
 
  // reservation: {lamports, herd?, entries?} taken out of the pots when signed.
  async send(kind,tx,reservation,label){
+  assertMainnetLiveClosed(this.s,!this.dry);
   if(this.dry){
    try{await this.chain.budget(tx,this.exec,label);this.log(`[dry run] ${label}: simulation passed`)}
    catch(e){this.log(`[dry run] ${label}: would fail now: ${e.message}`,e.logs?{logs:e.logs}:undefined)}
@@ -92,6 +97,7 @@ export class Engine{
 
  async settle(j,outcome){
   const r=j.reservation;
+  if(!['confirmed','failed','expired'].includes(outcome?.status))throw Error('Unresolved settlement; retain reservation and halt round');
   if(outcome.status!=='confirmed'){
    this.store.tx(()=>{this.unreserve(j.kind,r);this.store.journalClose(j.signature,outcome.status,{error:outcome.error??null})});
    return;
@@ -151,6 +157,7 @@ export class Engine{
  // ---- one round ---------------------------------------------------------------
 
  async round(now=Date.now()){
+  assertMainnetLiveClosed(this.s,!this.dry);
   const b=quarter(now);this.boundary=b;
   const summary={boundary:new Date(b).toISOString(),dryRun:this.dry};
   await this.chain.checkCluster();
@@ -285,7 +292,7 @@ export class Engine{
   let inventory=this.store.pot('inventory');
   const potNow=this.store.pot('airdrop');
   if(inventory===0n&&potNow<this.s.airdropMin){this.log(`Airdrop pot ${fmt(potNow)} (buyback and airdrop start at ${fmt(this.s.airdropMin)}).`);return}
-  const wallets=await this.candidates(this.s.airdropWallets,snapshot);
+  let wallets=await this.candidates(this.s.airdropWallets,snapshot);
   summary.airdropCandidates=wallets.length;
   if(!wallets.length){this.log('No airdrop candidates (set HERD_AIRDROP_LIST or run the discovery worker). The airdrop pot carries over.');return}
   const rentEach=await this.chain.rentExempt(165),rentReserve=rentEach*BigInt(wallets.length);
@@ -297,18 +304,20 @@ export class Engine{
    this.log(`Buyback: ${fmt(spend)} for about ${herd(q.expected)} (at least ${herd(q.minimum)}) on the ${q.venue==='curve'?'bonding curve':'DAMM v2 pool'}.`);
    const res=await this.send('buyback',q.tx,{lamports:spend},`Buyback ${fmt(spend)}`);
    summary.buyback=fmt(spend);
-   if(this.dry){this.log(`[dry run] would airdrop about ${herd(q.expected/BigInt(wallets.length))} each to ${wallets.length} wallets.`);return}
+   if(this.dry){const covered=Number(q.minimum/AIRDROP_ATOMIC<BigInt(wallets.length)?q.minimum/AIRDROP_ATOMIC:BigInt(wallets.length));this.log(`[dry run] preview: up to ${covered} recipients of exactly 10 HERD; unused inventory stays reserved for later delivery.`);return}
    if(res.status!=='confirmed')return;
-   inventory=this.store.pot('inventory');
+   inventory=this.store.pot('inventory');budget-=spend;
   }
-  const each=inventory/BigInt(wallets.length);
-  if(each===0n){this.log('Inventory too small to split.');return}
+  const covered=inventory/AIRDROP_ATOMIC;
+  wallets=wallets.slice(0,Number(covered<BigInt(wallets.length)?covered:BigInt(wallets.length)));
+  const each=AIRDROP_ATOMIC;
+  if(!wallets.length){this.log('Inventory too small for one 10 HERD delivery.');return}
   const source=getAssociatedTokenAddressSync(this.mint,this.exec);
   let sent=0;
   for(let i=0;i<wallets.length;i+=this.s.airdropBatch){
    const batch=wallets.slice(i,i+this.s.airdropBatch);
    const lamports=rentEach*BigInt(batch.length);
-   if(this.store.pot('airdrop')<lamports){this.log('Airdrop pot cannot cover token account rent for the next batch.');break}
+   if(this.store.pot('airdrop')<lamports||budget<lamports){this.log('Airdrop pot cannot cover token account rent for the next batch.');break}
    const tx=new Transaction();
    for(const w of batch){
     const owner=new PublicKey(w),ata=getAssociatedTokenAddressSync(this.mint,owner);
@@ -316,7 +325,7 @@ export class Engine{
    }
    const res=await this.send('airdrop',tx,{lamports,herd:each*BigInt(batch.length),entries:batch.map(wallet=>({wallet,amount:each}))},`Airdrop ${herd(each)} each to ${batch.length} wallets`);
    if(res.status!=='confirmed'&&res.status!=='simulated')break;
-   sent+=batch.length;
+   sent+=batch.length;budget-=lamports;
   }
   summary.airdropped=sent;summary.airdropEach=herd(each);
  }
@@ -335,8 +344,9 @@ export class Engine{
 function defaultLog(msg,data){console.log(`[${new Date().toISOString()}] ${msg}`+(data?' '+JSON.stringify(data,(k,v)=>typeof v==='bigint'?String(v):v):''))}
 
 async function main(argv=process.argv.slice(2)){
- const s=loadSettings();
  const live=argv.includes('--live'),loop=argv.includes('--loop');
+ assertMainnetLiveClosed({cluster:process.env.HERD_CLUSTER||'mainnet'},live);
+ const s=loadSettings();
  if(argv.includes('--status')){
   if(!existsSync(join(s.stateDir,'engine.sqlite'))){console.log('No engine state yet in '+s.stateDir);return}
   const store=new Store(join(s.stateDir,'engine.sqlite'));console.log(JSON.stringify(new Engine(s,{store,chain:null,market:null}).status(),null,2));store.close();return;
@@ -361,3 +371,4 @@ async function main(argv=process.argv.slice(2)){
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
  main().catch(e=>{console.error('Engine stopped: '+e.message);process.exitCode=1});
 }
+
