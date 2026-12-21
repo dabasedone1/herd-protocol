@@ -35,7 +35,9 @@ function prepare(m){
  const signatures=new Set(m.priorReceiptSignatures),deliveries=new Set(m.priorDeliveredWallets),destinations=new Set(),rewards=new Set(),ids=new Set();
  const reserved=Object.fromEntries(budgets.map(k=>[k,0n]));let drops=0,pays=0;
  const reservations=m.reservations.map(r=>{
-  check(keys(r,['id','expectation'])&&id(r.id)&&!ids.has(r.id),'Repeated reservation ID');ids.add(r.id);
+  const sized=keys(r,['id','expectation','maxPacketBytes']);
+  check((sized||keys(r,['id','expectation']))&&id(r.id)&&!ids.has(r.id),'Repeated reservation ID');ids.add(r.id);
+  if(sized)check(nat(r.maxPacketBytes)&&r.maxPacketBytes>0&&r.maxPacketBytes<=1232,'Invalid reviewed packet size limit');
   const raw=r.expectation,isDrop=raw?.kind==='delivery';
   check(keys(raw,[...expectedKeys,...(isDrop?['maxRentLamports','recipients']:['payments'])])&&base58(raw.signature,64)&&!signatures.has(raw.signature),'Unknown shape or reused receipt signature');
   signatures.add(raw.signature);
@@ -53,7 +55,7 @@ function prepare(m){
    for(const p of e.payments){check(!rewards.has(p.wallet),'Repeated reward in a reservation window');rewards.add(p.wallet);reserved.rewardPrincipalLamports+=amount(p.lamports)}
    reserved.rewardFeeLamports+=amount(e.maxFeeLamports);
   }
-  return {id:r.id,expectation:e};
+  return {id:r.id,expectation:e,...(sized?{maxPacketBytes:r.maxPacketBytes}:{})};
  });
  check(budgets.every(k=>reserved[k]<=opening[k]),'Reservation exceeds its separate budget or inventory');
  return {manifest:{scope:s,windowId:m.windowId,opening:m.opening,priorReceiptSignatures:[...m.priorReceiptSignatures].sort(),priorDeliveredWallets:[...m.priorDeliveredWallets].sort(),reservations},reserved};
@@ -66,7 +68,7 @@ export function reviewReservedDevnetSettlements({manifest,expectedDigest,observa
  check(hash(expectedDigest)&&digest(m)===expectedDigest&&nat(observedAt),'Independent reservation manifest pin required');
  check(Array.isArray(observations)&&observations.length<=m.reservations.length,'Invalid receipt review extent');
  const expectations=new Map(m.reservations.map(x=>[x.expectation.signature,x])),seen=new Set(),rows=[];
- const actual=Object.fromEntries(budgets.map(k=>[k,0n]));let dropped=0,paid=0,lastSlot=-1,lastOrder=-1,lastTime=-1;
+ const actual=Object.fromEntries(budgets.map(k=>[k,0n]));let dropped=0,paid=0,lastSlot=-1,lastOrder=-1,lastTime=-1,maxObservedPacketBytes=0;
  for(const o of observations){
   check(keys(o,['signature','slot','order','status','tx'])&&keys(o.status,['slot','confirmationStatus','err'])&&o.status.confirmationStatus==='finalized'&&o.status.err===null&&o.status.slot===o.slot&&nat(o.slot)&&nat(o.order)&&o.tx?.slot===o.slot&&o.tx.meta?.err===null&&o.tx.transaction?.signatures?.[0]===o.signature,'Non-finalized or failed receipt; retain reservation');
   const r=expectations.get(o.signature),time=o.tx.blockTime*1000;
@@ -74,6 +76,8 @@ export function reviewReservedDevnetSettlements({manifest,expectedDigest,observa
   // Verify extant signature over exact supported instruction bytes in addition
   // to parsed balance/recipient validation. Metadata is NOT signed.
   const signed=verifyParsedSignedMessage(o.tx);
+  check(signed.packetBytes<=(r.maxPacketBytes??1232),'Signed wire size exceeds reviewed packet limit');
+  maxObservedPacketBytes=Math.max(maxObservedPacketBytes,signed.packetBytes);
   const f=inspectExpectedSettlement({status:'unclassified',signature:o.signature,slot:o.slot,order:o.order,time,tx:o.tx},m.scope,r.expectation);
   check(amount(f.transactionFeeLamports)>0n,"Missing observed network fee");
   if(f.kind==='expected-delivery'){
@@ -81,10 +85,10 @@ export function reviewReservedDevnetSettlements({manifest,expectedDigest,observa
   }else{
    paid+=f.payments.length;actual.rewardPrincipalLamports+=amount(f.paidLamports);actual.rewardFeeLamports+=amount(f.transactionFeeLamports);
   }
-  rows.push({reservationId:r.id,signature:o.signature,slot:o.slot,order:o.order,messageDigest:signed.messageDigest,receiptDigest:digest(o)});
+  rows.push({reservationId:r.id,signature:o.signature,slot:o.slot,order:o.order,messageDigest:signed.messageDigest,packetBytes:signed.packetBytes,receiptDigest:digest(o)});
   seen.add(o.signature);lastSlot=o.slot;lastOrder=o.order;lastTime=time;
  }
  check(budgets.every(k=>actual[k]<=reserved[k]),'Observed receipt accounting exceeds reservation');
  const totals=x=>Object.fromEntries(budgets.map(k=>[k,String(x[k])]));
- return {network:'devnet',mode:'read-only',status:seen.size===expectations.size?'observed-reservations-matched-not-authorization':'unresolved-reservations-retained',reservationDigest:expectedDigest,observationDigest:digest(rows),reservationCount:expectations.size,matchedReceiptCount:seen.size,unresolvedReservationCount:expectations.size-seen.size,observedDeliveryRecipients:dropped,observedRewardRecipients:paid,reserved:totals(reserved),observed:totals(actual),reservationReleaseAuthorized:false,retryAuthorized:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+ return {network:'devnet',mode:'read-only',status:seen.size===expectations.size?'observed-reservations-matched-not-authorization':'unresolved-reservations-retained',reservationDigest:expectedDigest,observationDigest:digest(rows),reservationCount:expectations.size,matchedReceiptCount:seen.size,unresolvedReservationCount:expectations.size-seen.size,observedDeliveryRecipients:dropped,observedRewardRecipients:paid,maxObservedPacketBytes,reserved:totals(reserved),observed:totals(actual),reservationReleaseAuthorized:false,retryAuthorized:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
 }

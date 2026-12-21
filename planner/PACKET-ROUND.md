@@ -13,3 +13,51 @@ The independent `auditDropPacket` parser reconciles supplied successful parsed l
 These are actual historical receipt values from the supplied export, not current prices or proof of independently authenticated history. No raw export is stored in the repository. The multi-recipient and interruption tests are synthetic; no new live devnet payments were run. Neither component is a production payment executor. Next integration must bind live verified finalized receipt evidence and globally reserved inventory to a reviewed persistent round without treating fixture assertions as on-chain facts.
 
 Run `node --test planner/packet-round-journal.test.mjs planner/drop-receipt-evidence.test.mjs` and the complete protocol suite with `node --test *.test.mjs planner/*.test.mjs`.
+
+## Durable receipt-side reservation checkpoint (isolated read-only devnet)
+
+The fixture journal remains separate from the historical receipt reviewer.
+`reserved-settlement-review.mjs` accepts a reviewed `maxPacketBytes` on
+each reservation (no greater than 1,232). The stricter durable wrapper
+`reserved-settlement-checkpoint.mjs` requires it on **every** packet.
+The size is checked against the reconstructed, already-signed message's exact
+wire length including the signature vector, not a caller-supplied receipt size.
+The manifest also binds the known devnet scope, recipient/destination or reward
+amount, existing signature, execution window and separate inventory/fee ceilings.
+This does not turn an unsigned simulation into a receipt.
+
+Use a pre-existing private directory outside the repository. With the reviewed
+manifest and its separately retained digest, calculate an empty opening
+checkpoint with `calculateReservedReviewCheckpoint` and explicitly initialize
+once. For an append, retain the expected current and proposed next checkpoint
+outside the observation store; the proposed checkpoint is computed from the
+cumulative reviewed evidence and the previous checkpoint. The application
+compares the complete raw prefix and its validated summary, verifies each
+existing message signature, and requires the exact expected next commitment.
+Store and compare these commitments through an independently trusted process;
+computing the expected checkpoint from the same potentially modified journal
+is not an independent witness.
+
+The local single-writer store fsyncs a private temporary snapshot, renames
+atomically and fsyncs the directory. Stale checkpoints, duplicate receipts,
+changed history, missing/failed/unfinalized observations and size violations
+cannot advance it. A timeout with no new receipt leaves the snapshot unchanged.
+If interrupted, preserve lock/temp artifacts and reconcile the independently
+retained current/next pins before any manual recovery; no automatic retry,
+release, or reinitialization is provided. If the write completed but its result
+was lost, read using the independently retained next checkpoint; replaying
+with the old checkpoint fails closed. If a previously missing earlier receipt
+appears after a later observation was committed, the append-only prefix rule
+blocks it for explicit reconciliation rather than silently reordering history.
+All reservations remain accounting-only
+even when every observation matches.
+
+Regression tests replay original historical devnet delivery and reward
+packets (439 and 269 bytes), including partial then complete observation
+checkpoints, concurrent processes, restored snapshots, altered metadata and
+wire-limit rejection. The historical export remains private, and signature
+verification does not authenticate RPC metadata or prove complete history,
+finality or funding. This is not a live packet sender, holder or eligibility
+decision, production engine journal, or a cross-round inventory-release
+authority. Actual independently authenticated checkpoints and global
+cross-round settlement must be integrated and reviewed before execution.

@@ -64,8 +64,9 @@ function reconstruct(tx){
  });
  const pubkeys=names.map(k=>fixed58(k,32)),signatureBytes=t.signatures.map(s=>fixed58(s,64));
  const bytes=Buffer.concat([version===0?Buffer.from([128]):Buffer.alloc(0),Buffer.from([count,rs,ru]),short(ks.length),...pubkeys,fixed58(msg.recentBlockhash,32),short(instructions.length),...instructions,version===0?Buffer.from([0]):Buffer.alloc(0)]);
- check(bytes.length+short(count).length+64*count<=1232,'Signed packet exceeded legacy/v0 limit');
- return {bytes,signers:pubkeys.slice(0,count),signatureBytes,version};
+ const packetBytes=bytes.length+short(count).length+64*count;
+ check(packetBytes<=1232,'Signed packet exceeded legacy/v0 limit');
+ return {bytes,signers:pubkeys.slice(0,count),signatureBytes,version,packetBytes};
 }
 // Verify only, even in tests. This wrapper never signs bytes.
 export function verifyExistingEd25519(message,key,signature){
@@ -73,9 +74,9 @@ export function verifyExistingEd25519(message,key,signature){
  return verify(null,message,createPublicKey({key:Buffer.concat([DER,key]),format:'der',type:'spki'}),signature);
 }
 export function verifyParsedSignedMessage(tx){
- const {bytes,signers,signatureBytes,version}=reconstruct(tx);
+ const {bytes,signers,signatureBytes,version,packetBytes}=reconstruct(tx);
  check(signers.every((k,i)=>verifyExistingEd25519(bytes,k,signatureBytes[i])),'Signed message verification failed');
- return {messageDigest:createHash('sha256').update(bytes).digest('hex'),signatureCount:signers.length,version,signedMessageVerified:true,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,transactionsSent:0};
+ return {messageDigest:createHash('sha256').update(bytes).digest('hex'),signatureCount:signers.length,version,packetBytes,signedMessageVerified:true,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,transactionsSent:0};
 }
 export function auditFixedSignedMessages(bundle){
  const {digest,txs}=inspectFixedBundle(bundle);check(digest===FIXED_SIGNED_EXPORT_DIGEST,'Unexpected fixed export digest');
