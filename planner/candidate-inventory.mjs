@@ -122,6 +122,35 @@ function recentProviderRow({w,cohort,url,asOf,platforms,profitPlatform,activity,
  return priority===label&&extra.some(e=>recentProviderEvidence(e,w)&&e.source===url&&e.observed_date_Bali===asOf&&e.platform===platforms&&e.platform===profitPlatform&&e.activity_as_reported===activity&&e.activity_hours_approx===Number(hours)&&e.source_rank===Number(sourceRank)&&e.source_sort===sort&&e.source_displayed_trade_count===Number(trades));
 }
 
+// Provider archive research only: observed time/count/rank are not verified
+// on-chain activity, profit, volume or a right to receive an airdrop.
+const radarCohort=x=>/^new candidate \d{4}-\d{2}-\d{2}; SolRadar observed activity$/.test(x);
+const radarBase='https://www.sol-radar.com/top-solana-traders';
+function radarWindow(url){
+ if(url===radarBase)return 24;
+ if(!url.startsWith(radarBase+'?'))return null;
+ const pairs=url.slice(radarBase.length+1).split('&'),seen=new Set();let window=24;
+ for(const pair of pairs){
+  const m=/^(page|window)=([a-z0-9]+)$/.exec(pair);
+  if(!m||seen.has(m[1]))return null;
+  seen.add(m[1]);
+  if(m[1]==='page'){if(!positiveInt(m[2])||Number(m[2])>1000)return null}
+  else {if(!['7d','30d'].includes(m[2]))return null;window=m[2]==='7d'?168:720}
+ }
+ return window;
+}
+const radarKeys=['source','source_displayed_trade_count','source_activity_window','source_rank','source_reported_last_active','coverage_caveat'];
+const radarLegacyKeys=[...radarKeys,'source_wallet_url','source_displayed_volume','source_sort','source_reported_tokens'];
+function validRadarRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},e){
+ const period=radarWindow(url),legacy=period===24||period===168,keys=legacy?radarLegacyKeys:radarKeys;
+ if(!period||!e||typeof e!=='object'||Array.isArray(e)||Object.keys(e).length!==keys.length||!keys.every(k=>Object.hasOwn(e,k)))return false;
+ const m=/^([1-9]\d*|0)([mhd]) ago$/.exec(activity),age=activity==='just now'?0:m?Number(m[1])*({m:1/60,h:1,d:24}[m[2]]):NaN;
+ if(!date(asOf)||cohort!==`new candidate ${asOf}; SolRadar observed activity`||platforms!=='Solana; venue not verified'||profit!=='unknown; activity archive does not establish PnL'||[profitPlatform,window,volume,pnl,score].some(x=>x!=='')||status!==candidateOnly||!numeric(hours)||!Number.isFinite(age)||age>period||Math.abs(age-Number(hours))>1e-9&&Math.abs(Math.round(age*10000)/10000-Number(hours))>1e-9||priority!==(age<=24?'within 24h at observation':'within 30d at observation')||!positiveInt(sourceRank)||!positiveInt(trades))return false;
+ if(e.source!==url||e.source_rank!==Number(sourceRank)||e.source_displayed_trade_count!==Number(trades)||e.source_reported_last_active!==activity||e.source_activity_window!==({24:'24 hours',168:'7 days',720:'30 days'}[period]))return false;
+ if(legacy)return sort==='observed trades / activity'&&e.source_sort==='activity rank'&&typeof e.source_displayed_volume==='string'&&safeText(e.source_displayed_volume)&&nat(e.source_reported_tokens)&&(e.source_wallet_url===''||e.source_wallet_url==='https://www.sol-radar.com/wallet?address='+w)&&e.coverage_caveat==='SolRadar observed trade archive; not complete trade history, not verified profitability or full volume, no individual RPC validation';
+ return sort==='observed trade count'&&e.coverage_caveat==='SolRadar observed trade archive; not complete trade history, no verified profitability or volume, no individual RPC validation';
+}
+
 // Strict RFC-style quotes, CRLF/LF, escaped quotes. Do not interpret formulas,
 // source URLs, addresses or embedded evidence as executable input.
 function* csvRows(text){
@@ -145,15 +174,18 @@ export function parseCandidateInventory(bytes){
   check(a.length===header.length&&rows.length<MAX_ROWS,'Invalid candidate row count');
   const [rank,w,cohort,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,asOf,score,status,evidence]=a;
   check(positiveInt(rank)&&Number(rank)<=MAX_ROWS&&!ranks.has(Number(rank))&&canonicalWallet(w)&&!wallets.has(w),'Noncanonical wallet or duplicate wallet/rank');
-  const broad=broadCohort(cohort),recent=recentCohort(cohort);
-  check(recent||broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
+  const broad=broadCohort(cohort),recent=recentCohort(cohort),radar=radarCohort(cohort);
+  check(radar||recent||broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
   if(broad)check(positiveInt(sourceRank)&&['win','tokens','trades'].includes(sort)&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&status===candidateOnly,'Invalid broad candidate-only research row');
   const extra=JSON.parse(evidence);
+  if(radar)check(validRadarRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},extra),'Invalid SolRadar candidate research evidence');
+  else {
   check(Array.isArray(extra)&&extra.length<=100&&extra.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&(Object.hasOwn(x,'board_or_report_updated_utc')?recentProviderEvidence(x,w):source(x.source)&&date(x.observed_date_Bali)&&(!thriveVenue(x.source)||validThriveEvidence(x))&&(!dedgeSource(x.source)||validDedgeEvidence(x)))),'Invalid candidate supplemental evidence');
   if(broad)check(broadTrackerRow({cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score},extra),'Invalid broad activity evidence');
   if(recent)check(recentProviderRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},extra),'Invalid broad recent trade evidence');
   if(!recent&&thriveVenue(url))check(extra.some(e=>matchingThrivePrimary(e,{url,asOf,activity,hours,priority,window,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching attributed board evidence');
   if(!recent&&dedgeSource(url))check(extra.some(e=>matchingDedgePrimary(e,{url,asOf,activity,hours,priority,profit,window,volume,pnl,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching cached SOL research evidence');
+  }
   rows.push({wallet:w,rank:Number(rank),score:Number(score),source:url,observedDate:asOf,activityHours:Number(hours),rowDigest:hash(JSON.stringify(a))});
   ranks.add(Number(rank));wallets.add(w);
  }

@@ -279,3 +279,31 @@ test('broad recent provider trade-count evidence imports without asserting indiv
  assert.equal(put(keys,2,recent).inserted,0);
  const db=new DatabaseSync(path,{readOnly:true});try{assert.equal(db.prepare('SELECT COUNT(*) AS n FROM candidates WHERE score=0').get().n,6)}finally{db.close()}
 });
+
+test('SolRadar archive research imports both exact evidence formats without granting eligibility, survives replay and rejects cross-schema or altered evidence',t=>{
+ const {dir,path,put}=setup(t),[a,b,c]=[90201,90202,90203].map(wallet);
+ const base='https://www.sol-radar.com/top-solana-traders',legacyCaveat='SolRadar observed trade archive; not complete trade history, not verified profitability or full volume, no individual RPC validation',modernCaveat='SolRadar observed trade archive; not complete trade history, no verified profitability or volume, no individual RPC validation';
+ const edit=(r,i,override={},primary={})=>{
+  if(i===0)return;
+  const legacy=i===1,url=base+(legacy?'?page=2&window=7d':'?window=30d&page=24'),activity=legacy?'4m ago':'28d ago';
+  const e={source:url,source_displayed_trade_count:12,source_activity_window:legacy?'7 days':'30 days',source_rank:2,source_reported_last_active:activity,coverage_caveat:legacy?legacyCaveat:modernCaveat,...(legacy?{source_wallet_url:'https://www.sol-radar.com/wallet?address='+r[1],source_displayed_volume:'$1K',source_sort:'activity rank',source_reported_tokens:3}:{})};
+  Object.assign(r,{2:'new candidate 2026-12-21; SolRadar observed activity',3:'Solana; venue not verified',4:activity,5:legacy?'0.0667':'672',6:legacy?'within 24h at observation':'within 30d at observation',7:'unknown; activity archive does not establish PnL',8:'',9:'',10:'',11:'',12:'2',13:legacy?'observed trades / activity':'observed trade count',14:'12',15:url,17:'',19:JSON.stringify({...e,...override})},primary);
+ };
+ const old=put([a],1);
+ for(const [override,primary] of [
+  [{source_rank:3},{}],[{source_displayed_trade_count:13},{}],[{source_reported_last_active:'1m ago'},{}],[{source_activity_window:'24 hours'},{}],[{source_wallet_url:'https://www.sol-radar.com/wallet?address='+c},{}],[{coverage_caveat:'verified'},{}],[{extra:'unrecognized'},{}],[{source_reported_tokens:-1},{}],
+  [{},{8:'7'}],[{},{10:'1'}],[{},{11:'Solana'}],[{},{17:'1'}],[{},{18:'eligible'}],[{},{5:'0.1'}],[{},{6:'within 30d at observation'}],[{},{2:'new candidate this collection'}],[{},{19:'[]'}],
+  [{source:base+'?window=7d&window=7d'},{15:base+'?window=7d&window=7d'}],[{source:base+'?window=7d&redirect=x'},{15:base+'?window=7d&redirect=x'}],[{source:base+'?page=0002&window=7d'},{15:base+'?page=0002&window=7d'}]
+ ]){
+  assert.throws(()=>put([a,b,c],2,(r,i)=>edit(r,i,i===1?override:{},i===1?primary:{})));
+  assert.equal(readCandidateInventory(path,scope).digest,old.digest);
+ }
+ assert.throws(()=>put([a,b,c],2,(r,i)=>edit(r,i,i===2?{source_displayed_volume:'$1'}:{})));
+ const result=put([a,b,c],2,(r,i)=>edit(r,i));
+ assert.equal(result.pendingCandidates,3);assert.equal(result.eligibleRecipients,0);assert.equal(result.transactionsSent,0);
+ const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
+ assert.equal(auditCandidateInventory(path,scope,{csvPath,revision:2,expectedDigest:result.digest}).activeRowsVerified,3);
+ assert.equal(put([a,b,c],2,(r,i)=>edit(r,i)).inserted,0);
+ const blank=parseCandidateInventory(csv([a,b],(r,i)=>edit(r,i,i===1?{source_wallet_url:''}:{})));
+ assert.equal(blank.rows[1].score,0);
+});
