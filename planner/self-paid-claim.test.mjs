@@ -241,6 +241,15 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const {cleanAnalytics,cleanWallet}=await import('../worker/public-feed.mjs');
  const {writeFile}=await import('node:fs/promises');
  const readDir=join(root,'private-model'),cp=join(readDir,'private-devnet-read-model-checkpoint.json');
+ const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,indexedDevnetReaders}=await import('./indexed-devnet-read-model.mjs');
+ const {DatabaseSync}=await import('node:sqlite');
+ const indexedFile=join(root,'indexed.sqlite'),indexedScope={...ctx,mint:dbc.mint,pools:scopes.map(q=>q.pool)};
+ assert.throws(()=>initializeIndexedDevnetModel(indexedFile,{...indexedScope,network:'mainnet-beta'}),/Devnet|devnet/);
+ initializeIndexedDevnetModel(indexedFile,indexedScope);
+ assert.throws(()=>initializeIndexedDevnetModel(indexedFile,indexedScope),/EEXIST/);
+ await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,config),/opening-only/);
+ const empty=indexedDevnetReaders(indexedFile,indexedScope);assert.throws(()=>empty.readAnalytics(),/No indexed generation/);empty.close();
+
  await assert.rejects(initializeDevnetReadModel(readDir,config),/opening-only/);
  await assert.rejects(advanceDevnetReadModel(readDir,config),/ENOENT/);
  const first=rpc(11),r1=await run(config,first);
@@ -249,6 +258,18 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const initial=await initializeDevnetReadModel(readDir,config),model1=await readDevnetReadModel(readDir,config),view1=model1.readAnalytics();
  assert.equal(initial.slot,11);assert.equal(view1.historyCounts.receipts,2);assert.equal(view1.treasury.observedClaimedLamports,'300000');assert.equal(view1.metrics.observedPaidLamports,'0');
  assert.equal(view1.metrics.paidLamports,null);assert.equal(view1.treasury.claimedLamports,null);assert.equal(view1.publicFeedEligible,false);
+ const i1=await advanceIndexedDevnetModel(indexedFile,indexedScope,config);
+ assert.equal(i1.viewDigest,initial.viewDigest);
+ const indexed=indexedDevnetReaders(indexedFile,indexedScope);t.after(()=>indexed.close());
+ assert.deepEqual(indexed.readAnalytics(),view1);
+ assert.equal((await advanceIndexedDevnetModel(indexedFile,indexedScope,config)).status,'replay');
+ const firstPage=indexed.readHistory('receipts',{limit:1});
+ assert.equal(firstPage.total,2);assert.equal(firstPage.nextOffset,1);
+ assert.deepEqual(indexed.readHistory('receipts',{offset:1,limit:1,viewDigest:firstPage.viewDigest}),model1.readHistory('receipts',{offset:1,limit:1}));
+ assert.throws(()=>indexed.readHistory('receipts',{offset:1,limit:1}),/missing generation digest/);
+ assert.throws(()=>indexedDevnetReaders(indexedFile,{...indexedScope,mint:a('Z')}),/scope mismatch/);
+ assert.throws(()=>indexedDevnetReaders(indexedFile,{...indexedScope,pools:[indexedScope.pools[0],a('Z')]}),/scope mismatch/);
+
  assert.deepEqual(model1.readHistory('receipts',{limit:1}).rows,[view1.history.receipts[0]]);
  assert.equal(model1.readHistory('receipts',{offset:1,limit:1}).nextOffset,null);
  const mfile=join(config.mixedDir,'mixed-settlement-readonly.json'),hfile=join(config.holderDir,'holder-cursor-readonly.json');
@@ -259,6 +280,25 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  await assert.rejects(readDevnetReadModel(readDir,config),/behind journals/);
  const advanced=await advanceDevnetReadModel(readDir,config),model2=await readDevnetReadModel(readDir,config),view2=model2.readAnalytics();
  assert.equal(advanced.slot,13);assert.notEqual(advanced.viewDigest,initial.viewDigest);assert.equal(view2.treasury.observedClaimedLamports,'300000');
+ // Fault after deletion, during new row insertion: the old snapshot remains
+ // fully visible, with no independently advanced watermark or partial rows.
+ const fault=new DatabaseSync(indexedFile);
+ // A concurrent SQL reader sees the committed generation, never the writer's
+ // intermediate removal. Roll back this isolated fixture before fault injection.
+ fault.exec('BEGIN IMMEDIATE; DELETE FROM history;');
+ assert.deepEqual(indexed.readHistory('receipts',{limit:1}),firstPage);
+ fault.exec('ROLLBACK');
+ fault.exec("CREATE TRIGGER reject_generation BEFORE INSERT ON wallet BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;");
+ await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,config),/fixture write failure/);
+ assert.deepEqual(indexed.readAnalytics(),view1);
+ assert.deepEqual(indexed.readHistory('receipts',{limit:1}),firstPage);
+ fault.exec('DROP TRIGGER reject_generation');fault.close();
+ const i2=await advanceIndexedDevnetModel(indexedFile,indexedScope,config);
+ assert.equal(i2.slot,13);assert.equal(i2.viewDigest,advanced.viewDigest);assert.equal(i2.transactionsSent,0);
+ assert.throws(()=>indexed.readHistory('receipts',{offset:1,limit:1,viewDigest:firstPage.viewDigest}),/generation changed/);
+ assert.deepEqual(indexed.readAnalytics(),view2);
+ const restarted=indexedDevnetReaders(indexedFile,indexedScope);assert.deepEqual(restarted.readAnalytics(),view2);restarted.close();
+
  assert.equal(view2.metrics.observedPaidLamports,'20000');assert.equal(view2.treasury.observedAirdroppedTokens,'10.000000');assert.equal(view2.treasury.observedInventoryTokens,'30.000000');
  assert.equal(view2.metrics.observedWalletsReached,1);assert.equal(view2.metrics.observedSelfFundedConversions,0);assert.equal(view2.metrics.conversionRate,null);
  assert.equal(view2.historyCounts.payouts,1);assert.equal(view2.historyCounts.airdrops,1);assert.equal(view2.historyCounts.receipts,2);assert.equal(view2.historyCounts.ledger,5);
@@ -266,6 +306,12 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const paid=model2.readWallet(a('X')),dropped=model2.readWallet(recipient);
  assert.equal(paid.records.observedPaidLamports,'20000');assert.equal(paid.records.observedClosingBalance,null);assert.equal(dropped.records.observedClosingBalance,'10.000000');
  assert.equal(paid.records.earnedLamports,null);assert.equal(dropped.records.rank,null);assert.equal(dropped.records.observedPaidLamports,'0');assert.equal(model2.readWallet(a('K')),null);
+ for(const w of [a('X'),recipient,a('K')])assert.deepEqual(indexed.readWallet(w),model2.readWallet(w));
+ for(const k of Object.keys(view2.historyCounts))assert.deepEqual(indexed.readHistory(k),model2.readHistory(k));
+ assert.deepEqual(indexed.readWalletHistory(a('X'),'payouts'),model2.readWalletHistory(a('X'),'payouts'));
+ assert.throws(()=>cleanAnalytics({...indexed.readAnalytics(),pool:dbc.pool,updatedAt:Date.now()},envForIndexed()),/Unverified/);
+ function envForIndexed(){return {HERD_PUBLIC_MINT:dbc.mint,HERD_PUBLIC_POOL:dbc.pool}}
+
  assert.equal(model2.readWalletHistory(a('X'),'payouts',{limit:1}).rows[0].wallet,a('X'));assert.equal(model2.readWalletHistory(recipient,'payouts').total,0);
  assert.equal(view2.updatedAt,null);assert.equal(model2.readHistory('receipts').viewDigest,advanced.viewDigest);
  const env={HERD_PUBLIC_MINT:dbc.mint,HERD_PUBLIC_POOL:dbc.pool};
@@ -278,6 +324,9 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  // Restore older valid source journals: the durable projection detects rollback.
  await writeFile(mfile,oldM);await writeFile(hfile,oldH);
  await assert.rejects(advanceDevnetReadModel(readDir,config),/regressed/);await assert.rejects(readDevnetReadModel(readDir,config),/regressed/);
+ await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,config),/regressed/);
+ assert.deepEqual(indexed.readAnalytics(),view2);
+
  assert.equal(await readFile(cp,'utf8'),newCP);await writeFile(mfile,newM);await writeFile(hfile,newH);
  await writeFile(cp+'.tmp','interrupted');await assert.rejects(advanceDevnetReadModel(readDir,config),/Interrupted/);await assert.rejects(readDevnetReadModel(readDir,config),/Interrupted/);await rm(cp+'.tmp');
  await writeFile(cp+'.lock','busy');await assert.rejects(advanceDevnetReadModel(readDir,config),/EEXIST/);await assert.rejects(readDevnetReadModel(readDir,config),/busy/);await rm(cp+'.lock');
@@ -290,6 +339,12 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const fork=await setup('fork');const forkResult=await run(fork,rpc(13),expected);
  assert.equal(forkResult.watermark,13);assert.deepEqual(forkResult.observedTotals,r2.observedTotals);
  await assert.rejects(advanceDevnetReadModel(readDir,fork),/lineage fork or rollback/);
+ await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,fork),/lineage fork or rollback/);
+ assert.deepEqual(indexed.readAnalytics(),view2);
+ const tamper=new DatabaseSync(indexedFile);
+ tamper.exec("UPDATE history SET body='{}' WHERE owner='' AND kind='receipts' AND ordinal=0;");
+ assert.throws(()=>indexed.readHistory('receipts'),/checksum/);tamper.close();
+
  assert.equal(await readFile(cp,'utf8'),newCP);
 
 
@@ -300,6 +355,8 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const timeout=await setup('timeout');await assert.rejects(run(timeout,rpc(11,{timeoutHolder:true})),/fixture holder transport timeout/);
  assert.equal((await readAlignedObservations(timeout)).reason,'watermarks-not-aligned');
  await assert.rejects(initializeDevnetReadModel(join(root,'timeout-model'),timeout),/watermarks-not-aligned/);
+ await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,timeout),/watermarks-not-aligned/);
+
 
  // Explicit later review, with no repeated settlement expectations, recovers
  // the read-only lagging cursor without replaying a completed action.

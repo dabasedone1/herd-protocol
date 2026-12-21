@@ -75,3 +75,46 @@ network, delivery and payout totals, transaction links, recipient isolation,
 and non-revenue custody proof. The prior real fixed receipt projection
 remains a distinct historical test; this new continuous path has not been
 validated with complete actual paired finality evidence.
+
+### Private indexed devnet rehearsal
+
+The separate review branch `mainnet-generation-store` at
+`0f85f631f7ccf96fb81aa88cd4e5a5a909f49999` uses atomic SQLite replacement
+and indexed wallet lookups, but requires a trusted finalized projection.
+On this development branch, `planner/indexed-devnet-read-model.mjs` rehearses
+that storage boundary with the existing paired mixed/holder journal replay.
+It has no mainnet scope, arbitrary JSON publisher, HTTP entrypoint or signer.
+
+- Create an isolated 0700 non-symlink directory and a new 0600 SQLite file
+  using `initializeIndexedDevnetModel(file, scope)`. Scope pins devnet,
+  read-only mode, campaign, mint and the two pool addresses.
+- `advanceIndexedDevnetModel(file, scope, input)` takes the same paired
+  journal directories/scope as the continuous private read model. It
+  reconstructs and reconciles both journals, independently checks that
+  both stored lineage heads are ancestors of the new pair, and commits the
+  view watermark, analytics, indexed wallet summaries and ordered histories
+  in one SQL transaction. Same-generation replay is a no-op. Conflicts,
+  source rollback, fork, partial journal advance or injected write failure
+  do not publish an updated view.
+- `indexedDevnetReaders(file, scope)` opens read-only, returns the explicit
+  private devnet envelope, and uses bounded indexed pages. Carry the returned
+  `viewDigest` on subsequent pages; if it changes, restart pagination.
+  Missing/invalid records fail closed where integrity checks apply. Call
+  `close()` when finished. Digests detect incidental corruption, not a
+  hostile actor who can rewrite the complete database/checkpoint.
+- All observed values stay separate from global totals, verified eligibility,
+  rankings, spendable balances and production tracker data. No candidate list,
+  raw transaction body, RPC URL or signing material is copied to this model.
+  No fresh timestamp is fabricated. The production publisher still rejects
+  this envelope, even if a timestamp is supplied.
+
+The paired test exercises synthetic claims, delivery and reward records,
+dual lineage rollback/fork, mid-write failure, reopen, page generation changes,
+scope isolation and read integrity. The archive integration uses two actual
+operator-exported devnet receipt payloads (7,920,000 lamports claimed and
+100,000 lamports buyback input), with explicitly synthetic anchors, snapshot,
+history and clock. This is not an independently authenticated end-to-end
+live ledger or authorization to publish on mainnet. The separate production
+store still requires trusted finalized history/lineage, actual deployed mint
+and pool, approved private ledger wiring, independent review and a separate
+production activation decision.

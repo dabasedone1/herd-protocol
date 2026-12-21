@@ -2,3 +2,8 @@ node_modules/
 state/
 .env
 .env.*
+# Local private observation/candidate stores and SQLite sidecars
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

@@ -492,6 +492,20 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const pairHistory=history(pairReceipts,openingSlot,pairSlot);
  const paired=await refreshAlignedObservations({...cfg,expectedSettlements:[],call:async(m,p)=>m==='getMultipleAccounts'?{context:{slot:pairSlot},value:p[0].map(k=>k===TESTNET.treasury?native(nativeAfter):k===TESTNET.mint?mint():account(closed.find(a=>a.account===k)))}:pairHistory(m,p)});
  assert.equal(paired.status,'aligned-observations-not-eligibility',JSON.stringify(paired));assert.equal(paired.matchedReceipts,2);
+ // Archived actual claim+buyback payloads, with synthetic openings, snapshot,
+ // history adapter and clock, not an independently authenticated live feed.
+ const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,indexedDevnetReaders}=await import('./indexed-devnet-read-model.mjs');
+ const indexedFile=join(root,'indexed.sqlite'),indexedScope={...config,mint:TESTNET.mint,pools:scopes.map(q=>q.pool)};
+ initializeIndexedDevnetModel(indexedFile,indexedScope);
+ const indexedResult=await advanceIndexedDevnetModel(indexedFile,indexedScope,cfg);
+ const indexed=indexedDevnetReaders(indexedFile,indexedScope);t.after(()=>indexed.close());
+ const view=indexed.readAnalytics();
+ assert.equal(view.slot,pairSlot);assert.equal(view.treasury.observedClaimedLamports,'7920000');
+ assert.equal(view.treasury.observedBuybackInputLamports,'100000');assert.equal(view.historyCounts.buybacks,1);
+ assert.equal(view.historyCounts.receipts,1);assert.equal(view.history.receipts[0].signature,claimId);assert.equal(view.history.buybacks[0].signature,buyId);
+ assert.equal(view.rawReceiptSourceAuthenticated,false);assert.equal(view.completeHistoryVerified,false);assert.equal(view.publicFeedEligible,false);
+ assert.equal(indexedResult.transactionsSent,0);assert.equal((await advanceIndexedDevnetModel(indexedFile,indexedScope,cfg)).status,'replay');
+
  const walletId='1'.repeat(31)+'2',inventoryPath=join(root,'candidates.sqlite'),csvPath=join(root,'candidate.csv'),deliveryPath=join(root,'delivery.sqlite'),discoveryPath=join(root,'discovery.sqlite');
  const inventoryScope={network:'devnet',mode:'candidate-only',campaign:'archive-positive-fixture'};
  const deliveryScope={...config,mint:TESTNET.mint,treasury:TESTNET.treasury,payer:TESTNET.treasury,source};

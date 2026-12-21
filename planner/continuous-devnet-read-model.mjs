@@ -20,7 +20,8 @@ const page=rows=>readFixedDevnetPage(rows).rows;
 const FILE='private-devnet-read-model-checkpoint.json';
 const HISTORY_LIMIT=100000;
 
-async function derive(input){
+// Internal projection; callers must enforce their own durable checkpoint.
+export async function derivePairedDevnetProjection(input){
  const {mixed:m,holder:h,report:r}=await readAlignedObservationEvidence(input);
  const histories={receipts:[],buybacks:[],airdrops:[],payouts:[],ledger:[],custodyCredits:[],observedBuys:[],observedPaymentBatches:[]};
  const walletRows=new Map(h.summary.holders.map(x=>[x.wallet,{holder:x,payouts:[],airdrops:[],observedBuys:[]}]));
@@ -110,7 +111,7 @@ async function locked(dir,fn){
  try{await absent(join(dir,FILE+'.tmp'),'Interrupted read-model checkpoint requires review');return await fn()}
  finally{await fd.close();await unlink(lock)}
 }
-function compare(old,next){
+export function assertDevnetProjectionAdvance(old,next){
  const n=next.metadata;
  check(old.campaign===n.campaign&&old.mint===n.mint&&hash(old.pools)===hash(n.pools),'Read-model campaign scope mismatch');
  check(n.slot>=old.slot&&n.observedThrough>=old.observedThrough,'Read-model watermark regressed');
@@ -120,18 +121,18 @@ function compare(old,next){
 const result=(m,status)=>({network:'devnet',status,slot:m.slot,observedThrough:m.observedThrough,viewDigest:m.viewDigest,publicFeedEligible:false,transactionsSent:0});
 export async function initializeDevnetReadModel(dir,input){
  await checkDir(dir,input,true);
- return locked(dir,async()=>{await absent(join(dir,FILE),'Read-model checkpoint already exists');const next=await derive(input);await persist(dir,next.metadata);return result(next.metadata,'initialized-private-observation')});
+ return locked(dir,async()=>{await absent(join(dir,FILE),'Read-model checkpoint already exists');const next=await derivePairedDevnetProjection(input);await persist(dir,next.metadata);return result(next.metadata,'initialized-private-observation')});
 }
 export async function advanceDevnetReadModel(dir,input){
  await checkDir(dir,input);
- return locked(dir,async()=>{const old=await readCheckpoint(dir),next=await derive(input);compare(old,next);
+ return locked(dir,async()=>{const old=await readCheckpoint(dir),next=await derivePairedDevnetProjection(input);assertDevnetProjectionAdvance(old,next);
   if(old.slot===next.metadata.slot)return result(old,'unchanged-private-observation');
   await persist(dir,next.metadata);return result(next.metadata,'advanced-private-observation');
  });
 }
 export async function readDevnetReadModel(dir,input){
  await checkDir(dir,input);await absent(join(dir,FILE+'.lock'),'Read-model checkpoint busy');await absent(join(dir,FILE+'.tmp'),'Interrupted read-model checkpoint requires review');
- const old=await readCheckpoint(dir),next=await derive(input);compare(old,next);
+ const old=await readCheckpoint(dir),next=await derivePairedDevnetProjection(input);assertDevnetProjectionAdvance(old,next);
  check(hash(old)===hash(next.metadata),'Read-model checkpoint behind journals; explicit read-only advance required');
  // Detect a checkpoint changed during reconstruction. No live time is stamped.
  check(hash(old)===hash(await readCheckpoint(dir)),'Read-model checkpoint changed during read');
