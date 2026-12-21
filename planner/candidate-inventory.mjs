@@ -1,7 +1,7 @@
 // Private research-candidate import. Never an eligibility, payment or signer store.
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import {readFileSync,lstatSync,openSync,closeSync} from 'node:fs';
+import {readSync,lstatSync,fstatSync,openSync,closeSync,constants} from 'node:fs';
 import {dirname} from 'node:path';
 import {TESTNET} from '../analytics.mjs';
 import {SIGNER_SCOPE} from './fixed-receipt-reconcile.mjs';
@@ -92,9 +92,25 @@ const counts=(db,meta)=>{
  return {network:'devnet',mode:'candidate-only',revision:meta.revision,digest:imported?.digest??null,exclusionRevision:meta.exclusion_revision,candidates:live,excluded,pendingCandidates:live-excluded,eligibleRecipients:0,transactionsSent:0};
 };
 export function readCandidateInventory(path,input){return use(path,input,(db,m)=>tx(db,false,()=>counts(db,db.prepare('SELECT * FROM metadata').get())))}
-export function importCandidateInventory(path,input,{csvPath,revision}){
- check(nat(revision)&&revision>0,'Explicit saved inventory revision required');const f=lstatSync(csvPath);check(f.isFile()&&f.size>0&&f.size<=MAX_BYTES,'Bounded regular CSV required');
- const {digest,rows}=parseCandidateInventory(readFileSync(csvPath)),latestDate=rows.reduce((d,r)=>r.observedDate>d?r.observedDate:d,'');
+export function readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSource=false}={}){
+ check(expectedDigest===undefined||typeof expectedDigest==='string'&&/^[a-f0-9]{64}$/.test(expectedDigest),'Invalid expected inventory digest');
+ if(requirePrivateSource)privateParent(csvPath);
+ // Pin the same descriptor whose bytes are parsed; reject symlink swaps and
+ // check the transfer manifest before committing any candidate revision.
+ const fd=openSync(csvPath,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+ let parsed;
+ try{
+  const f=fstatSync(fd);check(f.isFile()&&f.size>0&&f.size<=MAX_BYTES&&(!requirePrivateSource||((f.mode&0o077)===0&&f.nlink===1)),'Bounded private regular CSV required');
+  const bytes=Buffer.alloc(f.size);let at=0;while(at<bytes.length){const n=readSync(fd,bytes,at,bytes.length-at,at);check(n>0,'Candidate source shortened during read');at+=n}
+  const end=fstatSync(fd);check(end.size===f.size&&end.mtimeMs===f.mtimeMs&&end.ctimeMs===f.ctimeMs,'Candidate source changed during read');
+  if(expectedDigest!==undefined)check(hash(bytes)===expectedDigest,'Candidate checkpoint digest mismatch');
+  parsed=parseCandidateInventory(bytes);
+ }finally{closeSync(fd)}
+ return parsed;
+}
+export function importCandidateInventory(path,input,{csvPath,revision,expectedDigest,requirePrivateSource=false}){
+ check(nat(revision)&&revision>0,'Explicit saved inventory revision required');
+ const {digest,rows}=readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSource}),latestDate=rows.reduce((d,r)=>r.observedDate>d?r.observedDate:d,'');
  return use(path,input,(db,m)=>tx(db,true,()=>{
   const current=db.prepare('SELECT * FROM metadata').get();
   if(current.revision===revision){const r=counts(db,current);check(r.digest===digest,'Conflicting candidate revision replay');return {...r,status:'unchanged-candidate-inventory',inserted:0}}
@@ -140,6 +156,9 @@ function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliverySc
  return {inventory:c,discovery:r,delivery:d};
 }
 const selectionStamp=x=>JSON.stringify([x.inventory.revision,x.inventory.exclusionRevision,x.inventory.digest,x.inventory.matched,x.discovery.checkpoints,x.delivery.revision]);
+export function readImportedCandidateSelectionDigest(path,input,opts){
+ return hash(selectionStamp(select(path,input,opts,'read-only')));
+}
 // No candidate becomes eligible from a CSV or from these incomplete on-chain
 // observations. Screening/opt-out completeness and review remain mandatory.
 export async function observeImportedCandidates(path,input,opts){
@@ -147,7 +166,7 @@ export async function observeImportedCandidates(path,input,opts){
  check(start.discovery.checkpoints.length>0&&start.discovery.checkpoints.every(x=>nat(x.observed_at)&&x.observed_at<=asOf&&asOf-x.observed_at<=300000),'Stale finalized discovery checkpoint');
  const out=await observeDevnetWalletBalances({network:'devnet',mode:'read-only',asOf,priorWatermark:Math.max(...start.discovery.checkpoints.map(x=>x.watermark)),wallets:start.inventory.matched,minimumBalanceLamports,call,clock});
  check(selectionStamp(start)===selectionStamp(select(path,input,opts,'read-only')),'Candidate, discovery or delivery state changed during observation');
- return {...out,importedCandidates:start.inventory.candidates,matchedForObservation:start.inventory.matched.length,deliveryHistoryComplete:false,eligibleRecipients:0,transactionsSent:0};
+ return {...out,importedCandidates:start.inventory.candidates,matchedForObservation:start.inventory.matched.length,selectionDigest:hash(selectionStamp(start)),deliveryHistoryComplete:false,eligibleRecipients:0,transactionsSent:0};
 }
 // Synthetic budget connection only. Read observed delivery exclusions and
 // finalized trade fixtures; never mark a candidate sent or grant custody.

@@ -92,6 +92,10 @@ test('paired journals observe fixed external proof, preserve zero fees/eligibili
  const reviewInput={...cfg,asOf:101000,inventoryScope,inventoryPath,deliveryScope,deliveryPath,reviewedAcquisitionSignatures:[]};
  const funding=await reviewAlignedCandidateFunding(reviewInput);
  assert.equal(funding.importedCandidates,1);assert.equal(funding.remainingAccountingLamports,'0');assert.equal(funding.remainingObservedAcquiredRaw,'0');assert.equal(funding.observationTokenCeiling,0);assert.equal(funding.eligibleRecipients,0);assert.equal(funding.transactionsSent,0);
+ const {reviewFundedCandidateObservation}=await import('./candidate-delivery-review.mjs');
+ const noCoverage=await reviewFundedCandidateObservation({...reviewInput,limit:100,assumedFeePerWalletLamports:'5000',clock:()=>101000,call:()=>{throw Error('No RPC expected for external-only custody')}});
+ assert.equal(noCoverage.status,'no-observed-acquisition-coverage');assert.equal(noCoverage.rpcObservationMade,false);assert.equal(noCoverage.illustrativeWalletCeiling,0);assert.equal(noCoverage.transactionsSent,0);
+
  await assert.rejects(reviewAlignedCandidateFunding({...reviewInput,asOf:401001}),/Stale/);
  await assert.rejects(reviewAlignedCandidateFunding({...reviewInput,reviewedAcquisitionSignatures:['unreviewed']}),/Unreviewed/);
  await assert.rejects(reviewAlignedCandidateFunding({...reviewInput,deliveryScope:{...deliveryScope,mint:TESTNET.dbc}}),/scope mismatch/);

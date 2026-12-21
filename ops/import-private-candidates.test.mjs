@@ -1,0 +1,30 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,writeFileSync,chmodSync,symlinkSync,linkSync,unlinkSync,existsSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+const cli=new URL('./import-private-candidates.mjs',import.meta.url);
+const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json';
+const wallet='1'.repeat(31)+'2';
+const bytes=Buffer.from(header+'\n'+['1',wallet,'new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo','1','realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21','1','candidate only; onchain payout eligibility, optout and delivery checks pending','[]'].map(x=>'"'+x+'"').join(',')+'\n');
+const digest=createHash('sha256').update(bytes).digest('hex');
+test('private transfer CLI checks manifest and durable replay, rejects public paths, links, conflicts and unsafe scope',t=>{
+ const root=mkdtempSync(join(tmpdir(),'herd-transfer-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const csv=join(root,'checkpoint.csv'),db=join(root,'candidate.sqlite'),link=join(root,'linked.csv');
+ writeFileSync(csv,bytes,{mode:0o600});symlinkSync(csv,link);
+ const run=({file=csv,hash=digest,revision='1',campaign='fixture',init=false,extra=[]}={})=>spawnSync(process.execPath,[cli.pathname,'--db',db,'--csv',file,'--campaign',campaign,'--revision',revision,'--sha256',hash,...(init?['--initialize']:[]),...extra],{encoding:'utf8'});
+ function rejected(o){const r=run(o);assert.equal(r.status,1);assert.equal(r.stdout,'');assert(!r.stderr.includes(wallet));assert(!r.stderr.includes(root))}
+ rejected({init:true,hash:'0'.repeat(64)});assert(!existsSync(db));
+ rejected({init:true,file:link});assert(!existsSync(db));
+ const hard=join(root,'hard.csv');linkSync(csv,hard);rejected({init:true});assert(!existsSync(db));unlinkSync(hard);
+ chmodSync(csv,0o644);rejected({init:true});assert(!existsSync(db));chmodSync(csv,0o600);
+ rejected({init:true,extra:['--network','mainnet']});
+ const first=run({init:true});assert.equal(first.status,0,first.stderr);const info=JSON.parse(first.stdout);
+ assert.equal(info.candidates,1);assert.equal(info.revision,1);assert.equal(info.digest,digest);assert.equal(info.eligibleRecipients,0);assert.equal(info.transactionsSent,0);assert.equal(info.remoteImported,false);assert(!first.stdout.includes(wallet));
+ rejected({init:true});rejected({campaign:'other'});rejected({hash:'0'.repeat(64),revision:'2'});
+ const second=run();assert.equal(second.status,0);assert.equal(JSON.parse(second.stdout).inserted,0);
+ assert.equal(JSON.parse(run({revision:'2'}).stdout).revision,2);
+ rejected({revision:'1'});assert.equal(JSON.parse(run({revision:'2'}).stdout).inserted,0);
+});

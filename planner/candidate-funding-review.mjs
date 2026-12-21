@@ -74,7 +74,7 @@ function compareQueue({inventoryPath,inventoryScope,deliveryPath,deliveryScope},
  check(count===before.pendingCandidates&&JSON.stringify(before)===JSON.stringify(after)&&d.revision===end.revision,'Candidate or delivery review changed');
  const {observedDeliveryWallets,...facts}=review;
  const maxByTokens=amount(review.remainingObservedAcquiredRaw)/tokenPerWallet;
- return {...facts,candidateRevision:before.revision,candidateDigest:before.digest,importedCandidates:before.candidates,locallyExcludedCandidates:before.excluded,alreadyObservedDeliveredCandidates:excluded,remainingResearchCandidates:count-excluded,missingDeliveryExclusions:missing,deliveryIndexRevision:d.revision,
+ return {...facts,candidateRevision:before.revision,candidateDigest:before.digest,candidateExclusionRevision:before.exclusionRevision,importedCandidates:before.candidates,locallyExcludedCandidates:before.excluded,alreadyObservedDeliveredCandidates:excluded,remainingResearchCandidates:count-excluded,missingDeliveryExclusions:missing,deliveryIndexRevision:d.revision,
   // This is only a historical/accounting upper bound, not a batch to send.
   observationTokenCeiling:missing||d.repeatDeliveryCount||review.observedRepeatDeliveries?0:Number(min(min(maxByTokens,BigInt(count-excluded)),BigInt(MAX_RECIPIENTS))),observedDeliveryIndexRepeats:d.repeatDeliveryCount,...safety};
 }
@@ -94,7 +94,7 @@ export async function reviewAlignedCandidateFunding(input){
  check(end.mixed.checksum===mixed.checksum&&end.holder.checksum===holder.checksum,'Aligned acquisition history advanced during review');
  // Candidate/receipt snapshots may change while the async journal reads run.
  const final=compareQueue(input,reviewed);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
- return {...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf};
+ return {...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum};
 }
 
 // Exact historical operator export; opt-in local receipt exclusion import.
