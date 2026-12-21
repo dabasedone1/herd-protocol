@@ -42,7 +42,10 @@ test('40,497 synthetic wallet read model; 64 concurrent authenticated lookups, u
  try{
   initializeGenerationStore(path,scope);
   const rows=Array.from({length:40497},(_,n)=>({...wallet(n),secret:'private fixture'}));
-  const result=publishGeneration(path,scope,gen(base,rows));assert.equal(result.walletCount,40497);readers=indexedGenerationReaders(path,scope);
+  const result=publishGeneration(path,scope,gen(base,rows));assert.equal(result.walletCount,40497);
+  const {auditIndexedGeneration}=await import('./audit-indexed-generation.mjs');
+  assert.equal(auditIndexedGeneration(path,scope,{...scope,...result,updatedAt:base.updatedAt,sourceCheckpoint}).walletCount,40497);
+  readers=indexedGenerationReaders(path,scope);
   server=createPublicFeed({token,mint,pool,...readers});await new Promise(r=>server.listen(0,'127.0.0.1',r));
   const root='http://127.0.0.1:'+server.address().port;const headers={authorization:'Bearer '+token};
   const req=(n)=>fetch(root+'/public/v1/wallet?address='+address(n),{headers});
@@ -57,4 +60,29 @@ test('indexed feed cannot start on devnet or without a configured private databa
  const {startIndexedFeed}=await import('./start-indexed-feed.mjs');
  assert.throws(()=>startIndexedFeed({env:{HERD_NETWORK:'devnet'}}),/requires mainnet-beta/);
  assert.throws(()=>startIndexedFeed({env:{HERD_NETWORK:'mainnet-beta'}}),/database path required/);
+});
+test('independent checkpoint audit rejects restored or modified generations, including recomputed row digests',async()=>{
+ const {auditIndexedGeneration}=await import('./audit-indexed-generation.mjs');
+ const {createHash}=await import('node:crypto');
+ const {copyFileSync}=await import('node:fs');
+ const dir=mkdtempSync(join(tmpdir(),'herd-gen-audit-'));const path=join(dir,'index.sqlite'),backup=join(dir,'backup.sqlite');
+ try{
+  initializeGenerationStore(path,scope);
+  const first=publishGeneration(path,scope,gen());
+  const expected={...scope,...first,updatedAt:base.updatedAt,sourceCheckpoint};
+  assert.equal(auditIndexedGeneration(path,scope,expected).walletCount,2);
+  assert.throws(()=>auditIndexedGeneration(path,scope,null),/Independent checkpoint/);
+  copyFileSync(path,backup);
+  const next={...base,slot:124,updatedAt:now+1};
+  const second=publishGeneration(path,scope,gen(next,[wallet(3,next)]));
+  const latest={...scope,...second,updatedAt:next.updatedAt,sourceCheckpoint};
+  assert.equal(auditIndexedGeneration(path,scope,latest).walletCount,1);
+  assert.throws(()=>auditIndexedGeneration(backup,scope,latest),/checkpoint mismatch/);
+  const db=new DatabaseSync(path);
+  const record=db.prepare('SELECT body FROM wallet').get();
+  const changed=JSON.parse(record.body);changed.records.balance='999';
+  const body=JSON.stringify(changed);
+  db.prepare('UPDATE wallet SET body=?,body_digest=?').run(body,createHash('sha256').update(body).digest('hex'));db.close();
+  assert.throws(()=>auditIndexedGeneration(path,scope,latest),/Generation content mismatch/);
+ }finally{rmSync(dir,{recursive:true,force:true})}
 });
