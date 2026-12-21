@@ -1,6 +1,7 @@
 // Network access, signing and sending. The only file that talks to Solana or Turnkey.
 import {Connection,Keypair,PublicKey,Transaction,ComputeBudgetProgram} from '@solana/web3.js';
 import bs58 from 'bs58';
+import {assertMainnetLiveClosed} from './release-guard.mjs';
 import {readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {resolve} from 'node:path';
@@ -36,6 +37,7 @@ export function readKeypair(path){
 // The execution wallet signs every engine transaction. Either a local key file,
 // or Turnkey (the key stays inside Turnkey; the engine only asks it to sign).
 export async function makeSigner(s){
+ assertMainnetLiveClosed(s,true);
  if(s.signer==='file'){
   const kp=readKeypair(s.executionKeypair);
   check(kp.publicKey.toBase58()===s.execution,`Execution key file is for ${kp.publicKey.toBase58()}, expected ${s.execution}`);
@@ -109,6 +111,7 @@ export class Chain{
  // Signs, writes the journal entry (through onSigned) BEFORE sending, then sends
  // and waits. Returns 'confirmed', 'failed' or 'expired'. Never re-signs.
  async execute(tx,signer,label,onSigned){
+  assertMainnetLiveClosed(this.s,true);
   const {blockhash,lastValidBlockHeight}=(await this.rpc('getLatestBlockhash',[{commitment:'confirmed'}])).value;
   tx.recentBlockhash=blockhash;tx.signatures=[];tx.feePayer=signer.publicKey;
   const signed=await signer.sign(tx);
@@ -119,7 +122,7 @@ export class Chain{
   try{await this.rpc('sendTransaction',[wire,{encoding:'base64',skipPreflight:false,preflightCommitment:'confirmed',maxRetries:0}])}
   catch(e){
    // A preflight rejection means it was not sent. Anything else is unknown, so we wait.
-   if(/simulation failed|preflight/i.test(e.message)){return {signature,status:'failed',error:e.message}}
+   // Even a reported preflight rejection does not prove a previous attempt never landed.
   }
   return {signature,...await this.outcome(signature,lastValidBlockHeight,wire)};
  }
@@ -127,13 +130,13 @@ export class Chain{
  async outcome(signature,lastValidBlockHeight,wire=null){
   for(;;){
    const st=(await this.rpc('getSignatureStatuses',[[signature],{searchTransactionHistory:true}])).value[0];
-   if(st?.err)return {status:'failed',error:JSON.stringify(st.err)};
-   if(st&&(st.confirmationStatus==='confirmed'||st.confirmationStatus==='finalized'))return {status:'confirmed'};
+   if(st?.confirmationStatus==='finalized'&&st.err)return {status:'failed',error:JSON.stringify(st.err)};
+   if(st?.confirmationStatus==='finalized')return {status:'confirmed'};
    if(!st){
     const height=await this.rpc('getBlockHeight',[{commitment:'confirmed'}]);
     if(height>lastValidBlockHeight+5){
      const again=(await this.rpc('getSignatureStatuses',[[signature],{searchTransactionHistory:true}])).value[0];
-     if(!again)return {status:'expired'};
+     if(!again)return {status:'unknown',error:'Receipt not found after blockhash expiry; independent reconciliation required'};
      continue;
     }
     if(wire)await this.rpc('sendTransaction',[wire,{encoding:'base64',skipPreflight:true,maxRetries:0}]).catch(()=>{});
@@ -145,7 +148,7 @@ export class Chain{
  // What a confirmed transaction actually did to one wallet.
  async effects(signature,wallet,mint){
   let t=null;
-  for(let i=0;i<15&&!t;i++){t=await this.rpc('getTransaction',[signature,{encoding:'jsonParsed',commitment:'confirmed',maxSupportedTransactionVersion:0}]);if(!t)await sleep(2000)}
+  for(let i=0;i<15&&!t;i++){t=await this.rpc('getTransaction',[signature,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);if(!t)await sleep(2000)}
   check(t&&!t.meta.err,`Transaction ${signature} not found or failed`);
   const keys=t.transaction.message.accountKeys.map(k=>typeof k==='string'?k:k.pubkey);
   const i=keys.indexOf(String(wallet));
@@ -155,3 +158,4 @@ export class Chain{
   return {fee,solDelta:sol,tokenDelta:mint?sum(t.meta.postTokenBalances)-sum(t.meta.preTokenBalances):0n,slot:t.slot};
  }
 }
+
