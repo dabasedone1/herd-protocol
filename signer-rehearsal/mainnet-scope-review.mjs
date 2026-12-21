@@ -1,5 +1,8 @@
 // Public configuration and finalized account validation only. No fund movement,
 // transaction draft, approval, policy installation, or production enablement.
+import {createHash} from 'node:crypto';
+import {combineScopeEvidence} from './combined-scope-evidence.mjs';
+import {corroboratePrelaunchScope} from './finalized-scope-witness.mjs';
 import {Connection,PublicKey} from '@solana/web3.js';
 import {DynamicBondingCurveClient,DYNAMIC_BONDING_CURVE_PROGRAM_ID,deriveDbcPoolAddress,deriveDbcTokenVaultAddress,PROTOCOL_FEE_PERCENT} from '@meteora-ag/dynamic-bonding-curve-sdk';
 import {SCOPE,GENESIS} from './claim-route-scope.mjs';
@@ -39,7 +42,7 @@ export async function inspectPublicScope(conn,scope){
  check(nat(r.context?.slot)&&ca?.owner.equals(DYNAMIC_BONDING_CURVE_PROGRAM_ID)&&pa?.owner.equals(DYNAMIC_BONDING_CURVE_PROGRAM_ID)&&String(ma?.owner)===TOKEN&&!ca.executable&&!pa.executable&&!ma.executable&&ma.data.length===82,'invalid finalized account owners');
  const sdk=new DynamicBondingCurveClient(conn,'finalized');
  const config=sdk.program.coder.accounts.decode('poolConfig',ca.data),pool=sdk.program.coder.accounts.decode('virtualPool',pa.data);
- return {...reviewScopeConfig(s,{config,pool,mintSupply:String(ma.data.readBigUInt64LE(36)),mintDecimals:ma.data[44],mintInitialized:ma.data[45]===1}),network:s.network,finalizedSlot:r.context.slot,mainnetGenesisVerified:s.network==='mainnet-beta',independentProviderVerified:false,migratedPositionAuthorityVerified:false,launchPriceAndInitialPurchaseVerified:false};
+ return {...reviewScopeConfig(s,{config,pool,mintSupply:String(ma.data.readBigUInt64LE(36)),mintDecimals:ma.data[44],mintInitialized:ma.data[45]===1}),network:s.network,accountDigests:Object.fromEntries([['config',ca],['pool',pa],['mint',ma]].map(([key,account])=>[key,createHash('sha256').update(account.data).digest('hex')])),finalizedSlot:r.context.slot,mainnetGenesisVerified:s.network==='mainnet-beta',independentProviderVerified:false,migratedPositionAuthorityVerified:false,launchPriceAndInitialPurchaseVerified:false};
 }
 const fields=['HERD_MAINNET_MINT','HERD_MAINNET_DBC_CONFIG','HERD_MAINNET_DBC_POOL'];
 export async function runMainnetScopeGate(env=process.env,{makeConnection=(url)=>new Connection(url,{commitment:'finalized',disableRetryOnRateLimit:true})}={}){
@@ -51,7 +54,8 @@ export async function runMainnetScopeGate(env=process.env,{makeConnection=(url)=
   const scope=validatePublicScope({network:'mainnet-beta',execution:env.HERD_EXECUTION_WALLET,treasury:env.HERD_TREASURY_WALLET,mint:env.HERD_MAINNET_MINT,config:env.HERD_MAINNET_DBC_CONFIG,dbcPool:env.HERD_MAINNET_DBC_POOL});
   // One public endpoint for read-only scope checks; no signer API access.
   const report=await inspectPublicScope(makeConnection('https://api.mainnet-beta.solana.com'),scope);
-  return {...base,...report,component:base.component,blockers:['independent_provider_required','initial_launch_receipt_review_required','migrated_position_review_required','production_policy_review_required','production_execution_disabled']};
+  const witness=await combineScopeEvidence({report,scope,env,corroborate:corroboratePrelaunchScope});
+  return {...base,...report,witness,component:base.component,blockers:['independent_provider_required','initial_launch_receipt_review_required','migrated_position_review_required','production_policy_review_required','production_execution_disabled']};
  }catch{return {...base,status:'mainnet-scope-verification-blocked'}}
 }
 export async function reviewDevnetScopeGate(){
