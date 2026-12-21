@@ -5,7 +5,10 @@ import {readFile,lstat} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {TESTNET} from '../analytics.mjs';
 import {replayRuntimeIncident} from './validate-runtime-incident.mjs';
+import {FIXED_CUSTODY_SIGNATURE} from './fixed-custody-proof.mjs';
+import {checkPinnedSiteReceipts} from './pinned-site-receipts.mjs';
 export const RECOVERY_INCIDENTS=Object.freeze({
+ firstCustody:FIXED_CUSTODY_SIGNATURE,
  custody:'2KDzpfJed2dKXZAaCy55GU6tBdjqiQXpkbWaRYDNnsbXMAXmoXoMnDvahKjN3F7XDktKvfC5rCA4pzwLziPi3WRh',
  config:'5waAonfax1Q9euMzMYGJy6NpeAy8fjQBa8cQHBF96zFcn3GRx2AdWKXbyN1UxnhCJQnQjyRqTRBQkcBpvJY6uJK3'
 });
@@ -34,7 +37,7 @@ export function inspectRecoveryReceiptShape(signature,t){
  const m=t.meta,msg=t.transaction.message,keys=msg?.accountKeys,ix=msg?.instructions;
  check(empty(m.preTokenBalances)&&empty(m.postTokenBalances)&&Array.isArray(ix)&&ix.length===1,'Unexpected token or outer instruction evidence');
  if(m.loadedAddresses!==undefined)check(empty(m.loadedAddresses?.writable)&&empty(m.loadedAddresses?.readonly),'Unexpected address lookup accounts');
- if(signature===RECOVERY_INCIDENTS.custody){
+ if(signature===RECOVERY_INCIDENTS.custody||signature===RECOVERY_INCIDENTS.firstCustody){
   check(t.transaction.signatures.length===1&&keysMatch(keys,[[EXECUTION,true,true],[TESTNET.treasury,false,true],[SYSTEM,false,false]]),'Changed custody keys or signers');
   const i=ix[0],p=i.parsed,info=p?.info;
   check(i.programId===SYSTEM&&p?.type==='transfer'&&info?.source===EXECUTION&&info?.destination===TESTNET.treasury&&exact(info.lamports)===1000n&&exact(m.fee)===5000n,'Changed custody transfer or fee');
@@ -58,6 +61,23 @@ export function inspectRecoveryReceiptShape(signature,t){
  check(events.every(x=>x.programId===DBC&&eq(x.accounts,[EVENT])&&b58(x.data)&&x.parsed===undefined),'Changed isolated config event shape');
  return {...base,signature,shape:'isolated-config-rent-compatible',observedTreasuryDeltaLamports:'0',observedExternalRentLamports:'3028200',observedExternalFeeLamports:'10000',observedTradingRevenueLamports:'0'};
 }
+// A blocked Site snapshot may still describe the previously verified fixed
+// receipt projection. Check that projection separately without granting a
+// current tick, classifying incidents, or ignoring unknown signatures.
+export function inspectBlockedSiteIncidentReport({network,mode,now,snapshot,tick}){
+ check(network==='devnet'&&mode==='read-only'&&nat(now)&&snapshot?.network==='devnet'&&snapshot.scope==='Known test receipts; unclassified activity excluded'&&snapshot.transactionsEnabled===false&&snapshot.transactions===15&&nat(snapshot.updatedAt)&&snapshot.updatedAt<=now,'Invalid blocked Site scope');
+ check(tick?.status==='blocked'&&tick.reason==='Stop: unresolved activity'&&tick.transactionsSent===0,'Invalid blocked Site tick');
+ const incidents=snapshot.unclassified;
+ check(Array.isArray(incidents)&&incidents.length>0&&incidents.length<=256&&new Set(incidents).size===incidents.length&&incidents.every(x=>typeof x==='string'&&/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(x)),'Invalid blocked Site incident identities');
+ const proof=checkPinnedSiteReceipts(snapshot);
+ // Check historical aggregate display values as well as the receipt pin.
+ const historicalTotals={volumeLamports:'1224126164',claimedLamports:'27828931',paidLamports:'14757766'};
+ check(Object.entries(historicalTotals).every(([k,v])=>snapshot[k]===v)&&snapshot.rewardAvailableLamports==='0','Changed historical Site totals');
+ const matched=incidents.filter(x=>EXPECTED.includes(x));
+ return {...base,...proof,status:'blocked-site-unclassified',siteUpdatedAt:snapshot.updatedAt,knownReceiptCount:15,historicalTotals,
+  unclassifiedCount:incidents.length,knownIncidentCount:matched.length,additionalIncidentCount:incidents.length-matched.length,
+  knownIncidentSetMatches:matched.length===EXPECTED.length&&matched.length===incidents.length,currentSiteReport:false};
+}
 export async function reviewRecoveryEvidence(bundles=[]){
  check(Array.isArray(bundles)&&bundles.length<=EXPECTED.length,'Invalid bounded incident set');
  const seen=new Set(),reports=[];
@@ -74,7 +94,7 @@ export async function reviewRecoveryEvidence(bundles=[]){
  return {...base,status:missing.length?'blocked-missing-incident-evidence':'observed-shapes-compatible-independent-review-required',missing,reportedIncidents:reports,externalCreditIsRevenue:false};
 }
 async function main(){
- const paths=process.argv.slice(2);check(paths.length<=2,'Specify at most two private incident files');
+ const paths=process.argv.slice(2);check(paths.length<=EXPECTED.length,'Specify at most three private incident files');
  const bundles=[];for(const p of paths){const s=await lstat(p);check(s.isFile()&&s.size<=16*1024*1024,'Bounded private file required');bundles.push(JSON.parse(await readFile(p,'utf8')))}
  console.log(JSON.stringify(await reviewRecoveryEvidence(bundles),null,2));
 }

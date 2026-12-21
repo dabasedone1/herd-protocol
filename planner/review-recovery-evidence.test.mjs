@@ -12,6 +12,7 @@ const custody=()=>({slot:100,blockTime:100,version:'legacy',transaction:{signatu
 const config=()=>({slot:535274882,blockTime:1797801584,version:'legacy',transaction:{signatures:[RECOVERY_INCIDENTS.config,'Qs6GfHxgDrVnddMEJovFvQquhHHwLaYzt2iUYdDNPLBzSQqSNqwBrg8kVWzqPYxmYikoFYgbpnvcRCFtCX81Mu2'],message:{accountKeys:accounts([PAYER,CONFIG,SYSTEM,EVENT,DBC,EXECUTION,TESTNET.treasury,TESTNET.quote],2,2),recentBlockhash:SYSTEM,instructions:[{programId:DBC,accounts:[CONFIG,EXECUTION,TESTNET.treasury,TESTNET.quote,PAYER,SYSTEM,EVENT,DBC],data:'oYxr8HMYPYF8ADMRtP3adjmSAEDs2DXQTbuUdSUZkbnABMeVLeyLJSwLiimgVUAWKCR5GYdiPCsUBitH3CtdMcRfspwt82y9D3CHhpLDNcogCLeP9bZq1Q7ESn7v6WUJJHJfKuTjSHBNoRXDCGeE4w6vUmdCTHpLomsoyW26SBynwfFkx5VvJfaW5abkTjAgrT4uaukeq6P26bxzUpt4RctNfCBhavz2GpJh59z4wrNQDHqigaCk9M1jD1ekbLggDo1cfWSTsVqTm6ybSQ3oxqDbSisjXMvpHWmjh2WJKJRDCuyZbJkxQ7'}]}},meta:{err:null,fee:10000,preBalances:[5000000,0,1,1,1,1,999999,1],postBalances:[1961800,3028200,1,1,1,1,999999,1],preTokenBalances:[],postTokenBalances:[],innerInstructions:[{index:0,instructions:[{programId:SYSTEM,parsed:{type:'createAccount',info:{source:PAYER,newAccount:CONFIG,owner:DBC,lamports:3028200,space:1048}}},{programId:DBC,accounts:[EVENT],data:'1'},{programId:DBC,accounts:[EVENT],data:'2'}]}]}});
 test('two externally described incident shapes reconcile native deltas without admitting revenue',()=>{
  const c=inspectRecoveryReceiptShape(RECOVERY_INCIDENTS.custody,custody()),s=inspectRecoveryReceiptShape(RECOVERY_INCIDENTS.config,config());
+ const first=custody();first.transaction.signatures=[RECOVERY_INCIDENTS.firstCustody];assert.equal(inspectRecoveryReceiptShape(RECOVERY_INCIDENTS.firstCustody,first).observedTreasuryDeltaLamports,'1000');
  assert.equal(c.observedTreasuryDeltaLamports,'1000');assert.equal(s.observedTreasuryDeltaLamports,'0');assert.equal(s.observedExternalRentLamports,'3028200');
  for(const r of [c,s]){assert.equal(r.observedTradingRevenueLamports,'0');assert.equal(r.spendableLamports,'0');assert.equal(r.classificationAuthorized,false);assert.equal(r.restartAuthorized,false)}
 });
@@ -34,8 +35,8 @@ async function capture(tx,{missing=false}={}){
  }});
 }
 test('missing evidence blocks; synthetic exact metadata cannot pass detached signature verification',async()=>{
- const missing=await reviewRecoveryEvidence();assert.equal(missing.status,'blocked-missing-incident-evidence');assert.equal(missing.missing.length,2);assert.equal(missing.restartAuthorized,false);
- for(const fn of [custody,config]){
+ const missing=await reviewRecoveryEvidence();assert.equal(missing.status,'blocked-missing-incident-evidence');assert.equal(missing.missing.length,3);assert.equal(missing.restartAuthorized,false);
+ for(const fn of [custody,()=>{const x=custody();x.transaction.signatures=[RECOVERY_INCIDENTS.firstCustody];return x},config]){
   const b=await capture(fn());await assert.rejects(reviewRecoveryEvidence([b]),/signed message not verified/);
   const absent=await capture(fn(),{missing:true});await assert.rejects(reviewRecoveryEvidence([absent]),/index or execution evidence incomplete/);
   const changed=structuredClone(b);changed.summary.signedMessageVerified=true;await assert.rejects(reviewRecoveryEvidence([changed]),/digest mismatch/);

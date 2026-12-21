@@ -93,12 +93,14 @@ blindly, share keys, or commit either private file.
 node planner/validate-runtime-incident.mjs --record \
   5waAonfax1Q9euMzMYGJy6NpeAy8fjQBa8cQHBF96zFcn3GRx2AdWKXbyN1UxnhCJQnQjyRqTRBQkcBpvJY6uJK3 \
   "$HOME/Desktop/herd-runtime-config-incident.json"
+# The current reviewer also requires the earlier custody receipt (see below).
 node planner/review-recovery-evidence.mjs \
+  "$HOME/Desktop/herd-runtime-first-custody.json" \
   "$HOME/Desktop/herd-runtime-incident.json" \
   "$HOME/Desktop/herd-runtime-config-incident.json"
 ```
 
-The new offline reviewer compares the two exact reported incident shapes,
+The offline reviewer compares the exact reported incident shapes,
 including the public outer instruction digest for the isolated config,
 account flags, external transfers, fee, rent and zero token changes. It
 requires replay-consistent reported treasury index and block
@@ -116,10 +118,66 @@ custody readiness or independent review. No classification/admission is added
 to the planner, no spending or restart authorized.
 
 `reviewDevnetRecoveryReadiness(input, privateIncidentBundles)` wraps the
-existing combined read-only report gate with a separate bounded two-incident
+existing combined read-only report gate with a separate bounded incident
 evidence requirement that survives sliding log windows. Four rounds and a
 fresh Site are necessary but not enough; even matched incident evidence
 returns independent incident and security review required. The normal
 combined report-only function remains available to show runtime recovery
 separately. Tests are synthetic except the existing optional historical
 export regression; no new actual raw receipt was fetched or verified.
+
+## Site refresh identifies all three outstanding receipts (Dec 21, 08:25 UTC+8)
+
+The Site was active, but both attached devnet schedules were disabled. A
+single explicitly read-only manual Site refresh was performed after the
+newly observed runtime recovery, then its persisted snapshot was read back.
+The Site refresh **worked as a read**, but intentionally returned a blocked
+dry-run (Stop: unresolved activity), 15 known receipts, transactions disabled
+and zero sends. The persisted snapshot now lists three unclassified
+signatures: the two above, plus the earlier custody receipt:
+
+```
+2F9Mae89dbUpRv95T3s7UMNXPcfmn5WhZTnKuRfpizj9ypxMfkBMT6vBJ1UHvhEfevv2JkSkrJsURj57mSG1ruwy
+```
+
+This is the historical first custody signature in the earlier development
+shape review; its actual raw receipt is not in the original 25-receipt
+export and has not been independently authenticated here. The manifest for
+offline incident review now includes all three exact reported identities.
+Capture the first with the same bounded read-only tool:
+
+```sh
+node planner/validate-runtime-incident.mjs --record \
+  2F9Mae89dbUpRv95T3s7UMNXPcfmn5WhZTnKuRfpizj9ypxMfkBMT6vBJ1UHvhEfevv2JkSkrJsURj57mSG1ruwy \
+  "$HOME/Desktop/herd-runtime-first-custody.json"
+```
+
+Keep all three private capture files out of GitHub. The existing exact
+transfer shape (1,000 lamports external credit, 5,000 lamports external
+fee, zero admitted revenue) is checked for each custody signature;
+signatures, block/index membership and raw receipt contents must still
+be supplied and validated independently for each capture. No new
+receipt allowlist was added to the planner or deployed worker.
+
+The unified recovery reviewer distinguishes a blocked Site with a valid
+historical fixed receipt projection from malformed/changed historical
+evidence. The actual blocked snapshot matched the existing normalized
+historical pin and aggregate totals (15 receipts, 1,224,126,164 volume
+lamports / 27,828,931 claimed / 14,757,766 paid); the three incident
+identities matched the review set. Any additional unclassified signature
+requires its own evidence and remains a blocker. Separately, the Railway
+query through approximately 08:27 showed SUCCESS and five distinct
+consecutive clean quarters from 07:15 through 08:15; no nonzero
+transaction-send reports. The difference between those successful Railway
+reports and the Site's blocked report is real, not a stale timestamp alone.
+The recovery gate remains blocked on Site unresolved activity, all three
+missing raw incident bundles and independent incident and security review.
+
+The manual refresh was not proof of automatic scheduling. No schedule,
+configuration, deployment or transaction was changed. Do not blindly
+repeat the blocked refresh, allowlist by identity alone or re-enable
+schedules to make this gate look healthy. The updated tests include the
+three incident identities, duplicate/additional unknown signatures, the
+historical receipt pin, and rejections of synthetic evidence without actual
+valid signatures. Fixture tests remain separate from the actual Site and
+Railway report observations.

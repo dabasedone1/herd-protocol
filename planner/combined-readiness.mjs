@@ -70,15 +70,24 @@ export function reviewCombinedDevnetReadiness({network,mode,now,scope,query,depl
 // they fall outside a later sliding log window. No path authorizes a restart.
 export async function reviewDevnetRecoveryReadiness(input,privateIncidentBundles=[]){
  const reports=reviewCombinedDevnetReadiness(input);
- let incidentEvidence;
+ let incidentEvidence,blockedSiteIncidentReport=null;
  try{
   const {reviewRecoveryEvidence}=await import('./review-recovery-evidence.mjs');
   incidentEvidence=await reviewRecoveryEvidence(privateIncidentBundles);
  }catch{
   incidentEvidence={status:'blocked-incompatible-incident-evidence',classificationAuthorized:false,restartAuthorized:false,transactionsSent:0};
  }
- const blockers=[...reports.blockers];
+ let blockers=[...reports.blockers];
+ if(input.tick?.status==='blocked'||(Array.isArray(input.snapshot?.unclassified)&&input.snapshot.unclassified.length>0)){
+  try{
+   const {inspectBlockedSiteIncidentReport}=await import('./review-recovery-evidence.mjs');
+   blockedSiteIncidentReport=inspectBlockedSiteIncidentReport(input);
+   blockers=blockers.filter(x=>x!=='fixed-site-evidence-invalid');
+   blockers.push('site-unresolved-activity');
+   if(blockedSiteIncidentReport.additionalIncidentCount>0)blockers.push('additional-site-incident-review-required');
+  }catch{blockers.push('blocked-site-evidence-invalid')}
+ }
  if(incidentEvidence.status!=='observed-shapes-compatible-independent-review-required')blockers.push(incidentEvidence.status);
  blockers.push('independent-incident-and-security-review-required');
- return {...reports,status:'blocked-recovery-review-required',reportConsistencyStatus:reports.status,blockers,incidentEvidence,restartAuthorized:false,launchAuthorized:false};
+ return {...reports,status:'blocked-recovery-review-required',reportConsistencyStatus:reports.status,blockers,incidentEvidence,blockedSiteIncidentReport,restartAuthorized:false,launchAuthorized:false};
 }
