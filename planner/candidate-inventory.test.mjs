@@ -61,6 +61,19 @@ test('cached SOL research remains candidate-only and rejects forged USD, stale a
  for(const primary of [{9:'0'},{10:'1'},{7:'verified profit'},{8:'15'},{13:'realized'},{19:'[]'},{14:'201'},{5:'111'}])assert.throws(()=>put([a],2,r=>edit(r,{},primary)),/evidence|research row/);
  const next=put([a],2,r=>edit(r));assert.equal(next.pendingCandidates,1);assert.equal(next.eligibleRecipients,0);assert.equal(next.transactionsSent,0);assert.equal(put([a],2,r=>edit(r)).inserted,0);
 });
+test('broad research accepts negative and unknown PnL without giving eligibility or fabricated score',t=>{
+ const {path,put}=setup(t),w=wallet(9999),source='https://www.solanatracker.io/leaderboard/pnl',platform='solana-general';
+ const e={source,platform,period_days:90,volume_usd_approx:20,provider_realized_pnl_usd_approx:-2,activity_as_reported:'42d',activity_hours_approx:1008,source_displayed_trade_count:'5',source_rank:'1',source_sort:'tokens',observed_date_Bali:'2026-12-21'};
+ const edit=(r,over={},p={})=>Object.assign(r,{2:'new candidate 2026-12-21; broad activity criteria',3:platform,4:'42d',5:1008,6:'within 90d',7:'provider-reported negative realized PnL; not independently audited',8:90,9:20,10:-2,11:platform,13:'tokens',15:source,17:'',19:JSON.stringify([{...e,...over}])},p);
+ for(const p of [{5:1},{6:'within 24h'},{7:'provider-reported positive realized PnL; not independently audited'},{17:5},{18:'eligible'},{10:1}])assert.throws(()=>put([w],1,r=>edit(r,{},p)));
+ const r=put([w],1,x=>edit(x));assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
+ const u={platform:'solana-general; venue not verified',period_days:undefined,selected_period_days:1,metric_window_verified:false,source_displayed_platform:'solana-general',source_displayed_volume:'$20',source_displayed_realized_pnl:'-$2',activity_as_reported:'1h',activity_hours_approx:1,coverage_caveat:'Freshly collected public leaderboard rows, selected filter attribution and metric window unverified; amounts not used as verified PnL/volume.'};
+ const row={3:u.platform,4:'1h',5:1,6:'within 24h at observation',7:'unknown; provider displayed amounts with unverified metric window; not independently audited',8:'',9:'',10:'',11:u.platform};
+ for(const p of [{9:20},{10:0},{8:1}])assert.throws(()=>put([w],2,x=>edit(x,u,{...row,...p})));
+ assert.throws(()=>put([w],2,x=>edit(x,{...u,metric_window_verified:true},row)));
+ assert.equal(put([w],2,x=>edit(x,u,row)).pendingCandidates,1);
+ assert.equal(readCandidateInventory(path,scope).eligibleRecipients,0);
+});
 test('atomic revision replay, privacy, stale page, refreshed rank, retired wallets, exclusions persist on reopen',t=>{
  const {path,put}=setup(t),[a,b,c]=[1,2,3].map(wallet);
  let x=put([a,b,c,TESTNET.treasury],1);assert.equal(x.pendingCandidates,3);assert.equal(x.excluded,1);assert.equal(statSync(path).mode&0o777,0o600);

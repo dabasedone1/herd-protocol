@@ -158,3 +158,11 @@ rent and account responses; it rejects concurrent stage modification and a
 wrong receipt before RPC. These are local read-only checks, not a hosted
 integration or an eligibility decision. A current independently reviewed
 exclusion checkpoint and complete finalized live history are still required.
+
+Broad activity criteria accept provider-labeled 90-day positive, zero or
+negative realized PnL research with matching activity and numeric evidence,
+or explicitly unverified venue/window research with blank profit/volume
+fields. The latter may retain provider-displayed text only as evidence.
+Missing broad ranking scores are stored as neutral zero; the saved rank
+controls the queue. Neither profitability nor venue nor an eligibility
+decision is inferred from these research records.
