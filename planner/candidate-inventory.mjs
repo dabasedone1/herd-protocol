@@ -1,0 +1,163 @@
+// Private research-candidate import. Never an eligibility, payment or signer store.
+import {DatabaseSync} from 'node:sqlite';
+import {createHash} from 'node:crypto';
+import {readFileSync,lstatSync,openSync,closeSync} from 'node:fs';
+import {dirname} from 'node:path';
+import {TESTNET} from '../analytics.mjs';
+import {SIGNER_SCOPE} from './fixed-receipt-reconcile.mjs';
+import {readDiscoveryRanking} from './discovery-index.mjs';
+import {readDeliveryExclusions} from './delivery-exclusion-index.mjs';
+import {observeDevnetWalletBalances} from './wallet-observation.mjs';
+import {planAirdrop} from '../airdrop-plan.mjs';
+
+const check=(x,m)=>{if(!x)throw Error(m)};
+const nat=x=>Number.isSafeInteger(x)&&x>=0;
+const hash=x=>createHash('sha256').update(x).digest('hex');
+const B58='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+export function canonicalWallet(x){
+ if(typeof x!=='string'||x.length<32||x.length>44)return false;
+ let n=0n;for(const c of x){const i=B58.indexOf(c);if(i<0)return false;n=n*58n+BigInt(i)}
+ let leading=0;while(x[leading]==='1')leading++;
+ const bytes=n===0n?0:Math.ceil(n.toString(2).length/8);
+ return leading+bytes===32;
+}
+const custody=[TESTNET.treasury,TESTNET.mint,TESTNET.dbc,TESTNET.damm,TESTNET.quote,...TESTNET.holders,SIGNER_SCOPE.address,SIGNER_SCOPE.treasury,SIGNER_SCOPE.mint,SIGNER_SCOPE.pool,
+ '11111111111111111111111111111111'];
+const fixedExcluded=[...new Set(custody)];
+const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json'.split(',');
+const candidateOnly='candidate only; onchain payout eligibility, optout and delivery checks pending';
+const MAX_BYTES=96*1024*1024,MAX_ROWS=100000,MAX_PERSISTED=200000;
+const source=x=>typeof x==='string'&&/^https:\/\/www\.solanatracker\.io\/leaderboard\/(pnl|axiom|fomo|pumpfun|gmgn|photon|terminal|bloom)$/.test(x);
+const numeric=x=>typeof x==='string'&&/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(x)&&Number.isFinite(Number(x));
+const positiveInt=x=>/^[1-9][0-9]*$/.test(x)&&nat(Number(x));
+const date=x=>/^\d{4}-\d{2}-\d{2}$/.test(x)&&Number.isFinite(Date.parse(x))&&new Date(Date.parse(x)).toISOString().slice(0,10)===x;
+const scopes=x=>{check(x?.network==='devnet'&&x.mode==='candidate-only'&&typeof x.campaign==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(x.campaign),'Devnet candidate-only scope required');return {network:x.network,mode:x.mode,campaign:x.campaign}};
+const safeText=x=>x.length>0&&x.length<=512&&!/[\x00-\x1f\x7f]/.test(x);
+// Strict RFC-style quotes, CRLF/LF, escaped quotes. Do not interpret formulas,
+// source URLs, addresses or embedded evidence as executable input.
+function* csvRows(text){
+ let row=[],field='',quoted=false,ended=false;
+ function add(){check(field.length<=32768&&row.length<header.length,'Invalid CSV field extent');row.push(field);field='';ended=false}
+ for(let i=0;i<text.length;i++){
+  const c=text[i];
+  if(quoted){if(c==='"'){if(text[i+1]==='"'){field+='"';i++}else{quoted=false;ended=true}}else field+=c;continue}
+  if(c===','||c==='\n'||c==='\r'){add();if(c!==','){if(c==='\r'){check(text[i+1]==='\n','Invalid CSV line ending');i++}yield row;row=[]}continue}
+  if(c==='"'){check(field===''&&!ended,'Unexpected CSV quote');quoted=true;continue}
+  check(!ended&&c!=='\0','Unexpected CSV characters');field+=c;
+ }
+ check(!quoted,'Unterminated CSV quote');if(row.length||field.length||ended){add();yield row}
+}
+export function parseCandidateInventory(bytes){
+ check(Buffer.isBuffer(bytes)&&bytes.length>0&&bytes.length<=MAX_BYTES,'Invalid candidate CSV size');
+ const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes),lines=csvRows(text),first=lines.next().value;
+ check(JSON.stringify(first)===JSON.stringify(header),'Unexpected research inventory schema');
+ const rows=[],wallets=new Set(),ranks=new Set();
+ for(const a of lines){
+  check(a.length===header.length&&rows.length<MAX_ROWS,'Invalid candidate row count');
+  const [rank,w,cohort,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,asOf,score,status,evidence]=a;
+  check(positiveInt(rank)&&Number(rank)<=MAX_ROWS&&!ranks.has(Number(rank))&&canonicalWallet(w)&&!wallets.has(w),'Noncanonical wallet or duplicate wallet/rank');
+  check(['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&/^\d+[mhd]$/.test(activity)&&numeric(hours)&&Number(hours)<=2160&&['within 24h','within 7d','within 30d'].includes(priority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&numeric(volume)&&numeric(pnl)&&safeText(profitPlatform)&&positiveInt(sourceRank)&&['realized','win','roi','volume','trades','tokens'].includes(sort)&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
+  const extra=JSON.parse(evidence);
+  check(Array.isArray(extra)&&extra.length<=100&&extra.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&source(x.source)&&date(x.observed_date_Bali)),'Invalid candidate supplemental evidence');
+  rows.push({wallet:w,rank:Number(rank),score:Number(score),source:url,observedDate:asOf,activityHours:Number(hours),rowDigest:hash(JSON.stringify(a))});
+  ranks.add(Number(rank));wallets.add(w);
+ }
+ check(rows.length>0&&Math.max(...ranks)===rows.length,'Ranks must form a complete contiguous checkpoint');
+ return {digest:hash(bytes),rows};
+}
+function privateParent(path){const s=lstatSync(dirname(path));check(s.isDirectory()&&(s.mode&0o077)===0,'Private candidate database directory required')}
+function open(path){
+ privateParent(path);const s=lstatSync(path);check(s.isFile()&&(s.mode&0o077)===0,'Private candidate database required');
+ const db=new DatabaseSync(path);db.exec('PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000');return db;
+}
+function tx(db,write,fn){db.exec(write?'BEGIN IMMEDIATE':'BEGIN');try{const r=fn();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
+function use(path,input,fn){const s=scopes(input),db=open(path);try{const row=db.prepare('SELECT * FROM metadata').get();check(row?.version===1&&row.scope_hash===hash(JSON.stringify(s)),'Candidate scope mismatch');return fn(db,row)}finally{db.close()}}
+export function initializeCandidateInventory(path,input){
+ const s=scopes(input);privateParent(path);closeSync(openSync(path,'wx',0o600));const db=open(path);
+ try{tx(db,true,()=>{
+  db.exec(`CREATE TABLE metadata(version INTEGER NOT NULL, scope_hash TEXT NOT NULL, revision INTEGER, exclusion_revision INTEGER NOT NULL);
+    CREATE TABLE imports(revision INTEGER PRIMARY KEY,digest TEXT NOT NULL, count INTEGER NOT NULL,latest_date TEXT NOT NULL);
+    CREATE TABLE candidates(wallet TEXT PRIMARY KEY, revision INTEGER NOT NULL REFERENCES imports(revision),rank INTEGER NOT NULL,score REAL NOT NULL,source TEXT NOT NULL,observed_date TEXT NOT NULL,activity_hours REAL NOT NULL,row_digest TEXT NOT NULL);
+    CREATE UNIQUE INDEX candidate_generation_rank ON candidates(revision,rank);
+    CREATE TABLE exclusions(wallet TEXT PRIMARY KEY,reason TEXT NOT NULL);`);
+  db.prepare('INSERT INTO metadata VALUES(1,?,NULL,0)').run(hash(JSON.stringify(s)));
+  const add=db.prepare('INSERT INTO exclusions VALUES(?,?)');for(const w of fixedExcluded){check(canonicalWallet(w),'Invalid fixed custody key');add.run(w,'custody')}
+ })}finally{db.close()}
+}
+const counts=(db,meta)=>{
+ const live=db.prepare('SELECT COUNT(*) AS n FROM candidates WHERE revision=?').get(meta.revision).n;
+ const imported=meta.revision===null?null:db.prepare('SELECT * FROM imports WHERE revision=?').get(meta.revision);
+ check(meta.revision===null?live===0:imported?.count===live,'Candidate revision count mismatch');
+ const excluded=db.prepare('SELECT COUNT(*) AS n FROM candidates c JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=?').get(meta.revision).n;
+ return {network:'devnet',mode:'candidate-only',revision:meta.revision,digest:imported?.digest??null,exclusionRevision:meta.exclusion_revision,candidates:live,excluded,pendingCandidates:live-excluded,eligibleRecipients:0,transactionsSent:0};
+};
+export function readCandidateInventory(path,input){return use(path,input,(db,m)=>tx(db,false,()=>counts(db,db.prepare('SELECT * FROM metadata').get())))}
+export function importCandidateInventory(path,input,{csvPath,revision}){
+ check(nat(revision)&&revision>0,'Explicit saved inventory revision required');const f=lstatSync(csvPath);check(f.isFile()&&f.size>0&&f.size<=MAX_BYTES,'Bounded regular CSV required');
+ const {digest,rows}=parseCandidateInventory(readFileSync(csvPath)),latestDate=rows.reduce((d,r)=>r.observedDate>d?r.observedDate:d,'');
+ return use(path,input,(db,m)=>tx(db,true,()=>{
+  const current=db.prepare('SELECT * FROM metadata').get();
+  if(current.revision===revision){const r=counts(db,current);check(r.digest===digest,'Conflicting candidate revision replay');return {...r,status:'unchanged-candidate-inventory',inserted:0}}
+  check(current.revision===null||revision>current.revision,'Candidate revision regressed');
+  if(current.revision!==null)check(latestDate>=db.prepare('SELECT latest_date FROM imports WHERE revision=?').get(current.revision).latest_date,'Candidate observation date regressed');
+  db.prepare('INSERT INTO imports VALUES(?,?,?,?)').run(revision,digest,rows.length,latestDate);
+  const add=db.prepare('INSERT INTO candidates VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(wallet) DO UPDATE SET revision=excluded.revision,rank=excluded.rank,score=excluded.score,source=excluded.source,observed_date=excluded.observed_date,activity_hours=excluded.activity_hours,row_digest=excluded.row_digest');
+  for(const r of rows)add.run(r.wallet,revision,r.rank,r.score,r.source,r.observedDate,r.activityHours,r.rowDigest);
+  check(db.prepare('SELECT COUNT(*) AS n FROM candidates').get().n<=MAX_PERSISTED,'Candidate history capacity exceeded');
+  db.prepare('UPDATE metadata SET revision=?').run(revision);
+  return {...counts(db,{...current,revision}),status:'imported-candidates-only',inserted:rows.length};
+ }));
+}
+export function appendCandidateExclusions(path,input,entries){
+ check(Array.isArray(entries)&&entries.length<=MAX_ROWS&&entries.every(e=>canonicalWallet(e.wallet)&&['custody','optout','blocked','reserved'].includes(e.reason))&&new Set(entries.map(e=>e.wallet)).size===entries.length,'Invalid candidate exclusion list');
+ return use(path,input,(db,m)=>tx(db,true,()=>{
+  const add=db.prepare('INSERT OR IGNORE INTO exclusions VALUES(?,?)');let added=0;for(const e of entries)added+=Number(add.run(e.wallet,e.reason).changes);
+  if(added)db.prepare('UPDATE metadata SET exclusion_revision=exclusion_revision+1').run();
+  check(db.prepare('SELECT COUNT(*) AS n FROM exclusions').get().n<=MAX_PERSISTED,'Candidate exclusion history bound');
+  return {...counts(db,db.prepare('SELECT * FROM metadata').get()),added};
+ }));
+}
+export function readCandidatePage(path,input,{limit=100,afterRank=0,revision,exclusionRevision}={}){
+ check(nat(afterRank)&&nat(limit)&&limit>=1&&limit<=5000,'Invalid candidate page');
+ return use(path,input,(db,m)=>tx(db,false,()=>{
+  m=db.prepare('SELECT * FROM metadata').get();const status=counts(db,m);check(m.revision!==null&&(revision===undefined||revision===m.revision)&&(exclusionRevision===undefined||exclusionRevision===m.exclusion_revision)&&(!afterRank||revision!==undefined&&exclusionRevision!==undefined),'Stale candidate page generation');
+  const rows=db.prepare('SELECT c.wallet,c.rank,c.score,c.observed_date FROM candidates c LEFT JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=? AND c.rank>? AND e.wallet IS NULL ORDER BY c.rank LIMIT ?').all(m.revision,afterRank,limit+1);
+  return {...status,rows:rows.slice(0,limit),nextRank:rows.length>limit?rows[limit-1].rank:null};
+ }));
+}
+// Research ranking is only a tie/order hint; independently indexed finalized
+// devnet trades and delivery exclusions must exist first.
+function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,excludedWallets,limit},mode){
+ check(discoveryScope?.network==='devnet'&&discoveryScope.mode===mode&&deliveryScope?.network==='devnet'&&deliveryScope.mode===mode&&Array.isArray(excludedWallets)&&excludedWallets.length<=MAX_PERSISTED&&excludedWallets.every(canonicalWallet)&&nat(limit)&&limit>0&&limit<=5000,'Invalid candidate observation sources');
+ if(mode==='read-only')check(deliveryScope.mint===TESTNET.mint&&deliveryScope.treasury===TESTNET.treasury,'Wrong devnet delivery scope');
+ const d=readDeliveryExclusions(deliveryPath,deliveryScope),r=readDiscoveryRanking(discoveryPath,discoveryScope,{asOf,excludedWallets:[...new Set([...excludedWallets,...d.excludedWallets,...fixedExcluded])]});
+ const eligibleObservation=new Set(r.queue.map(x=>x.wallet));
+ const c=use(path,input,(db,m)=>tx(db,false,()=>{
+  m=db.prepare('SELECT * FROM metadata').get();const status=counts(db,m);check(m.revision!==null,'Missing candidate import');
+  const rows=db.prepare('SELECT c.wallet FROM candidates c LEFT JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=? AND e.wallet IS NULL ORDER BY c.rank').all(m.revision);
+  return {...status,matched:rows.filter(x=>eligibleObservation.has(x.wallet)).map(x=>x.wallet).slice(0,limit)}
+ }));
+ return {inventory:c,discovery:r,delivery:d};
+}
+const selectionStamp=x=>JSON.stringify([x.inventory.revision,x.inventory.exclusionRevision,x.inventory.digest,x.inventory.matched,x.discovery.checkpoints,x.delivery.revision]);
+// No candidate becomes eligible from a CSV or from these incomplete on-chain
+// observations. Screening/opt-out completeness and review remain mandatory.
+export async function observeImportedCandidates(path,input,opts){
+ const start=select(path,input,opts,'read-only'),{asOf,minimumBalanceLamports,call,clock=Date.now}=opts;
+ check(start.discovery.checkpoints.length>0&&start.discovery.checkpoints.every(x=>nat(x.observed_at)&&x.observed_at<=asOf&&asOf-x.observed_at<=300000),'Stale finalized discovery checkpoint');
+ const out=await observeDevnetWalletBalances({network:'devnet',mode:'read-only',asOf,priorWatermark:Math.max(...start.discovery.checkpoints.map(x=>x.watermark)),wallets:start.inventory.matched,minimumBalanceLamports,call,clock});
+ check(selectionStamp(start)===selectionStamp(select(path,input,opts,'read-only')),'Candidate, discovery or delivery state changed during observation');
+ return {...out,importedCandidates:start.inventory.candidates,matchedForObservation:start.inventory.matched.length,deliveryHistoryComplete:false,eligibleRecipients:0,transactionsSent:0};
+}
+// Synthetic budget connection only. Read observed delivery exclusions and
+// finalized trade fixtures; never mark a candidate sent or grant custody.
+export async function previewImportedCandidateFixtures(path,input,opts){
+ const start=select(path,input,opts,'fixture-only');
+ check(opts.screening instanceof Map&&typeof opts.minBalanceLamports==='bigint'&&opts.minBalanceLamports>=0n,'Fixture-only clearance required');
+ const pending=start.inventory.matched.filter(w=>{
+  const s=opts.screening.get(w);return s?.screening==='clear'&&s.alreadyHolds===false&&nat(s.observedAt)&&s.observedAt<=opts.asOf&&opts.asOf-s.observedAt<=300000&&typeof s.balanceLamports==='bigint'&&s.balanceLamports>=opts.minBalanceLamports
+ });
+ const plan=await planAirdrop({pending,decimals:6,availableRaw:opts.availableRaw,walletLamports:opts.walletLamports,estimateReserve:opts.estimateReserve,quoteExactOut:opts.quoteExactOut});
+ check(selectionStamp(start)===selectionStamp(select(path,input,opts,'fixture-only')),'Candidate state changed during fixture planning');
+ return {...plan,network:'devnet',mode:'fixture-only',previewOnly:true,eligibleRecipients:0,transactionsSent:0};
+}

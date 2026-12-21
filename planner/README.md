@@ -21,3 +21,5 @@ See [runtime incident capture](RUNTIME-INCIDENT.md) for the development-only dur
 See the [unified deployment, runtime and pinned Site review](ALIGNED-OBSERVATIONS.md#unified-deployment--full-log--pinned-site-report-review) for the current read-only readiness gate, which binds the fixed historical receipt projection to the previously reviewed operator evidence without authorizing launch or spending.
 
 The [runtime recovery evidence review](RUNTIME-INCIDENT.md#subsequent-observed-service-recovery-and-independent-evidence-requirement) separates restored container/read-only report health from review of the three receipts reported unclassified by the Site.
+
+Private prelaunch candidate import: see [CANDIDATE-INVENTORY.md](CANDIDATE-INVENTORY.md).
