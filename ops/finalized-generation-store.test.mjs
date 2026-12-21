@@ -45,7 +45,13 @@ test('40,497 synthetic wallet read model; 64 concurrent authenticated lookups, u
   const result=publishGeneration(path,scope,gen(base,rows));assert.equal(result.walletCount,40497);
   const {auditIndexedGeneration}=await import('./audit-indexed-generation.mjs');
   assert.equal(auditIndexedGeneration(path,scope,{...scope,...result,updatedAt:base.updatedAt,sourceCheckpoint}).walletCount,40497);
-  readers=indexedGenerationReaders(path,scope);
+  const {witnessBoundReaders,checkpointMessage}=await import('./witness-bound-feed.mjs');
+  const {generateKeyPairSync,sign}=await import('node:crypto');
+  const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+  readers=witnessBoundReaders(path,scope,{publicKeyPem:publicKey.export({type:'spki',format:'pem'}),readCheckpoint:({nonce})=>{
+   const t=Date.now(),c={...scope,...result,updatedAt:base.updatedAt,sourceCheckpoint,nonce,issuedAt:t,expiresAt:t+15000};
+   return {...c,signature:sign(null,checkpointMessage(c),privateKey).toString('base64')};
+  }});
   server=createPublicFeed({token,mint,pool,...readers});await new Promise(r=>server.listen(0,'127.0.0.1',r));
   const root='http://127.0.0.1:'+server.address().port;const headers={authorization:'Bearer '+token};
   const req=(n)=>fetch(root+'/public/v1/wallet?address='+address(n),{headers});
@@ -85,4 +91,39 @@ test('independent checkpoint audit rejects restored or modified generations, inc
   db.prepare('UPDATE wallet SET body=?,body_digest=?').run(body,createHash('sha256').update(body).digest('hex'));db.close();
   assert.throws(()=>auditIndexedGeneration(path,scope,latest),/Generation content mismatch/);
  }finally{rmSync(dir,{recursive:true,force:true})}
+});
+test('production feed fails closed without independent witness; signed nonce prevents replay and cached audited rows detect tampering',async()=>{
+ const {witnessBoundReaders,checkpointMessage}=await import('./witness-bound-feed.mjs');
+ const {startIndexedFeed}=await import('./start-indexed-feed.mjs');
+ const {generateKeyPairSync,sign,createHash}=await import('node:crypto');
+ const {publicKey,privateKey}=generateKeyPairSync('ed25519');const publicKeyPem=publicKey.export({type:'spki',format:'pem'});
+ const dir=mkdtempSync(join(tmpdir(),'herd-witness-'));const path=join(dir,'index.sqlite');let readers;
+ try{
+  initializeGenerationStore(path,scope);
+  const published=publishGeneration(path,scope,gen());
+  const expected={...scope,...published,updatedAt:base.updatedAt,sourceCheckpoint};
+  let mode='valid',previous;
+  const witness=({nonce})=>{
+   if(mode==='replay')return previous;
+   if(mode==='down')throw Error('Witness unavailable');
+   const t=Date.now();
+   const c={...expected,nonce,issuedAt:t,expiresAt:t+15000};
+   if(mode==='stale'){c.issuedAt=t-40000;c.expiresAt=t-10000}
+   if(mode==='wrongScope')c.pool='4'.repeat(32);
+   const signed={...c,signature:sign(null,checkpointMessage(c),privateKey).toString('base64')};
+   if(mode==='forgery')signed.walletCount++;
+   previous=signed;return signed;
+  };
+  assert.throws(()=>startIndexedFeed({env:{HERD_NETWORK:'mainnet-beta',HERD_PUBLIC_READ_MODEL_DB:path,HERD_PUBLIC_MINT:mint,HERD_PUBLIC_POOL:pool}}),/checkpoint source required/);
+  readers=witnessBoundReaders(path,scope,{readCheckpoint:witness,publicKeyPem});
+  assert.equal((await readers.readWallet(address(1))).records.balance,'1');
+  for(const [m,error] of [['replay',/challenge/],['stale',/stale/],['wrongScope',/scope/],['forgery',/signature/],['down',/unavailable/]]){
+   mode=m;await assert.rejects(readers.readAnalytics(),error);
+  }
+  mode='valid';assert.equal((await readers.readAnalytics()).slot,base.slot);
+  const db=new DatabaseSync(path);const record=db.prepare('SELECT body FROM wallet WHERE address=?').get(address(1));
+  const changed=JSON.parse(record.body);changed.records.balance='777';const body=JSON.stringify(changed);
+  db.prepare('UPDATE wallet SET body=?,body_digest=? WHERE address=?').run(body,createHash('sha256').update(body).digest('hex'),address(1));db.close();
+  await assert.rejects(readers.readWallet(address(1)),/Audited row mismatch/);
+ }finally{readers?.close();rmSync(dir,{recursive:true,force:true})}
 });
