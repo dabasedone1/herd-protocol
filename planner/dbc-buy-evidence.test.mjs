@@ -430,3 +430,126 @@ test('durable snapshot-aligned holder cursor preserves observed purchase age acr
  const good=await readFile(file,'utf8');const replay=await run(adapter(12,gift.time,afterGift));assert.equal(replay.status,'unchanged');assert.equal(await readFile(file,'utf8'),good);
  const bad=JSON.parse(good);bad.records[0].observations[0].moves[0].atomicAmount='1';await writeFile(file,JSON.stringify(bad));await assert.rejects(readHolderCursor(dir,ctx),/checksum/);
 });
+
+// Actual archived self-paid claim and purchase receipts, combined with a
+// synthetic complete-window adapter, candidate trade, account snapshots and
+// clock. This is NOT an authenticated RPC history or a real active candidate.
+test('archived receipt-backed funding joins positive synthetic candidate observations and live-cost read protocol without authorization',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
+ const {readFileSync,writeFileSync,mkdtempSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const {inspectFixedBundle}=await import('./fixed-receipt-reconcile.mjs');
+ const {TEST_RECEIPTS}=await import('../analytics.mjs');
+ const {fixedSelfPaidClaimScopes}=await import('./fixed-self-paid-claims.mjs');
+ const {initializeMixedCursor}=await import('./mixed-cursor-journal.mjs');
+ const {initializeHolderCursor}=await import('./holder-cursor-journal.mjs');
+ const {refreshAlignedObservations}=await import('./aligned-observation-review.mjs');
+ const {initializeCandidateInventory,importCandidateInventory,appendCandidateExclusions}=await import('./candidate-inventory.mjs');
+ const {initializeDiscoveryIndex,refreshDevnetDiscovery}=await import('./discovery-index.mjs');
+ const {initializeDeliveryExclusions,readDeliveryExclusions}=await import('./delivery-exclusion-index.mjs');
+ const {reviewFundedCandidateObservation}=await import('./candidate-delivery-review.mjs');
+ const root=mkdtempSync(join(tmpdir(),'herd-positive-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const bundle=JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8'));
+ const {txs}=inspectFixedBundle(bundle);
+ const claimId=TEST_RECEIPTS.find(([label])=>label==='claim')[1],buyId=TEST_RECEIPTS.find(([label])=>label==='buyback')[1],claim=txs.get(claimId),purchase=txs.get(buyId);
+ const scopes=fixedSelfPaidClaimScopes(),[as,ds]=scopes,source=as.baseReceiver;
+ const nativeIndex=claim.transaction.message.accountKeys.findIndex(x=>x.pubkey===TESTNET.treasury);
+ const nativeAfter=purchase.meta.postBalances[purchase.transaction.message.accountKeys.findIndex(x=>x.pubkey===TESTNET.treasury)];
+ const tokenAmount=(tx,field,account)=>tx.meta[field].find(r=>tx.transaction.message.accountKeys[r.accountIndex].pubkey===account).uiTokenAmount.amount;
+ const openingSlot=claim.slot-1,pairSlot=purchase.slot,asOf=purchase.blockTime*1000+1000,supplyAtomic='1000000000000000';
+ const openAccounts=[
+  {account:source,owner:TESTNET.treasury,atomicAmount:tokenAmount(claim,'preTokenBalances',source)},
+  {account:as.baseVault,owner:AUTH,atomicAmount:tokenAmount(claim,'preTokenBalances',as.baseVault)},
+  // DAMM is not created yet in this historical prefix; zero placeholder
+  // account/anchor below is an explicit fixture, not a claimed chain fact.
+  {account:ds.baseVault,owner:DAMM_AUTH,atomicAmount:'0'}
+ ];
+ const closed=openAccounts.map(a=>({...a,atomicAmount:a.account===ds.baseVault?'0':tokenAmount(purchase,'postTokenBalances',a.account)}));
+ const config={network:'devnet',mode:'read-only',campaign:'archive-positive-fixture'};
+ const mixedDir=join(root,'mixed'),holderDir=join(root,'holder'),cfg={...config,mixedDir,holderDir};
+ const addresses=[as.pool,as.baseVault,as.quoteVault,ds.pool,ds.baseVault,ds.quoteVault,as.treasury,ds.position,ds.positionNft,source];
+ const anchor=address=>({address,signature:oldSig,slot:openingSlot}),limits={pageSize:3,maxPages:3,maxReceipts:10};
+ await initializeMixedCursor(mixedDir,{...config,claimScopes:scopes,opening:{slot:openingSlot,treasuryLamports:String(claim.meta.preBalances[nativeIndex]),inventoryRaw:openAccounts[0].atomicAmount},anchors:addresses.map(anchor),supplyAtomic,limits});
+ await initializeHolderCursor(holderDir,{...config,mint:TESTNET.mint,treasury:TESTNET.treasury,trackedOwners:[DAMM_AUTH],buyScopes:scopes.map(q=>({...q,decimals:6})),opening:{slot:openingSlot,asOf:claim.blockTime*1000-1000,accounts:openAccounts},anchors:[TESTNET.mint,...openAccounts.map(a=>a.account)].map(anchor),supplyAtomic,limits});
+ const native=(lamports)=>({owner:SYSTEM,executable:false,data:['','base64'],space:0,lamports});
+ const mint=()=>({owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{supply:supplyAtomic,decimals:6,isInitialized:true,mintAuthority:null,freezeAuthority:null}}}});
+ const account=a=>({owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{owner:a.owner,mint:TESTNET.mint,state:'initialized',tokenAmount:{decimals:6,amount:a.atomicAmount}}}}});
+ const pairReceipts=[{signature:claimId,tx:claim},{signature:buyId,tx:purchase}];
+ function history(rows,anchorSlot,finalSlot){
+  return async(method,params)=>{
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return finalSlot;
+   if(method==='getSignaturesForAddress'){
+    const [key,options]=params;assert.equal(options.commitment,'finalized');
+    const found=rows.filter(r=>r.tx.transaction.message.accountKeys.some(a=>a.pubkey===key)).map(r=>({signature:r.signature,slot:r.tx.slot,err:r.tx.meta.err,confirmationStatus:'finalized'})).sort((a,b)=>b.slot-a.slot);
+    found.push({signature:oldSig,slot:anchorSlot,err:null,confirmationStatus:'finalized'});
+    return found.slice(options.before?found.findIndex(x=>x.signature===options.before)+1:0).slice(0,options.limit);
+   }
+   if(method==='getTransaction')return rows.find(r=>r.signature===params[0]).tx;
+   if(method==='getBlock'){const at=rows.filter(r=>r.tx.slot===params[0]);assert(at.length);return {blockTime:at[0].tx.blockTime,signatures:at.map(r=>r.signature)}}
+   throw Error('Unexpected fixture RPC method');
+  };
+ }
+ const pairHistory=history(pairReceipts,openingSlot,pairSlot);
+ const paired=await refreshAlignedObservations({...cfg,expectedSettlements:[],call:async(m,p)=>m==='getMultipleAccounts'?{context:{slot:pairSlot},value:p[0].map(k=>k===TESTNET.treasury?native(nativeAfter):k===TESTNET.mint?mint():account(closed.find(a=>a.account===k)))}:pairHistory(m,p)});
+ assert.equal(paired.status,'aligned-observations-not-eligibility',JSON.stringify(paired));assert.equal(paired.matchedReceipts,2);
+ const walletId='1'.repeat(31)+'2',inventoryPath=join(root,'candidates.sqlite'),csvPath=join(root,'candidate.csv'),deliveryPath=join(root,'delivery.sqlite'),discoveryPath=join(root,'discovery.sqlite');
+ const inventoryScope={network:'devnet',mode:'candidate-only',campaign:'archive-positive-fixture'};
+ const deliveryScope={...config,mint:TESTNET.mint,treasury:TESTNET.treasury,payer:TESTNET.treasury,source};
+ const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json';
+ const row=['1',walletId,'new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo','1','realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21','1','candidate only; onchain payout eligibility, optout and delivery checks pending','[]'];
+ writeFileSync(csvPath,header+'\n'+row.map(x=>'"'+x+'"').join(',')+'\n',{mode:0o600});
+ initializeCandidateInventory(inventoryPath,inventoryScope);importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ const trade=fixture({buyer:walletId,payer:walletId,existing:true});trade.tx.slot=pairSlot+1;trade.tx.blockTime=purchase.blockTime+1;
+ const dsScope={...s,route:'dbc'},discoveryScope={network:'devnet',mode:'read-only',sources:[{id:'synthetic',scope:dsScope,watermark:pairSlot,anchors:[s.pool,s.baseVault,s.quoteVault].map(address=>({address,signature:oldSig,slot:pairSlot}))}]};
+ initializeDiscoveryIndex(discoveryPath,discoveryScope);
+ const found=await refreshDevnetDiscovery(discoveryPath,discoveryScope,'synthetic',{asOf,call:history([trade],pairSlot,pairSlot+1),maxReceipts:3});
+ assert.equal(found.index?.inserted,1,JSON.stringify(found));
+ const slot=pairSlot+2,requests=[];
+ const baseInput={...cfg,asOf,inventoryPath,inventoryScope,deliveryPath,deliveryScope,discoveryPath,discoveryScope,limit:100,excludedWallets:[],reviewedAcquisitionSignatures:[buyId],minimumBalanceLamports:1n,assumedFeePerWalletLamports:'6400',clock:()=>asOf+1000};
+ function observation({mutate,exclude=false}={}){
+  return async(method,params)=>{
+   requests.push(method);
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return slot;
+   if(method==='getBlock')return {blockTime:purchase.blockTime+1,signatures:[]};
+   if(method==='getAccountInfo'){assert.equal(params[0],TESTNET.mint);return {context:{slot},value:mint()}}
+   if(method==='getTokenAccountsByOwner'){assert.equal(params[0],walletId);return {context:{slot},value:[]}}
+   if(method==='getMultipleAccounts'){
+    const [keys,options]=params;assert.equal(options.commitment,'finalized');
+    const value=keys.length===1?[native(1000000)]:[native(nativeAfter),account(closed[0]),mint()];
+    if(keys.length!==1)mutate?.(value);
+    return {context:{slot},value};
+   }
+   if(method==='getMinimumBalanceForRentExemption'){
+    assert.equal(params[0],165);
+    if(exclude)appendCandidateExclusions(inventoryPath,inventoryScope,[{wallet:walletId,reason:'optout'}]);
+    return 754475;
+   }
+   throw Error('Unexpected write/RPC method');
+  };
+ }
+ const r=await reviewFundedCandidateObservation({...baseInput,call:observation()});
+ assert.equal(r.status,'delivery-cost-comparison-not-authorization');assert.equal(r.observedNoAccountCount,1);assert.equal(r.illustrativeWalletCeiling,1);
+ assert.equal(r.illustrativeDeliveryReserveLamports,'760875');assert.equal(r.spendableLamports,'0');assert.equal(r.transactionsSent,0);assert.equal(r.paymentAuthorized,false);
+ assert.deepEqual(await reviewFundedCandidateObservation({...baseInput,call:observation()}),r);
+ for(const mutate of [v=>v[0].lamports++,v=>v[0].data=['abcdef','base64'],v=>v[1].data.parsed.info.delegate=walletId,v=>v[2].data.parsed.info.mintAuthority=walletId,v=>v[2].data.parsed.info.supply='1']){
+  await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:observation({mutate})}));
+ }
+ const expensive=await reviewFundedCandidateObservation({...baseInput,assumedFeePerWalletLamports:'10000000',call:observation()});
+ assert.equal(expensive.illustrativeWalletCeiling,0);assert.equal(expensive.illustrativeDeliveryReserveLamports,'0');
+ for(const [alter,error] of [
+  [(m,p,r)=>m==='getGenesisHash'?'wrong-genesis':r,/genesis mismatch/],
+  [(m,p,r)=>m==='getMultipleAccounts'&&p[0].length===3?{...r,context:{slot:slot-1}}:r,/Unaligned funding/],
+  [(m,p,r)=>m==='getBlock'?{...r,blockTime:purchase.blockTime-400}:r,/Stale|block time/],
+  [(m,p,r)=>m==='getMinimumBalanceForRentExemption'?0:r,/Invalid bounded delivery/]
+ ]){
+  const adapter=observation();await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:async(m,p)=>alter(m,p,await adapter(m,p))}),error);
+ }
+ let rentAttempts=0;const timed=observation();
+ await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:async(m,p)=>{if(m==='getMinimumBalanceForRentExemption'){rentAttempts++;throw Error('fixture timeout')}return timed(m,p)}}),/fixture timeout/);
+ assert.equal(rentAttempts,1);
+ await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:observation({exclude:true})}),/changed during review/);
+ const after=await reviewFundedCandidateObservation({...baseInput,call:observation()});assert.equal(after.illustrativeWalletCeiling,0);
+ assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).receiptCount,0);
+ assert(!requests.some(m=>/send|sign|requestAirdrop/i.test(m)));
+});

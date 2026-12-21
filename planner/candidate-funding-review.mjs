@@ -94,7 +94,7 @@ export async function reviewAlignedCandidateFunding(input){
  check(end.mixed.checksum===mixed.checksum&&end.holder.checksum===holder.checksum,'Aligned acquisition history advanced during review');
  // Candidate/receipt snapshots may change while the async journal reads run.
  const final=compareQueue(input,reviewed);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
- return {...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum};
+ return {...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum};
 }
 
 // Exact historical operator export; opt-in local receipt exclusion import.

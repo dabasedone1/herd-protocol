@@ -38,18 +38,19 @@ export async function reviewFundedCandidateObservation(input){
  const count=snapshot.observations.filter(x=>x.status==='no-herdtest-account-observed').length;
  if(!count)return {...base,status:'no-matching-new-account-observation',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:snapshot.status!=='no-observations'};
  check(nat(snapshot.startSlot)&&snapshot.startSlot>=funding.watermark,'Recipient observations precede funding watermark');
- const accounts=await opts.call('getMultipleAccounts',[[TESTNET.treasury,opts.deliveryScope.source],{...finalized,encoding:'jsonParsed',minContextSlot:snapshot.endingSlot}]);
+ const accounts=await opts.call('getMultipleAccounts',[[TESTNET.treasury,opts.deliveryScope.source,TESTNET.mint],{...finalized,encoding:'jsonParsed',minContextSlot:snapshot.endingSlot}]);
  const slot=accounts?.context?.slot;
- check(nat(slot)&&slot>=snapshot.endingSlot&&slot-snapshot.startSlot<=300&&Array.isArray(accounts.value)&&accounts.value.length===2,'Unaligned funding account response');
- const [native,token]=accounts.value,parsed=token?.data?.parsed,info=parsed?.info;
- check(native?.owner===SYSTEM&&native.executable===false&&native.space===0&&nat(native.lamports),'Unexpected treasury account');
- check(token?.owner===TOKEN&&token.executable===false&&parsed?.type==='account'&&info?.owner===TESTNET.treasury&&info.mint===TESTNET.mint&&info.state==='initialized'&&info.tokenAmount?.decimals===6,'Unexpected inventory account');
+ check(nat(slot)&&slot>=snapshot.endingSlot&&slot-snapshot.startSlot<=300&&Array.isArray(accounts.value)&&accounts.value.length===3,'Unaligned funding account response');
+ const [native,token,mint]=accounts.value,parsed=token?.data?.parsed,info=parsed?.info,m=mint?.data?.parsed;
+ check(native?.owner===SYSTEM&&native.executable===false&&(native.space===undefined||native.space===0)&&Array.isArray(native.data)&&native.data.length===2&&native.data[0]===''&&native.data[1]==='base64'&&nat(native.lamports),'Unexpected treasury account');
+ check(token?.owner===TOKEN&&token.executable===false&&parsed?.type==='account'&&info?.owner===TESTNET.treasury&&info.mint===TESTNET.mint&&info.state==='initialized'&&info.tokenAmount?.decimals===6&&info.delegate==null&&info.closeAuthority==null,'Unexpected inventory account');
+ check(mint?.owner===TOKEN&&mint.executable===false&&m?.type==='mint'&&m.info?.isInitialized===true&&m.info.decimals===6&&m.info.mintAuthority===null&&m.info.freezeAuthority===null&&m.info.supply===funding.observedSupplyAtomic,'Unexpected mint supply or authority');
  const rent=await opts.call('getMinimumBalanceForRentExemption',[165,finalized]),endSlot=await opts.call('getSlot',[finalized]);
  check(nat(endSlot)&&endSlot>=slot&&endSlot-snapshot.startSlot<=300,'Delivery cost observation window exceeded');
  const endBlock=await opts.call('getBlock',[endSlot,{...finalized,transactionDetails:'signatures',rewards:false,maxSupportedTransactionVersion:0}]);
  const result=compareCandidateDeliveryCoverage({funding,observedNoAccountCount:count,rentLamports:rent,assumedFeePerWalletLamports:opts.assumedFeePerWalletLamports,treasuryLamports:String(native.lamports),inventoryRaw:info.tokenAmount.amount});
  const after=await reviewAlignedCandidateFunding(opts),end=clock();
  check(JSON.stringify(after)===JSON.stringify(funding)&&readImportedCandidateSelectionDigest(opts.inventoryPath,opts.inventoryScope,opts)===snapshot.selectionDigest,'Funding or candidate selection changed during review');
- check(nat(end)&&end>=begin&&end-begin<=maxAge&&end-input.asOf<=maxAge&&nat(endBlock?.blockTime)&&endBlock.blockTime*1000<=end&&end-endBlock.blockTime*1000<=maxAge,'Expired delivery cost observation');
+ check(nat(end)&&end>=begin&&end-begin<=maxAge&&end-input.asOf<=maxAge&&nat(endBlock?.blockTime)&&endBlock.blockTime*1000>=funding.asOf&&endBlock.blockTime*1000<=end&&end-endBlock.blockTime*1000<=maxAge,'Expired delivery cost observation');
  return {...base,...result,rpcObservationMade:true,endingSlot:endSlot,observedAt:end};
 }
