@@ -13,3 +13,6 @@ First independent backend milestone: a read-only 15-minute HERDTEST analytics ru
 Run npm test before deploying. Local test: HERD_NETWORK=devnet HERD_DEVNET_RPC_URL=<your secret RPC> node runner.mjs --once. This is a read-only DEVNET test. Do not fund any wallet, enter a seed phrase, or configure mainnet.
 
 The separately hosted Site retains its bounded, already finalized devnet signer experiment. This repository does not contain that signing key or a production transfer engine. Production signer custody, generalized indexing and migration-aware fee claims, recurring acquisition/reward execution, recipient policy, and security review remain separate deployment milestones.
+
+## Mainnet rewards engine
+The mainnet rewards engine runs as its own Railway service, separate from this read-only worker. Setup is in [mainnet/README.md](mainnet/README.md), step 5c.
