@@ -8,3 +8,5 @@ state/
 mainnet-discovery/
 pump-discovery-private/
 helius-discovery-private/
+rehearsal/
+.herd-launch-keys/
