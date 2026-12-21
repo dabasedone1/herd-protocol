@@ -61,3 +61,36 @@ finality or funding. This is not a live packet sender, holder or eligibility
 decision, production engine journal, or a cross-round inventory-release
 authority. Actual independently authenticated checkpoints and global
 cross-round settlement must be integrated and reviewed before execution.
+
+### Cross-window reservation accounting
+
+`reserved-campaign-review.mjs` reviews an ordered set of separately pinned,
+private reservation checkpoints without touching the journals. The external
+campaign descriptor fixes the scope, opening time and four exact accounting
+pools (reward principal, reward network fees, delivery SOL reserve, inventory),
+historical receipt and delivered-wallet exclusions, and the ordered per-window
+manifest and observation checkpoints. Retain its
+`reservedCampaignDigest` independently of every journal and pass that exact
+digest and the private journal directories to `reviewReservedCampaign`.
+The descriptor/pins are **not** authenticated by this offline calculation.
+
+Each new window must carry the exact preceding unreserved accounting amounts
+and complete accumulated signature/recipient exclusions. Prior windows must
+be fully matched, with no overlapping execution windows or regressing receipt
+slot/order. Each original ceiling is charged in full; successful observation
+does **not** release fee/rent savings, permit another buyback, refund an
+uncertain reservation, create more inventory or grant retry authority.
+No refill path exists. A pending or missing receipt blocks later rounds.
+The read model reopens all pinned round stores before returning aggregate
+counts and accounting; it neither writes a global payment journal nor
+permits independent directories to spend. A separate authorized reconciler
+must establish current acquisition provenance, complete account history,
+eligibility and funding before any real release.
+
+The regression replays one historical airdrop and two historical reward
+receipts in three distinct review windows, with purposely synthetic opening
+budgets and no new acquisition credit. It rejects individually valid but
+globally conflicting checkpoints, duplicate histories, overlapping windows,
+budget inflation, rollback and fabricated slot/order regression. The receipt
+messages are historical; these are not verified live quarter-hour payouts,
+current balances, or a production security review.
