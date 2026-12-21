@@ -1,0 +1,10 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {comparePolicyInventory} from './policy-inventory-review.mjs';
+const now=1800000000000,organizationId='11111111-1111-4111-8111-111111111111';
+const p={policyId:'22222222-2222-4222-8222-222222222222',policyName:'fixture-one',effect:'EFFECT_ALLOW',condition:'fixture condition',consensus:'fixture consensus'};
+const q={...p,policyId:'33333333-3333-4333-8333-333333333333',policyName:'fixture-two',effect:'EFFECT_DENY'};
+const expected={organizationId,network:'mainnet-beta',policies:[p,q]},observed={...expected,complete:true,observedAt:now-1000,policies:[q,p]};
+const run=(o={})=>comparePolicyInventory({expected,observed,now,...o});
+test('order independent exact inventory match does not authorize signing',()=>{const r=run();assert.equal(r.status,'policy-inventory-exact-match-unverified-origin');assert.equal(r.policyCount,2);for(const k of ['mainnetReady','signingAuthorized','policySemanticSafetyVerified','sourceAuthenticated','independentApprovalVerified'])assert.equal(r[k],false)});
+test('empty, partial, stale, wrong network or wrong organization blocked',()=>{for(const x of [{policies:[]},{complete:false},{observedAt:now-300001},{observedAt:now+1},{network:'devnet'},{organizationId:p.policyId}])assert.equal(run({observed:{...observed,...x}}).status,'policy-inventory-review-blocked')});
+test('missing or extra allow policy, effect or expression drift cannot match',()=>{for(const policies of [[p],[p,q,{...p,policyId:'44444444-4444-4444-8444-444444444444',policyName:'extra'}],[{...p,effect:'EFFECT_DENY'},q],[{...p,condition:'different condition'},q],[{...p,consensus:'different consensus'},q]])assert.equal(run({observed:{...observed,policies}}).status,'policy-inventory-drift')});
+test('duplicate IDs or names, blank condition or consensus blocked',()=>{for(const policies of [[p,p],[{...p,policyName:q.policyName},q],[{...p,condition:''},q],[{...p,consensus:''},q]])assert.equal(run({observed:{...observed,policies}}).status,'policy-inventory-review-blocked')});
