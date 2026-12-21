@@ -162,3 +162,28 @@ receipt rows with synthetic deployment/log times and holder balance fixtures;
 the actual Site / Railway comparison above is separate. Do not commit the
 private export. No network calls, deployment or transaction submission are
 performed by the new reviewer.
+
+### Witness-bound indexed generation transition
+
+`advanceCheckpointBoundDevnetModel(file, scope, input, {prior, next})` requires
+the separately retained expected prior generation and the independently
+derived expected next generation. The explicit `prior: null` form is allowed
+only for an empty initial store. The writer compares the complete proposed
+source-derived commitment with the expected next checkpoint, then, inside
+one SQL transaction, audits **every** prior persisted row against the
+expected prior before replacing anything. Only a successful full post-write
+readback against the expected next checkpoint can commit. This prevents
+advancement over rehashed but corrupted old rows, or a restored former DB
+and source history when the independently retained checkpoint is newer.
+
+The caller retains its trusted prior/next evidence outside both the projection
+and source stores. On an interrupted or uncertain commit, inspect and audit
+against the independently retained checkpoints; do not retry blindly. A
+same-generation replay requires the independently reviewed current checkpoint
+as both prior and next. A successful transition does not authenticate its
+external witness or establish complete chain history. The original local
+diagnostic writer remains isolated; do not use it as a trusted publisher.
+The bound transition is exercised on paired synthetic observations, injected
+rollback and concurrent-reader fixtures, and a separate actual archived
+claim/buyback receipt prefix with synthetic window/account responses.
+No public endpoint, signing capability, production state or spend is enabled.

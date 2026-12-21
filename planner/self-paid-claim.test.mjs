@@ -241,7 +241,7 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const {cleanAnalytics,cleanWallet}=await import('../worker/public-feed.mjs');
  const {writeFile,copyFile,mkdir}=await import('node:fs/promises');
  const readDir=join(root,'private-model'),cp=join(readDir,'private-devnet-read-model-checkpoint.json');
- const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,indexedDevnetReaders,deriveIndexedDevnetExpectedCheckpoint,auditIndexedDevnetGeneration,checkpointBoundDevnetReaders}=await import('./indexed-devnet-read-model.mjs');
+ const {initializeIndexedDevnetModel,advanceIndexedDevnetModel,advanceCheckpointBoundDevnetModel,indexedDevnetReaders,deriveIndexedDevnetExpectedCheckpoint,auditIndexedDevnetGeneration,checkpointBoundDevnetReaders}=await import('./indexed-devnet-read-model.mjs');
  const {DatabaseSync}=await import('node:sqlite');
  const indexedFile=join(root,'indexed.sqlite'),indexedScope={...ctx,mint:dbc.mint,pools:scopes.map(q=>q.pool)};
  assert.throws(()=>initializeIndexedDevnetModel(indexedFile,{...indexedScope,network:'mainnet-beta'}),/Devnet|devnet/);
@@ -262,7 +262,13 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  const independentlyExpected1=await deriveIndexedDevnetExpectedCheckpoint(indexedScope,config);
  assert.equal(independentlyExpected1.slot,11);assert.equal(independentlyExpected1.transactionsSent,0);
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected1),/checkpoint mismatch/);
- const i1=await advanceIndexedDevnetModel(indexedFile,indexedScope,config);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config),/prior and next/);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:null,next:{...independentlyExpected1,contentDigest:'0'.repeat(64)}}),/independent next/);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected1,next:independentlyExpected1}),/prior checkpoint missing/);
+ const i1=await advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:null,next:independentlyExpected1});
+ assert.equal(i1.checkpointTransitionVerified,true);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:null,next:independentlyExpected1}),/requires empty/);
+ assert.equal((await advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected1,next:independentlyExpected1})).status,'replay');
  const snapshot1=join(root,'indexed-prior.sqlite');await copyFile(indexedFile,snapshot1);
  const audited1=auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected1);
  assert.throws(()=>checkpointBoundDevnetReaders(indexedFile,indexedScope),/Independent devnet checkpoint required/);
@@ -315,7 +321,7 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  assert.deepEqual(indexed.readHistory('receipts',{limit:1}),firstPage);
  fault.exec('ROLLBACK');
  fault.exec("CREATE TRIGGER reject_generation BEFORE INSERT ON wallet BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;");
- await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,config),/fixture write failure/);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected1,next:independentlyExpected2}),/fixture write failure/);
  assert.deepEqual(indexed.readAnalytics(),view1);
  assert.deepEqual(indexed.readHistory('receipts',{limit:1}),firstPage);
  assert.equal(auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected1).contentDigest,independentlyExpected1.contentDigest);
@@ -324,11 +330,21 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  // Silent corruption during write must fail full precommit readback, not
  // advance metadata while compromising the projection.
  fault.exec("CREATE TRIGGER silently_corrupt AFTER INSERT ON generation BEGIN UPDATE history SET body='{}'; END;");
- await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,config),/checksum mismatch/);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected1,next:independentlyExpected2}),/checksum mismatch/);
  assert.equal(auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected1).contentDigest,independentlyExpected1.contentDigest);
  fault.exec('DROP TRIGGER silently_corrupt');fault.close();
 
- const i2=await advanceIndexedDevnetModel(indexedFile,indexedScope,config);
+ // A valid old generation with a recomputed row checksum may not be
+ // replaced by a valid next generation without auditing the prior first.
+ const changed=new DatabaseSync(indexedFile),priorRow=changed.prepare("SELECT * FROM history WHERE owner='' AND kind='receipts' AND ordinal=0").get();
+ const {createHash:hashPrior}=await import('node:crypto'),fakeBody='{}',fakeDigest=hashPrior('sha256').update(JSON.stringify([independentlyExpected1.viewDigest,'','receipts',0,fakeBody])).digest('hex');
+ const rewrite=changed.prepare("UPDATE history SET body=?,checksum=? WHERE owner='' AND kind='receipts' AND ordinal=0");rewrite.run(fakeBody,fakeDigest);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected1,next:independentlyExpected2}),/content mismatch/);
+ rewrite.run(priorRow.body,priorRow.checksum);changed.close();
+ const i2=await advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected1,next:independentlyExpected2});
+ assert.equal(i2.checkpointTransitionVerified,true);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected1,next:independentlyExpected2}),/checkpoint mismatch/);
+ assert.equal((await advanceCheckpointBoundDevnetModel(indexedFile,indexedScope,config,{prior:independentlyExpected2,next:independentlyExpected2})).status,'replay');
  assert.equal(i2.slot,13);assert.equal(i2.viewDigest,advanced.viewDigest);assert.equal(i2.transactionsSent,0);
  assert.throws(()=>indexed.readHistory('receipts',{offset:1,limit:1,viewDigest:firstPage.viewDigest}),/generation changed/);
  assert.deepEqual(indexed.readAnalytics(),view2);
@@ -347,6 +363,7 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  assert.deepEqual(retained,independentlyExpected2);
  assert.deepEqual(auditIndexedDevnetGeneration(indexedFile,indexedScope,retained),{status:'matches-independent-devnet-checkpoint',...retained});
  assert.throws(()=>auditIndexedDevnetGeneration(snapshot1,indexedScope,retained),/checkpoint mismatch/); // restored older DB
+ await assert.rejects(advanceCheckpointBoundDevnetModel(snapshot1,indexedScope,config,{prior:retained,next:retained}),/checkpoint mismatch/);
 
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,independentlyExpected1),/checkpoint mismatch/);
  assert.throws(()=>auditIndexedDevnetGeneration(indexedFile,indexedScope,{...independentlyExpected2,contentDigest:'0'.repeat(64)}),/content mismatch/);
@@ -382,6 +399,10 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  await writeFile(mfile,oldM);await writeFile(hfile,oldH);
  await assert.rejects(advanceDevnetReadModel(readDir,config),/regressed/);await assert.rejects(readDevnetReadModel(readDir,config),/regressed/);
  await assert.rejects(advanceIndexedDevnetModel(indexedFile,indexedScope,config),/regressed/);
+ // Restoring both source journals and a former valid DB still cannot roll
+ // back the witness kept outside those stores.
+ await assert.rejects(advanceCheckpointBoundDevnetModel(snapshot1,indexedScope,config,{prior:retained,next:retained}),/independent next/);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(snapshot1,indexedScope,config,{prior:retained,next:independentlyExpected1}),/checkpoint mismatch/);
  assert.deepEqual(indexed.readAnalytics(),view2);
 
  assert.equal(await readFile(cp,'utf8'),newCP);await writeFile(mfile,newM);await writeFile(hfile,newH);

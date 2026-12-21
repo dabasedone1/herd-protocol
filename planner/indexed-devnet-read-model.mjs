@@ -156,21 +156,48 @@ export function auditIndexedDevnetGeneration(file,s,expected){
  scope(s);const db=open(file,true);
  try{return tx(db,false,()=>auditInTransaction(db,s,expected))}finally{db.close()}
 }
+// Legacy local projection rebuild, useful for diagnostics only. A writer that
+// must defend against restored DB/source history needs the explicit witness
+// transition below; neither DB metadata nor a locally rehashed row is a witness.
 export async function advanceIndexedDevnetModel(file,s,input){
+ return advanceIndexed(file,s,input,null);
+}
+// The two separately retained checkpoints must be obtained from a trusted
+// external observation/review process. This function checks consistency, not
+// authenticity of that process. Null prior is explicit first generation only.
+export async function advanceCheckpointBoundDevnetModel(file,s,input,transition){
+ check(transition&&Object.hasOwn(transition,'prior')&&Object.hasOwn(transition,'next')&&(transition.prior===null||transition.prior&&typeof transition.prior==='object')&&transition.next&&typeof transition.next==='object','Explicit independent prior and next checkpoints required');
+ const pinned=JSON.parse(scope(s)),guard=structuredClone({prior:transition.prior,next:transition.next});
+ return advanceIndexed(file,pinned,input,guard);
+}
+async function advanceIndexed(file,s,input,guard){
  const parent=dirname(privatePath(file));
  check(parent!==realpathSync(input.mixedDir)&&parent!==realpathSync(input.holderDir),'Separate indexed projection directory required');
  const next=await pairedProjection(s,input),meta=next.metadata;
+ // Recompute the proposed full generation from the paired journals. A
+ // separate witness must agree before any DB write is attempted.
+ const proposed=commitRows(meta,projectionRows(next));
+ if(guard)check(json(proposed)===json(guard.next),'Proposed generation differs from independent next checkpoint');
  const db=open(file);
  try{
   db.exec('PRAGMA synchronous=FULL;');
   return tx(db,true,()=>{
    const prior=readHead(db,s);
+   if(guard){
+    if(guard.prior===null){
+     check(prior===null&&db.prepare('SELECT COUNT(*) AS n FROM wallet').get().n===0&&db.prepare('SELECT COUNT(*) AS n FROM history').get().n===0,'Independent initial checkpoint requires empty indexed generation');
+    }else{
+     check(prior!==null,'Independent prior checkpoint missing from indexed generation');
+     const audited=auditInTransaction(db,s,guard.prior),{status,...actual}=audited;
+     check(json(actual)===json(guard.prior),'Independent prior checkpoint differs');
+    }
+   }
    if(prior){
     assertDevnetProjectionAdvance(prior.meta,next);
     if(prior.meta.slot===meta.slot){
      // A replay is successful only if every row still agrees with the source.
-     auditInTransaction(db,s,commitRows(meta,projectionRows(next)));
-     return {status:'replay',slot:meta.slot,viewDigest:meta.viewDigest,transactionsSent:0}
+     auditInTransaction(db,s,guard?guard.next:proposed);
+     return {status:'replay',slot:meta.slot,viewDigest:meta.viewDigest,transactionsSent:0,...(guard?{checkpointTransitionVerified:true}:{} )}
     }
    }
    db.exec('DELETE FROM history; DELETE FROM wallet;');
@@ -184,9 +211,9 @@ export async function advanceIndexedDevnetModel(file,s,input){
    db.prepare('INSERT OR REPLACE INTO generation VALUES(1,?,?,?,?,?)').run(meta.slot,metadata,sha(metadata),analytics,sha(analytics));
    // Read back every row in the same uncommitted transaction; silent storage
    // corruption or incomplete inserts cannot move the published watermark.
-   auditInTransaction(db,s,commitRows(meta,projectionRows(next)));
+   auditInTransaction(db,s,guard?guard.next:proposed);
 
-   return {status:'indexed-private-observation',slot:meta.slot,viewDigest:meta.viewDigest,walletCount:next.wallets.size,transactionsSent:0};
+   return {status:'indexed-private-observation',slot:meta.slot,viewDigest:meta.viewDigest,walletCount:next.wallets.size,transactionsSent:0,...(guard?{checkpointTransitionVerified:true}:{} )};
   });
  }finally{db.close()}
 }
