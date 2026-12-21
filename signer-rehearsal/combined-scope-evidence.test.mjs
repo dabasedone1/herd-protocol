@@ -1,0 +1,13 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {combineScopeEvidence} from './combined-scope-evidence.mjs';
+const accountDigests={config:'a'.repeat(64),pool:'b'.repeat(64),mint:'c'.repeat(64)};
+const report={status:'scope-configuration-verified',accountDigests,finalizedSlot:1000};
+const env={HERD_ENABLE_TRANSACTIONS:'false',HERD_MAINNET_RPC_URL:'https://first.example.test/?key=fixture',HERD_MAINNET_WITNESS_RPC_URL:'https://second.example.test/?key=fixture'};
+const witness={status:'prelaunch-public-bytes-corroborated',accountDigests,finalizedSlots:[1001,1002]};
+const run=(over={})=>combineScopeEvidence({report,scope:{network:'mainnet-beta'},env,corroborate:async()=>witness,...over});
+test('matching structural and witness digests still never grant financial authority',async()=>{const r=await run();assert.equal(r.status,'structural-witness-corroborated');assert.equal(r.structuralWitnessAgreed,true);assert.equal(r.mainnetReady,false);assert.equal(r.signingAuthorized,false);assert.equal(r.productionSpendableLamports,'0');assert.equal(r.independentProviderVerified,false);assert.ok(!JSON.stringify(r).includes('fixture'))});
+test('missing endpoints, unsafe mode and failed structural inspection short circuit',async()=>{const fail=async()=>{assert.fail('unexpected RPC')};for(const [over,status] of [[{env:{}},'scope-gate-disabled-unsafe-mode'],[{env:{HERD_ENABLE_TRANSACTIONS:'false'}},'witness-endpoints-unconfigured'],[{report:{status:'scope-configuration-mismatch'}},'structural-scope-unverified']])assert.equal((await run({...over,corroborate:fail})).status,status)});
+test('matching witness on a different account generation is blocked',async()=>{assert.equal((await run({corroborate:async()=>({...witness,accountDigests:{...accountDigests,pool:'d'.repeat(64)}})})).status,'structural-witness-bytes-disagree')});
+test('old or malformed observation slots are blocked',async()=>{for(const finalizedSlots of [[800,801],[1000],['1001',1002]])assert.equal((await run({corroborate:async()=>({...witness,finalizedSlots})})).status,'structural-witness-slots-disagree')});
+test('witness errors and authority warnings cannot pass',async()=>{assert.equal((await run({corroborate:async()=>{throw Error('secret')}})).status,'witness-review-blocked');assert.equal((await run({corroborate:async()=>({...witness,status:'prelaunch-authority-review-required'})})).status,'witness-not-corroborated')});
