@@ -522,14 +522,15 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json';
  const row=['1',walletId,'new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo','1','realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21','1','candidate only; onchain payout eligibility, optout and delivery checks pending','[]'];
  writeFileSync(csvPath,header+'\n'+row.map(x=>'"'+x+'"').join(',')+'\n',{mode:0o600});
- initializeCandidateInventory(inventoryPath,inventoryScope);importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ initializeCandidateInventory(inventoryPath,inventoryScope);const imported=importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});initializeDeliveryExclusions(deliveryPath,deliveryScope);
  const trade=fixture({buyer:walletId,payer:walletId,existing:true});trade.tx.slot=pairSlot+1;trade.tx.blockTime=purchase.blockTime+1;
  const dsScope={...s,route:'dbc'},discoveryScope={network:'devnet',mode:'read-only',sources:[{id:'synthetic',scope:dsScope,watermark:pairSlot,anchors:[s.pool,s.baseVault,s.quoteVault].map(address=>({address,signature:oldSig,slot:pairSlot}))}]};
  initializeDiscoveryIndex(discoveryPath,discoveryScope);
  const found=await refreshDevnetDiscovery(discoveryPath,discoveryScope,'synthetic',{asOf,call:history([trade],pairSlot,pairSlot+1),maxReceipts:3});
  assert.equal(found.index?.inserted,1,JSON.stringify(found));
  const slot=pairSlot+2,requests=[];
- const baseInput={...cfg,asOf,inventoryPath,inventoryScope,deliveryPath,deliveryScope,discoveryPath,discoveryScope,limit:100,excludedWallets:[],reviewedAcquisitionSignatures:[buyId],minimumBalanceLamports:1n,assumedFeePerWalletLamports:'6400',clock:()=>asOf+1000};
+ const candidateCheckpoint={csvPath,revision:1,expectedDigest:imported.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]};
+ const baseInput={...cfg,asOf,inventoryPath,inventoryScope,candidateCheckpoint,deliveryPath,deliveryScope,discoveryPath,discoveryScope,limit:100,excludedWallets:[],reviewedAcquisitionSignatures:[buyId],minimumBalanceLamports:1n,assumedFeePerWalletLamports:'6400',clock:()=>asOf+1000};
  function observation({mutate,exclude=false}={}){
   return async(method,params)=>{
    requests.push(method);
@@ -552,7 +553,15 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
    throw Error('Unexpected write/RPC method');
   };
  }
- const r=await reviewFundedCandidateObservation({...baseInput,call:observation()});
+ // A matching digest/count is insufficient: neither a missing independent
+ // checkpoint nor an edited row/extra exclusion can yield a funded preview.
+ await assert.rejects(reviewFundedCandidateObservation({...baseInput,candidateCheckpoint:undefined,call:()=>{throw Error('unexpected RPC')}}),/independent candidate checkpoint/);
+ const {DatabaseSync}=await import('node:sqlite');
+ const corrupt=new DatabaseSync(inventoryPath);t.after(()=>corrupt.close());
+ corrupt.exec('UPDATE candidates SET score=999');
+ await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:()=>{throw Error('unexpected RPC')}}),/row differs/);
+ corrupt.exec('UPDATE candidates SET score=1');
+ const r=await reviewFundedCandidateObservation({...baseInput,call:observation()});assert.equal(r.candidateCheckpointVerified,true);
  assert.equal(r.status,'delivery-cost-comparison-not-authorization');assert.equal(r.observedNoAccountCount,1);assert.equal(r.illustrativeWalletCeiling,1);
  assert.equal(r.illustrativeDeliveryReserveLamports,'760875');assert.equal(r.spendableLamports,'0');assert.equal(r.transactionsSent,0);assert.equal(r.paymentAuthorized,false);
  assert.deepEqual(await reviewFundedCandidateObservation({...baseInput,call:observation()}),r);
@@ -572,8 +581,10 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  let rentAttempts=0;const timed=observation();
  await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:async(m,p)=>{if(m==='getMinimumBalanceForRentExemption'){rentAttempts++;throw Error('fixture timeout')}return timed(m,p)}}),/fixture timeout/);
  assert.equal(rentAttempts,1);
- await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:observation({exclude:true})}),/changed during review/);
- const after=await reviewFundedCandidateObservation({...baseInput,call:observation()});assert.equal(after.illustrativeWalletCeiling,0);
+ await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:observation({exclude:true})}),/exclusion revision mismatch|changed during review/);
+ await assert.rejects(reviewFundedCandidateObservation({...baseInput,call:observation()}),/exclusion revision mismatch/);
+ const checkpointWithOptout={...candidateCheckpoint,expectedExclusionRevision:1,expectedAdditionalExclusions:[{wallet:walletId,reason:'optout'}]};
+ const after=await reviewFundedCandidateObservation({...baseInput,candidateCheckpoint:checkpointWithOptout,call:observation()});assert.equal(after.illustrativeWalletCeiling,0);
  assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).receiptCount,0);
  // A single review now covers multiple 100-account batches and retains
  // one shared historical funding ceiling; independent page budgets cannot
@@ -584,8 +595,8 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const scaled=await refreshDevnetDiscovery(scalePath,discoveryScope,'synthetic',{asOf,call:history(records,pairSlot,pairSlot+1),maxReceipts:200});
  assert.equal(scaled.index?.inserted,105,JSON.stringify(scaled));
  writeFileSync(csvPath,header+'\n'+extra.map((w,i)=>[String(i+1),w,...row.slice(2)].map(x=>'"'+x+'"').join(',')).join('\n')+'\n',{mode:0o600});
- importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:2});
- const scaleOpts={...baseInput,discoveryPath:scalePath,limit:105,maxReadCalls:120},nativeBatches=[],walletChecks=[];
+ const refreshed=importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:2});
+ const scaleOpts={...baseInput,candidateCheckpoint:{...checkpointWithOptout,revision:2,expectedDigest:refreshed.digest},discoveryPath:scalePath,limit:105,maxReadCalls:120},nativeBatches=[],walletChecks=[];
  const scaleCall=async(m,p)=>{
   if(m==='getMultipleAccounts'&&p[1].encoding==='base64'){nativeBatches.push(p[0].length);return {context:{slot},value:p[0].map(()=>native(1000000))}}
   if(m==='getTokenAccountsByOwner'){walletChecks.push(p[0]);assert(extra.includes(p[0]));return {context:{slot},value:[]}}

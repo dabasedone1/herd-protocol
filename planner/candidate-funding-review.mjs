@@ -1,6 +1,6 @@
 // Private receipt-backed acquisition accounting, never a spend authorization.
 // All positive quantities are accounting observations, not spendable assets.
-import {readCandidateInventory,readCandidatePage} from './candidate-inventory.mjs';
+import {readCandidateInventory,readCandidatePage,readAuditedCandidateQueue} from './candidate-inventory.mjs';
 import {readDeliveryExclusions} from './delivery-exclusion-index.mjs';
 import {readAlignedObservationEvidence} from './aligned-observation-review.mjs';
 import {auditFixedAnalyticsBuys} from './fixed-analytics-buy-audit.mjs';
@@ -61,26 +61,28 @@ export function compareObservedAcquisition({network,mode,observations,closingInv
 // Read the same private candidate revision through bounded pages. Require every
 // observed finalized recipient to appear in the existing exclusion index.
 // Never return the candidate addresses in this aggregate review.
-function compareQueue({inventoryPath,inventoryScope,deliveryPath,deliveryScope},review){
- const before=readCandidateInventory(inventoryPath,inventoryScope),d=readDeliveryExclusions(deliveryPath,deliveryScope),blocked=new Set(d.excludedWallets);
+function compareQueue({inventoryPath,inventoryScope,deliveryPath,deliveryScope,candidateCheckpoint},review,requireCheckpoint=false){
+ const audited=requireCheckpoint?readAuditedCandidateQueue(inventoryPath,inventoryScope,candidateCheckpoint):null;
+ const before=audited?.status??readCandidateInventory(inventoryPath,inventoryScope),d=readDeliveryExclusions(deliveryPath,deliveryScope),blocked=new Set(d.excludedWallets);
  check(before.revision!==null,'Missing private candidate revision');
  const missing=review.observedDeliveryWallets.filter(w=>!blocked.has(w)).length;
  let count=0,excluded=0,afterRank=0;
- do{
+ if(audited){count=audited.rows.length;excluded=audited.rows.filter(x=>blocked.has(x.wallet)).length;}else do{
   const page=readCandidatePage(inventoryPath,inventoryScope,{limit:5000,afterRank,revision:before.revision,exclusionRevision:before.exclusionRevision});
   count+=page.rows.length;excluded+=page.rows.filter(x=>blocked.has(x.wallet)).length;afterRank=page.nextRank;
  }while(afterRank!==null);
- const after=readCandidateInventory(inventoryPath,inventoryScope),end=readDeliveryExclusions(deliveryPath,deliveryScope);
- check(count===before.pendingCandidates&&JSON.stringify(before)===JSON.stringify(after)&&d.revision===end.revision,'Candidate or delivery review changed');
+ const end=readDeliveryExclusions(deliveryPath,deliveryScope);
+ check(count===before.pendingCandidates&&(audited||JSON.stringify(before)===JSON.stringify(readCandidateInventory(inventoryPath,inventoryScope)))&&JSON.stringify(d)===JSON.stringify(end),'Candidate or delivery review changed');
  const {observedDeliveryWallets,...facts}=review;
  const maxByTokens=amount(review.remainingObservedAcquiredRaw)/tokenPerWallet;
- return {...facts,candidateRevision:before.revision,candidateDigest:before.digest,candidateExclusionRevision:before.exclusionRevision,importedCandidates:before.candidates,locallyExcludedCandidates:before.excluded,alreadyObservedDeliveredCandidates:excluded,remainingResearchCandidates:count-excluded,missingDeliveryExclusions:missing,deliveryIndexRevision:d.revision,
+ return {...facts,candidateCheckpointVerified:!!audited,candidateExclusionDigest:audited?.exclusionDigest??null,candidateRevision:before.revision,candidateDigest:before.digest,candidateExclusionRevision:before.exclusionRevision,importedCandidates:before.candidates,locallyExcludedCandidates:before.excluded,alreadyObservedDeliveredCandidates:excluded,remainingResearchCandidates:count-excluded,missingDeliveryExclusions:missing,deliveryIndexRevision:d.revision,
   // This is only a historical/accounting upper bound, not a batch to send.
   observationTokenCeiling:missing||d.repeatDeliveryCount||review.observedRepeatDeliveries?0:Number(min(min(maxByTokens,BigInt(count-excluded)),BigInt(MAX_RECIPIENTS))),observedDeliveryIndexRepeats:d.repeatDeliveryCount,...safety};
 }
 
 export async function reviewAlignedCandidateFunding(input){
  check(input?.network==='devnet'&&input.mode==='read-only'&&nat(input.asOf),'Devnet aligned candidate review only');
+ input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint)};
  const reviewedAcquisitionSignatures=structuredClone(input.reviewedAcquisitionSignatures);
  const {mixed,holder,report}=await readAlignedObservationEvidence(input);
  const source=mixed.config.claimScopes[0].baseReceiver,treasury=holder.config.treasury,mint=holder.config.mint,d=input.deliveryScope;
@@ -89,11 +91,11 @@ export async function reviewAlignedCandidateFunding(input){
  const acquisitions=mixed.observations.filter(x=>x.kind==='treasury-buyback');
  check(Array.isArray(reviewedAcquisitionSignatures)&&reviewedAcquisitionSignatures.length===acquisitions.length&&new Set(reviewedAcquisitionSignatures).size===acquisitions.length&&acquisitions.every(o=>reviewedAcquisitionSignatures.includes(o.signature)&&o.baseAccount===source&&o.wallet===treasury),'Unreviewed treasury purchase or unpinned buyback inventory');
  const reviewed=compareObservedAcquisition({...safety,observations:mixed.observations,closingInventoryRaw:report.observedInventoryAtomic});
- const result=compareQueue(input,reviewed);
+ const result=compareQueue(input,reviewed,true);
  const end=await readAlignedObservationEvidence(input);
  check(end.mixed.checksum===mixed.checksum&&end.holder.checksum===holder.checksum,'Aligned acquisition history advanced during review');
  // Candidate/receipt snapshots may change while the async journal reads run.
- const final=compareQueue(input,reviewed);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
+ const final=compareQueue(input,reviewed,true);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
  return {...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum};
 }
 

@@ -42,14 +42,16 @@ const safeText=x=>x.length>0&&x.length<=512&&!/[\x00-\x1f\x7f]/.test(x);
 const monthNames=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 function validThriveEvidence(e){
  const venue=thriveVenue(e.source),time=e.board_updated_utc;
- if(!venue||typeof time!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$/.test(time)||!Number.isFinite(Date.parse(time)))return false;
+ if(!venue||typeof time!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(time)||!Number.isFinite(Date.parse(time)))return false;
  const d=new Date(time);if(d.toISOString()!==time.replace('Z','.000Z'))return false;
- const reported=`at least five swaps in 24h board updated ${monthNames[d.getUTCMonth()]} ${d.getUTCDate()} ${time.slice(11,16)} UTC; individual last trade time unknown`;
+ const period=e.period_days;if(![1,7].includes(period)||e.selected_period_days!==period)return false;
+ const stamp=`${monthNames[d.getUTCMonth()]} ${d.getUTCDate()} ${time.slice(11,16)} UTC; individual last trade time unknown`;
+ const reported=period===1?`at least five swaps in 24h board updated ${stamp}`:`at least 20 swaps in selected 7d board, latest included swap globally ${stamp}`;
  const baliDate=new Date(d.getTime()+8*3600000).toISOString().slice(0,10),days=(Date.parse(e.observed_date_Bali)-Date.parse(baliDate))/86400000;
- return e.activity_as_reported===reported&&e.source_displayed_platform===venue&&e.platform===venue+'; provider fee attribution'&&e.period_days===1&&e.selected_period_days===1&&e.metric_window_verified===true&&e.source_sort==='realized'&&date(e.observed_date_Bali)&&days>=0&&days<=7&&typeof e.activity_hours_approx==='number'&&Number.isFinite(e.activity_hours_approx)&&e.activity_hours_approx>=24+Math.max(0,days-1)*24&&e.activity_hours_approx<=168&&typeof e.source_displayed_trade_count==='string'&&positiveInt(e.source_displayed_trade_count)&&Number(e.source_displayed_trade_count)>=5&&typeof e.coverage_caveat==='string'&&safeText(e.coverage_caveat)&&e.coverage_caveat.includes('not independently audited');
+ return e.activity_as_reported===reported&&e.source_displayed_platform===venue&&e.platform===venue+'; provider fee attribution'&&e.metric_window_verified===true&&e.source_sort==='realized'&&date(e.observed_date_Bali)&&days>=0&&days<=7&&typeof e.activity_hours_approx==='number'&&Number.isFinite(e.activity_hours_approx)&&e.activity_hours_approx>=period*24+Math.max(0,days-1)*24&&e.activity_hours_approx<=(period===1?168:720)&&(period===1?typeof e.source_displayed_trade_count==='string'&&positiveInt(e.source_displayed_trade_count):Number.isSafeInteger(e.source_displayed_trade_count))&&Number(e.source_displayed_trade_count)>=(period===1?5:20)&&typeof e.coverage_caveat==='string'&&safeText(e.coverage_caveat)&&e.coverage_caveat.includes('not independently audited');
 }
 function matchingThrivePrimary(e,{url,asOf,activity,hours,priority,window,sort,trades,sourceRank,platforms,profitPlatform}){
- return e.source===url&&e.observed_date_Bali===asOf&&e.activity_as_reported===activity&&e.activity_hours_approx===Number(hours)&&priority==='within 7d'&&window==='1'&&sort==='realized'&&positiveInt(trades)&&trades===e.source_displayed_trade_count&&Number.isSafeInteger(e.source_rank)&&Number(sourceRank)===e.source_rank&&platforms===e.platform&&profitPlatform===e.platform;
+ return e.source===url&&e.observed_date_Bali===asOf&&e.activity_as_reported===activity&&e.activity_hours_approx===Number(hours)&&priority===(e.period_days===1?'within 7d':'7d board; conservative age within 30d')&&window===String(e.period_days)&&sort==='realized'&&positiveInt(trades)&&Number(trades)===Number(e.source_displayed_trade_count)&&Number.isSafeInteger(e.source_rank)&&Number(sourceRank)===e.source_rank&&platforms===e.platform&&profitPlatform===e.platform;
 }
 
 // Strict RFC-style quotes, CRLF/LF, escaped quotes. Do not interpret formulas,
@@ -75,10 +77,10 @@ export function parseCandidateInventory(bytes){
   check(a.length===header.length&&rows.length<MAX_ROWS,'Invalid candidate row count');
   const [rank,w,cohort,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,asOf,score,status,evidence]=a;
   check(positiveInt(rank)&&Number(rank)<=MAX_ROWS&&!ranks.has(Number(rank))&&canonicalWallet(w)&&!wallets.has(w),'Noncanonical wallet or duplicate wallet/rank');
-  check(['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&['within 24h','within 7d','within 30d'].includes(priority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&numeric(volume)&&numeric(pnl)&&safeText(profitPlatform)&&positiveInt(sourceRank)&&['realized','win','roi','volume','trades','tokens'].includes(sort)&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
+  check(['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d')&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&numeric(volume)&&numeric(pnl)&&safeText(profitPlatform)&&positiveInt(sourceRank)&&['realized','win','roi','volume','trades','tokens'].includes(sort)&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
   const extra=JSON.parse(evidence);
   check(Array.isArray(extra)&&extra.length<=100&&extra.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&source(x.source)&&date(x.observed_date_Bali)&&(!thriveVenue(x.source)||validThriveEvidence(x))),'Invalid candidate supplemental evidence');
-  if(thriveVenue(url))check(extra.some(e=>matchingThrivePrimary(e,{url,asOf,activity,hours,priority,window,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching attributed 24h board evidence');
+  if(thriveVenue(url))check(extra.some(e=>matchingThrivePrimary(e,{url,asOf,activity,hours,priority,window,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching attributed board evidence');
   rows.push({wallet:w,rank:Number(rank),score:Number(score),source:url,observedDate:asOf,activityHours:Number(hours),rowDigest:hash(JSON.stringify(a))});
   ranks.add(Number(rank));wallets.add(w);
  }
@@ -164,7 +166,7 @@ function expectedExclusions(rev,initial,additional){
 // CSV and reviewed exclusions; never derive expected data from the staged DB.
 // Read-only, bounded, aggregate result. Old inactive research rows are not
 // authenticated by this active-generation check and confer no eligibility.
-export function auditCandidateInventory(path,input,{csvPath,revision,expectedDigest,expectedExclusionRevision=0,expectedInitialCustodyWallets=[],expectedAdditionalExclusions=[]}={}){
+function auditCandidateSnapshot(path,input,{csvPath,revision,expectedDigest,expectedExclusionRevision=0,expectedInitialCustodyWallets=[],expectedAdditionalExclusions=[]}={},includeQueue=false){
  const s=scopes(input);
  check(nat(revision)&&revision>0&&typeof expectedDigest==='string'&&/^[a-f0-9]{64}$/.test(expectedDigest),'Independent saved candidate checkpoint required');
  const parsed=readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSource:true});
@@ -189,9 +191,23 @@ export function auditCandidateInventory(path,input,{csvPath,revision,expectedDig
    }
    check(actual===expected.size,'Persisted exclusion count differs from independent evidence');
    check(db.prepare('SELECT COUNT(*) AS n FROM candidates').get().n<=MAX_PERSISTED,'Candidate history capacity exceeded');
-   return {...counts(db,m),status:'matches-independent-active-candidate-checkpoint',activeRowsVerified:parsed.rows.length,exclusionsVerified:actual,remoteImported:false};
+   const status={...counts(db,m),status:'matches-independent-active-candidate-checkpoint',activeRowsVerified:parsed.rows.length,exclusionsVerified:actual,remoteImported:false};
+   if(!includeQueue)return status;
+   // Selection and exclusion checks share this read transaction; a later
+   // independent SQL read must not be substituted for this audited queue.
+   const rows=db.prepare('SELECT c.wallet,c.rank FROM candidates c LEFT JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=? AND e.wallet IS NULL ORDER BY c.rank').all(m.revision);
+   check(rows.length===status.pendingCandidates,'Audited queue count mismatch');
+   const exclusionDigest=hash(JSON.stringify([...expected].sort(([a],[b])=>a<b?-1:a>b?1:0)));
+   return {status,rows,exclusionDigest};
   });
  }finally{db.close()}
+}
+export function auditCandidateInventory(path,input,checkpoint){return auditCandidateSnapshot(path,input,checkpoint)}
+// Internal private view, never a feed or eligible recipient list. Require the
+// operator's complete expected exclusion manifest rather than inferring it.
+export function readAuditedCandidateQueue(path,input,checkpoint){
+ check(checkpoint&&typeof checkpoint.csvPath==='string'&&nat(checkpoint.expectedExclusionRevision)&&Array.isArray(checkpoint.expectedInitialCustodyWallets)&&Array.isArray(checkpoint.expectedAdditionalExclusions),'Explicit independent candidate checkpoint and exclusions required');
+ return auditCandidateSnapshot(path,input,checkpoint,true);
 }
 export function importCandidateInventory(path,input,{csvPath,revision,expectedDigest,requirePrivateSource=false}){
  check(nat(revision)&&revision>0,'Explicit saved inventory revision required');
@@ -229,21 +245,17 @@ export function readCandidatePage(path,input,{limit=100,afterRank=0,revision,exc
 }
 // Research ranking is only a tie/order hint; independently indexed finalized
 // devnet trades and delivery exclusions must exist first.
-function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,excludedWallets,limit,cursor=null},mode){
+function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,excludedWallets,limit,cursor=null,candidateCheckpoint},mode){
  check(discoveryScope?.network==='devnet'&&discoveryScope.mode===mode&&deliveryScope?.network==='devnet'&&deliveryScope.mode===mode&&Array.isArray(excludedWallets)&&excludedWallets.length<=MAX_PERSISTED&&excludedWallets.every(canonicalWallet)&&nat(limit)&&limit>0&&limit<=5000,'Invalid candidate observation sources');
  if(mode==='read-only')check(deliveryScope.mint===TESTNET.mint&&deliveryScope.treasury===TESTNET.treasury,'Wrong devnet delivery scope');
  const excluded=[...new Set([...excludedWallets,...fixedExcluded])].sort();
  const d=readDeliveryExclusions(deliveryPath,deliveryScope),r=readDiscoveryRanking(discoveryPath,discoveryScope,{asOf,excludedWallets:[...new Set([...excluded,...d.excludedWallets])]});
  const eligibleObservation=new Set(r.queue.map(x=>x.wallet));
- const c=use(path,input,(db,m)=>tx(db,false,()=>{
-  m=db.prepare('SELECT * FROM metadata').get();const status=counts(db,m);check(m.revision!==null,'Missing candidate import');
+ const selectRows=(status,rows,exclusionDigest=null)=>{
+  check(status.revision!==null,'Missing candidate import');
   const matches=[];
-  // No unbounded SQL IN list or duplicate joins. Only the bounded set of
-  // independently observed wallets can enter the private research view.
-  for(const row of db.prepare('SELECT c.wallet,c.rank FROM candidates c LEFT JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=? AND e.wallet IS NULL ORDER BY c.rank').iterate(m.revision)){
-   if(eligibleObservation.has(row.wallet))matches.push([row.rank,row.wallet]);
-  }
-  const generation=hash(JSON.stringify(ordered([input,discoveryScope,deliveryScope,asOf,excluded,status.revision,status.exclusionRevision,status.digest,r.checkpoints,d.revision,matches])));
+  for(const row of rows)if(eligibleObservation.has(row.wallet))matches.push([row.rank,row.wallet]);
+  const generation=hash(JSON.stringify(ordered([input,discoveryScope,deliveryScope,asOf,excluded,status.revision,status.exclusionRevision,status.digest,exclusionDigest,r.checkpoints,d.revision,matches])));
   let offset=0;
   if(cursor!==null){
    check(cursor?.version===1&&cursor.generation===generation&&cursor.asOf===asOf&&cursor.limit===limit&&nat(cursor.offset)&&cursor.offset>0&&cursor.offset<matches.length&&cursor.offset%limit===0&&cursor.previousRank===matches[cursor.offset-1][0],'Stale or invalid candidate observation cursor');
@@ -252,6 +264,14 @@ function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliverySc
   const selected=matches.slice(offset,offset+limit),end=offset+selected.length;
   const nextCursor=end<matches.length?{version:1,generation,asOf,limit,offset:end,previousRank:selected.at(-1)[0]}:null;
   return {...status,matched:selected.map(x=>x[1]),matchedTotal:matches.length,offset,generation,nextCursor};
+ };
+ let c;
+ if(mode==='read-only'){
+  const audited=readAuditedCandidateQueue(path,input,candidateCheckpoint);
+  c=selectRows(audited.status,audited.rows,audited.exclusionDigest);
+ }else c=use(path,input,(db,m)=>tx(db,false,()=>{
+  m=db.prepare('SELECT * FROM metadata').get();
+  return selectRows(counts(db,m),db.prepare('SELECT c.wallet,c.rank FROM candidates c LEFT JOIN exclusions e ON c.wallet=e.wallet WHERE c.revision=? AND e.wallet IS NULL ORDER BY c.rank').iterate(m.revision));
  }));
  return {inventory:c,discovery:r,delivery:d};
 }
@@ -264,16 +284,17 @@ export function readImportedCandidateSelectionDigest(path,input,opts){
 export function readImportedCandidateObservationPage(path,input,opts){
  const mode=opts?.discoveryScope?.mode;check(['read-only','fixture-only'].includes(mode),'Devnet observation sources required');
  const {inventory}=select(path,input,opts,mode);
- return {network:'devnet',mode,asOf:opts.asOf,inventoryRevision:inventory.revision,matchedTotal:inventory.matchedTotal,offset:inventory.offset,wallets:inventory.matched,nextCursor:inventory.nextCursor,eligibleRecipients:0,transactionsSent:0};
+ return {network:'devnet',mode,candidateCheckpointVerified:mode==='read-only',asOf:opts.asOf,inventoryRevision:inventory.revision,matchedTotal:inventory.matchedTotal,offset:inventory.offset,wallets:inventory.matched,nextCursor:inventory.nextCursor,eligibleRecipients:0,transactionsSent:0};
 }
 // No candidate becomes eligible from a CSV or from these incomplete on-chain
 // observations. Screening/opt-out completeness and review remain mandatory.
 export async function observeImportedCandidates(path,input,opts){
+ opts={...opts,candidateCheckpoint:structuredClone(opts.candidateCheckpoint)};
  const start=select(path,input,opts,'read-only'),{asOf,minimumBalanceLamports,call,clock=Date.now}=opts;
  check(start.discovery.checkpoints.length>0&&start.discovery.checkpoints.every(x=>nat(x.observed_at)&&x.observed_at<=asOf&&asOf-x.observed_at<=300000),'Stale finalized discovery checkpoint');
  const out=await observeDevnetWalletBalances({network:'devnet',mode:'read-only',asOf,priorWatermark:Math.max(...start.discovery.checkpoints.map(x=>x.watermark)),wallets:start.inventory.matched,minimumBalanceLamports,call,clock});
  check(selectionStamp(start)===selectionStamp(select(path,input,opts,'read-only')),'Candidate, discovery or delivery state changed during observation');
- return {...out,importedCandidates:start.inventory.candidates,matchedForObservation:start.inventory.matched.length,totalMatchedCandidates:start.inventory.matchedTotal,observationOffset:start.inventory.offset,nextCursor:start.inventory.nextCursor,selectionDigest:hash(selectionStamp(start)),deliveryHistoryComplete:false,eligibleRecipients:0,transactionsSent:0};
+ return {...out,candidateCheckpointVerified:true,importedCandidates:start.inventory.candidates,matchedForObservation:start.inventory.matched.length,totalMatchedCandidates:start.inventory.matchedTotal,observationOffset:start.inventory.offset,nextCursor:start.inventory.nextCursor,selectionDigest:hash(selectionStamp(start)),deliveryHistoryComplete:false,eligibleRecipients:0,transactionsSent:0};
 }
 // Synthetic budget connection only. Read observed delivery exclusions and
 // finalized trade fixtures; never mark a candidate sent or grant custody.

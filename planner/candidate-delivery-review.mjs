@@ -30,19 +30,19 @@ export async function reviewFundedCandidateObservation(input){
  check(exact(input.assumedFeePerWalletLamports)>0n,'Positive assumed fee ceiling required');
  const begin=clock();check(nat(begin)&&input.asOf<=begin&&begin-input.asOf<=maxAge,'Stale delivery review');
  let reads=0,lastClock=begin;
- const opts={...input,excludedWallets:structuredClone(input.excludedWallets),reviewedAcquisitionSignatures:structuredClone(input.reviewedAcquisitionSignatures),call:async(method,params)=>{
+ const opts={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),excludedWallets:structuredClone(input.excludedWallets),reviewedAcquisitionSignatures:structuredClone(input.reviewedAcquisitionSignatures),call:async(method,params)=>{
   const now=clock();check(allowed.has(method),'Read-only delivery RPC required');
   check(nat(now)&&now>=lastClock&&now-input.asOf<=maxAge,'Delivery read window expired');
   check(reads<maxReadCalls,'Delivery read budget exhausted; discard partial observations');reads++;lastClock=now;
   return call(method,params)
  },clock};
  const funding=await reviewAlignedCandidateFunding(opts);
- check(validFunding(funding),'Invalid aligned funding observation');
- const base={...safe,candidateRevision:funding.candidateRevision,importedCandidates:funding.importedCandidates,fundingWatermark:funding.watermark};
+ check(validFunding(funding)&&funding.candidateCheckpointVerified===true,'Invalid aligned funding observation');
+ const base={...safe,candidateRevision:funding.candidateRevision,candidateCheckpointVerified:funding.candidateCheckpointVerified,importedCandidates:funding.importedCandidates,fundingWatermark:funding.watermark};
  if(!funding.observationTokenCeiling||exact(funding.remainingAccountingLamports)===0n||exact(funding.remainingObservedAcquiredRaw)===0n)return {...base,status:'no-observed-acquisition-coverage',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:false,readCalls:reads};
  const snapshot=await observeImportedCandidates(opts.inventoryPath,opts.inventoryScope,opts);
  const count=snapshot.observations.filter(x=>x.status==='no-herdtest-account-observed').length;
- if(!count)return {...base,status:'no-matching-new-account-observation',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:snapshot.status!=='no-observations',readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation};
+ if(!count){const after=await reviewAlignedCandidateFunding(opts);check(JSON.stringify(after)===JSON.stringify(funding)&&readImportedCandidateSelectionDigest(opts.inventoryPath,opts.inventoryScope,opts)===snapshot.selectionDigest,'Funding or candidate selection changed during review');return {...base,status:'no-matching-new-account-observation',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:snapshot.status!=='no-observations',readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation};}
  check(nat(snapshot.startSlot)&&snapshot.startSlot>=funding.watermark,'Recipient observations precede funding watermark');
  const accounts=await opts.call('getMultipleAccounts',[[TESTNET.treasury,opts.deliveryScope.source,TESTNET.mint],{...finalized,encoding:'jsonParsed',minContextSlot:snapshot.endingSlot}]);
  const slot=accounts?.context?.slot;

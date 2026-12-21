@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TESTNET} from '../analytics.mjs';
-import {canonicalWallet,parseCandidateInventory,initializeCandidateInventory,importCandidateInventory,auditCandidateInventory,readCandidateInventory,appendCandidateExclusions,readCandidatePage,readImportedCandidateObservationPage,previewImportedCandidateFixtures} from './candidate-inventory.mjs';
+import {canonicalWallet,parseCandidateInventory,initializeCandidateInventory,importCandidateInventory,auditCandidateInventory,readAuditedCandidateQueue,readCandidateInventory,appendCandidateExclusions,readCandidatePage,readImportedCandidateObservationPage,previewImportedCandidateFixtures} from './candidate-inventory.mjs';
 import {initializeDiscoveryIndex,ingestDiscoveryFixture} from './discovery-index.mjs';
 import {initializeDeliveryExclusions,appendDeliveryFixtures,readDeliveryExclusions} from './delivery-exclusion-index.mjs';
 const scope={network:'devnet',mode:'candidate-only',campaign:'fixture'};
@@ -38,6 +38,15 @@ test('attributed 24h board candidates require matched provider evidence, never a
  const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
  assert.equal(auditCandidateInventory(path,scope,{csvPath,revision:2,expectedDigest:result.digest}).activeRowsVerified,2);
  assert.equal(put([b,a],2,edit).inserted,0);
+ const sevenActivity='at least 20 swaps in selected 7d board, latest included swap globally Dec 21 12:46 UTC; individual last trade time unknown';
+ const seven={period_days:7,selected_period_days:7,board_updated_utc:'2026-12-21T12:46:13Z',activity_as_reported:sevenActivity,activity_hours_approx:172,source_displayed_trade_count:21};
+ const sevenRow={4:sevenActivity,5:172,6:'7d board; conservative age within 30d',8:7,14:'21'};
+ for(const bad of [{source_displayed_trade_count:19},{source_displayed_trade_count:'21'},{period_days:1},{selected_period_days:1},{activity_hours_approx:24},{activity_as_reported:activity}]){
+  assert.throws(()=>put([b,a],3,(r,i)=>edit(r,i,{...seven,...bad},sevenRow)),/evidence/);
+ }
+ const sevenDay=put([b,a],3,(r,i)=>edit(r,i,seven,sevenRow));
+ assert.equal(sevenDay.candidates,2);assert.equal(sevenDay.eligibleRecipients,0);assert.equal(sevenDay.transactionsSent,0);
+
 });
 test('atomic revision replay, privacy, stale page, refreshed rank, retired wallets, exclusions persist on reopen',t=>{
  const {path,put}=setup(t),[a,b,c]=[1,2,3].map(wallet);
@@ -67,6 +76,10 @@ test('independent private staging audit verifies every active row, exclusions an
  const result=audit();assert.equal(result.activeRowsVerified,4);assert.equal(result.excluded,2);assert.equal(result.pendingCandidates,2);
  assert.equal(result.eligibleRecipients,0);assert.equal(result.transactionsSent,0);assert.equal(result.remoteImported,false);
  assert.deepEqual(readFileSync(path),before);
+ const checkpoint={...opts,expectedInitialCustodyWallets:[]},queue=readAuditedCandidateQueue(path,scope,checkpoint);
+ assert.deepEqual(queue.rows.map(x=>x.wallet),[c,a]);assert.equal(queue.status.pendingCandidates,2);
+ assert.throws(()=>readAuditedCandidateQueue(path,scope,opts),/Explicit independent/);
+
  assert.throws(()=>auditCandidateInventory(first,scope,opts),/revision mismatch/);
  assert.throws(()=>auditCandidateInventory(path,{...scope,campaign:'other'},opts),/scope/);
  assert.throws(()=>auditCandidateInventory(path,scope,{...opts,expectedDigest:'0'.repeat(64)}),/digest mismatch/);
@@ -75,6 +88,7 @@ test('independent private staging audit verifies every active row, exclusions an
  const db=new DatabaseSync(path);t.after(()=>db.close());
  db.prepare('UPDATE candidates SET score=1234 WHERE wallet=?').run(a);
  assert.throws(audit,/Persisted candidate row differs/);
+ assert.throws(()=>readAuditedCandidateQueue(path,scope,checkpoint),/Persisted candidate row differs/);
  assert.throws(()=>put([c,a,b,TESTNET.treasury],2),/Persisted candidate row differs/);
  db.prepare('UPDATE candidates SET score=1 WHERE wallet=?').run(a);
  const oldRow=db.prepare('SELECT * FROM candidates WHERE wallet=?').get(a);
@@ -83,6 +97,10 @@ test('independent private staging audit verifies every active row, exclusions an
  db.prepare('UPDATE candidates SET wallet=?,row_digest=? WHERE wallet=?').run(a,oldRow.row_digest,wallet(999));
  db.prepare('DELETE FROM exclusions WHERE wallet=?').run(b);
  assert.throws(audit,/exclusion count/);
+ assert.throws(()=>readAuditedCandidateQueue(path,scope,checkpoint),/exclusion count/);
+ db.prepare('INSERT INTO exclusions VALUES(?,?)').run(a,'optout');
+ assert.throws(()=>readAuditedCandidateQueue(path,scope,checkpoint),/exclusion differs/);
+ db.prepare('DELETE FROM exclusions WHERE wallet=?').run(a);
  db.prepare('INSERT INTO exclusions VALUES(?,?)').run(b,'optout');
  db.prepare('DELETE FROM exclusions WHERE wallet=?').run(TESTNET.treasury);
  assert.throws(audit,/exclusion count/);
@@ -118,6 +136,7 @@ test('40,497 distinct synthetic research wallets, bounded pagination, bulk repla
  const {dir,path,put}=setup(t),wallets=Array.from({length:40497},(_,i)=>wallet(i));
  const x=put(wallets,1);assert.equal(x.candidates,40497);assert.equal(x.eligibleRecipients,0);
  const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);const audited=auditCandidateInventory(path,scope,{csvPath,revision:1,expectedDigest:x.digest});assert.equal(audited.activeRowsVerified,40497);assert.equal(audited.eligibleRecipients,0);
+ const queue=readAuditedCandidateQueue(path,scope,{csvPath,revision:1,expectedDigest:x.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]});assert.equal(queue.rows.length,40497);assert.equal(new Set(queue.rows.map(r=>r.wallet)).size,40497);
  assert.equal(put(wallets,1).inserted,0);
  let afterRank=0,seen=new Set(),next;
  do{const p=readCandidatePage(path,scope,{limit:5000,afterRank,revision:x.revision,exclusionRevision:x.exclusionRevision});assert(p.rows.length<=5000);for(const r of p.rows){assert(!seen.has(r.wallet));seen.add(r.wallet)}next=p.nextRank;afterRank=next??0}while(next!==null);

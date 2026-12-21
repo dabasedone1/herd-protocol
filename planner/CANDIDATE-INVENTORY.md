@@ -84,3 +84,41 @@ timestamp, attribution, count or missing companion evidence rejects the
 entire import; unknown provider URLs are not accepted. The original CSV and
 its row digests and custody exclusions remain private. No eligibility is
 inferred from these additional research sources.
+
+## Checkpoint-bound funding and candidate observation
+
+The aligned, read-only funding and delivery-observation paths now require
+`candidateCheckpoint` with the separately retained private CSV path,
+revision, expected SHA-256, explicit expected exclusion revision,
+initial custody wallet list and additional exclusion records (both arrays
+must be provided, even if empty). Never populate this manifest by consulting
+the candidate database under review. Missing or changed data aborts rather
+than accepting a matching stored count/digest.
+
+The internal `readAuditedCandidateQueue` reads the pending research rows in
+the same read-only SQLite transaction as the full independent row, scope,
+schema and exclusion verification. The observation cursor binds the exclusion
+content commitment as well as the revision/digest. Funding comparison and
+observation review reopen and re-audit the pinned checkpoint after asynchronous
+reads; an unexpected opt-out, rank change, or same-revision tampering fails
+closed. The returned private aggregate reports whether a candidate checkpoint
+was verified; even a successful result is neither proof of active trading nor
+payment eligibility. The old fixed historical comparison remains an archived
+diagnostic, explicitly not checkpoint verified. The indexed fixture-only
+planning paths retain their synthetic scope.
+
+The mixed archive integration tests use actual historical claim and purchase
+payloads with synthetic current account/recipient observations; they test
+missing manifests, modified same-revision rows, concurrent opt-out and stale
+checkpoint rejection, explicit reviewed opt-out refresh, and a 105-wallet
+bounded cost comparison. The 40,497-row synthetic test verifies the audited
+queue read path at launch-scale. No signing, sending or deployed integration.
+
+The explicitly marked seven-day aggregate board now also supports the
+provider-declared selected seven-day period, at least 20 swaps, and the
+global latest-included swap timestamp (not a wallet timestamp). Its primary
+row must have the matching seven-day profit window and conservative age
+label within 30 days, with an age of at least 168 hours and no more than
+720. The primary/companion period, venue, rank, reported count and activity
+description must agree. A seven-day aggregate must not be interpreted as
+24-hour trading activity.

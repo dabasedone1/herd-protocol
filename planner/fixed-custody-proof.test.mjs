@@ -88,8 +88,9 @@ test('paired journals observe fixed external proof, preserve zero fees/eligibili
  const candidate=['1','1'.repeat(31)+'2','new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo','1','realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21','1','candidate only; onchain payout eligibility, optout and delivery checks pending','[]'];
  await writeFile(csvPath,header+'\n'+candidate.map(x=>'"'+x.replaceAll('"','""')+'"').join(',')+'\n',{mode:0o600});
  initializeCandidateInventory(inventoryPath,inventoryScope);
- importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});initializeDeliveryExclusions(deliveryPath,deliveryScope);
- const reviewInput={...cfg,asOf:101000,inventoryScope,inventoryPath,deliveryScope,deliveryPath,reviewedAcquisitionSignatures:[]};
+ const imported=importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ const candidateCheckpoint={csvPath,revision:1,expectedDigest:imported.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]};
+ const reviewInput={...cfg,asOf:101000,inventoryScope,inventoryPath,candidateCheckpoint,deliveryScope,deliveryPath,reviewedAcquisitionSignatures:[]};
  const funding=await reviewAlignedCandidateFunding(reviewInput);
  assert.equal(funding.importedCandidates,1);assert.equal(funding.remainingAccountingLamports,'0');assert.equal(funding.remainingObservedAcquiredRaw,'0');assert.equal(funding.observationTokenCeiling,0);assert.equal(funding.eligibleRecipients,0);assert.equal(funding.transactionsSent,0);
  const {reviewFundedCandidateObservation}=await import('./candidate-delivery-review.mjs');
