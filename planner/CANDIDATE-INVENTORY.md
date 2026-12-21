@@ -122,3 +122,14 @@ label within 30 days, with an age of at least 168 hours and no more than
 720. The primary/companion period, venue, rank, reported count and activity
 description must agree. A seven-day aggregate must not be interpreted as
 24-hour trading activity.
+
+Cached dEdge wallet research is accepted only from the specific wallet board
+and methodology source with matching companion evidence: seven-day positive
+provider-reported realized SOL, a separate 15-day closed-trade count and sort,
+unknown USD profit/volume (blank in CSV, null in evidence), explicit unaudited
+cost basis, and bounded conservative reported activity age. The report cannot
+postdate its Bali observation date, and the age must account for rounding and
+at least the lag through the start of that observation date. This is a
+consistency lower-bound check, not verification of the provider's claimed age.
+No SOL-to-USD conversion or verified profit is inferred; every wallet remains
+a research candidate subject to separate finalized eligibility checks.

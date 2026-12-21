@@ -48,6 +48,19 @@ test('attributed 24h board candidates require matched provider evidence, never a
  assert.equal(sevenDay.candidates,2);assert.equal(sevenDay.eligibleRecipients,0);assert.equal(sevenDay.transactionsSent,0);
 
 });
+test('cached SOL research remains candidate-only and rejects forged USD, stale activity and mismatched provider windows',t=>{
+ const {path,put}=setup(t),a=wallet(982),source='https://app.dedge.pro/wallets',platform='pumpfun/pumpswap; dEdge provider coverage';
+ const report='2026-12-20T02:00:00Z',activity=`dEdge last trade displayed 2d; cached report updated ${report}; conservative age bound estimates report lag and rounding; 200 closed trades over 15d`;
+ const e={source,platform,period_days:7,metric_window_verified:true,coverage_caveat:'dEdge 7d closed-position realized SOL from cached report; 15d net SOL is not realized PnL; provider copy-check pass, independent cost basis not audited; USD profit and volume unknown',realized_pnl_sol_approx:12,realized_pnl_usd_approx:null,volume_usd_approx:null,activity_as_reported:activity,activity_hours_approx:110,source_displayed_trade_count:200,trade_count_window_days:15,source_rank:2,source_sort:'net_sol_15d',source_methodology:'https://app.dedge.pro/developers',report_updated_utc:report,observed_date_Bali:'2026-12-21',provider_copy_check:'pass',win_rate_pct:65};
+ const edit=(r,override={},primary={})=>Object.assign(r,{3:platform,4:activity,5:110,6:'within 7d; conservative age estimate',7:'provider-reported positive realized SOL over 7d; USD equivalent unknown; cost basis not independently audited',8:'7',9:'',10:'',11:platform,12:'2',13:'net_sol_15d',14:'200',15:source,19:JSON.stringify([{...e,...override}])},primary);
+ const old=put([a],1);
+ for(const override of [{period_days:15},{trade_count_window_days:7},{realized_pnl_usd_approx:100},{volume_usd_approx:0},{realized_pnl_sol_approx:0},{report_updated_utc:'2026-12-22T01:00:00Z'},{activity_hours_approx:1},{activity_hours_approx:169},{source_displayed_trade_count:201},{source_rank:3},{provider_copy_check:'fail'},{coverage_caveat:'verified'}]){
+  assert.throws(()=>put([a],2,r=>edit(r,override)),/evidence/);
+  assert.equal(readCandidateInventory(path,scope).digest,old.digest);
+ }
+ for(const primary of [{9:'0'},{10:'1'},{7:'verified profit'},{8:'15'},{13:'realized'},{19:'[]'},{14:'201'},{5:'111'}])assert.throws(()=>put([a],2,r=>edit(r,{},primary)),/evidence|research row/);
+ const next=put([a],2,r=>edit(r));assert.equal(next.pendingCandidates,1);assert.equal(next.eligibleRecipients,0);assert.equal(next.transactionsSent,0);assert.equal(put([a],2,r=>edit(r)).inserted,0);
+});
 test('atomic revision replay, privacy, stale page, refreshed rank, retired wallets, exclusions persist on reopen',t=>{
  const {path,put}=setup(t),[a,b,c]=[1,2,3].map(wallet);
  let x=put([a,b,c,TESTNET.treasury],1);assert.equal(x.pendingCandidates,3);assert.equal(x.excluded,1);assert.equal(statSync(path).mode&0o777,0o600);
