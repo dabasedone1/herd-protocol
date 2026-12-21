@@ -22,6 +22,23 @@ test('strict canonical wallet decoding, candidate-only CSV and duplicate validat
  for(const edit of [r=>r[0]=2,r=>r[1]='1'.repeat(33),r=>r[18]='eligible',r=>r[15]='https://example.com',r=>r[19]='[{}]',r=>r[16]='2026-02-30'])assert.throws(()=>parseCandidateInventory(csv([wallet(1)],edit)));
  assert.throws(()=>parseCandidateInventory(csv([wallet(1),wallet(1)])),/duplicate/);
 });
+test('attributed 24h board candidates require matched provider evidence, never an individual last-trade assertion',t=>{
+ const {dir,path,put}=setup(t),[a,b]=[wallet(871),wallet(872)];
+ const old=put([a],1),source='https://thrive.fi/leaderboards/photon',platform='photon; provider fee attribution',activity='at least five swaps in 24h board updated Dec 21 13:46 UTC; individual last trade time unknown';
+ const e={source,observed_date_Bali:'2026-12-21',board_updated_utc:'2026-12-21T13:46:00Z',activity_as_reported:activity,activity_hours_approx:25,platform,source_displayed_platform:'photon',period_days:1,selected_period_days:1,metric_window_verified:true,source_sort:'realized',source_displayed_trade_count:'12',source_rank:1,coverage_caveat:'provider-declared board; coverage and PnL not independently audited'};
+ const edit=(row,i,override={},rowOverride={})=>{if(i===0){Object.assign(row,{3:platform,4:activity,5:25,6:'within 7d',7:'provider-reported not independently audited',8:1,11:platform,14:'12',15:source,19:JSON.stringify([{...e,...override}])},rowOverride)}};
+ for(const override of [{period_days:7},{selected_period_days:7},{source_displayed_trade_count:'4'},{source_displayed_platform:'bloom'},{source:'https://thrive.fi/leaderboards/bloom'},{board_updated_utc:'2026-12-22T13:46:00Z'},{board_updated_utc:'2026-12-21T13:47:00Z'},{metric_window_verified:false},{activity_hours_approx:1},{coverage_caveat:'verified profit'}]){
+  assert.throws(()=>put([b,a],2,(r,i)=>edit(r,i,override)),/evidence/);
+  assert.equal(readCandidateInventory(path,scope).digest,old.digest);
+ }
+ for(const override of [{4:'1h'},{14:'13'},{19:'[]'},{5:1},{15:'https://thrive.fi/leaderboards/unknown'}]){
+  assert.throws(()=>put([b,a],2,(r,i)=>edit(r,i,{},override)),/evidence|research row/);
+ }
+ const result=put([b,a],2,edit);assert.equal(result.candidates,2);assert.equal(result.eligibleRecipients,0);assert.equal(result.transactionsSent,0);
+ const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
+ assert.equal(auditCandidateInventory(path,scope,{csvPath,revision:2,expectedDigest:result.digest}).activeRowsVerified,2);
+ assert.equal(put([b,a],2,edit).inserted,0);
+});
 test('atomic revision replay, privacy, stale page, refreshed rank, retired wallets, exclusions persist on reopen',t=>{
  const {path,put}=setup(t),[a,b,c]=[1,2,3].map(wallet);
  let x=put([a,b,c,TESTNET.treasury],1);assert.equal(x.pendingCandidates,3);assert.equal(x.excluded,1);assert.equal(statSync(path).mode&0o777,0o600);

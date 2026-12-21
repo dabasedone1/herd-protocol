@@ -68,3 +68,19 @@ receipt before reporting a successful transfer. Do not transfer the CSV to
 a public endpoint or use it to bypass final on-chain observation or payment
 approval. No eligibility, transactions or remote import are created by this
 audit.
+
+## Provider-attributed aggregate trading boards
+
+The CSV parser also accepts the explicitly scoped Thrive Photon and Bloom
+24-hour leaderboard rows. These rows report aggregate provider fee
+attribution, not an individual wallet's last trade time or audited profit.
+They require matching supplemental evidence: the same venue, board timestamp,
+24-hour selected and reported period, reported trade count of at least five,
+rank and conservative observation age, explicit unknown individual trade
+time, and the provider-coverage caveat. A reported board timestamp or approximate
+age must not be substituted for finalized on-chain trade observations.
+The strict SolanaTracker row format remains unchanged. Invalid board scope,
+timestamp, attribution, count or missing companion evidence rejects the
+entire import; unknown provider URLs are not accepted. The original CSV and
+its row digests and custody exclusions remain private. No eligibility is
+inferred from these additional research sources.
