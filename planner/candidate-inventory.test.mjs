@@ -67,3 +67,28 @@ test('unsigned fixture preview intersects finalized trade and delivery journals,
  await assert.rejects(()=>previewImportedCandidateFixtures(path,scope,{...opts,estimateReserve:async p=>{appendCandidateExclusions(path,scope,[{wallet:wallets[2],reason:'blocked'}]);return 100n*BigInt(p.length)}}),/state changed/);
  assert.equal(readCandidateInventory(path,scope).eligibleRecipients,0);
 });
+
+test('historical actual buyback and delivery receipt bind candidate budget review without crediting opening custody', {skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
+ const {readFileSync}=await import('node:fs');
+ const {reviewFixedImportedFunding}=await import('./candidate-funding-review.mjs');
+ const {readFixedDeliveryObservation}=await import('./buyback-delivery-evidence.mjs');
+ const {importFixedDeliveryHistory}=await import('./delivery-exclusion-index.mjs');
+ const {dir,path,put}=setup(t);
+ put([wallet(100),wallet(101),TESTNET.holders[0]],1);
+ const bundle=JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8')),deliveryScope=readFixedDeliveryObservation(bundle,'analytics').scope,deliveryPath=join(dir,'delivery.sqlite');
+ initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ const input={network:'devnet',mode:'read-only',inventoryPath:path,inventoryScope:scope,deliveryPath,deliveryScope};
+ const missing=reviewFixedImportedFunding(input,bundle);
+ assert.equal(missing.missingDeliveryExclusions,1);assert.equal(missing.observationTokenCeiling,0);
+ assert.equal(importFixedDeliveryHistory(deliveryPath,deliveryScope,bundle,'analytics').newReceipts,1);
+ const r=reviewFixedImportedFunding(input,bundle);
+ assert.equal(r.observedBuybackCount,1);assert.equal(r.observedBuybackRaw,'87122777472');assert.equal(r.observedDeliveredRaw,'10000000');assert.equal(r.remainingObservedAcquiredRaw,'87112777472');
+ assert.equal(r.observedClaimLamports,'27828931');assert.equal(r.observedOneWalletHistoricalDeliveryCostLamports,'760875');assert.equal(r.missingDeliveryExclusions,0);
+ assert.equal(r.importedCandidates,3);assert.equal(r.locallyExcludedCandidates,1);assert.equal(r.observationTokenCeiling,2);assert.equal(r.illustrativeWalletCeilingAtHistoricalCost,2);
+ assert.equal(r.spendableLamports,'0');assert.equal(r.spendableTokenAmount,'0');assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
+ assert.equal(importFixedDeliveryHistory(deliveryPath,deliveryScope,bundle,'analytics').replays,1);
+ assert.deepEqual(reviewFixedImportedFunding(input,bundle),r);
+ assert.throws(()=>reviewFixedImportedFunding({...input,deliveryScope:{...deliveryScope,mint:TESTNET.dbc}},bundle),/scope mismatch/);
+ assert.throws(()=>reviewFixedImportedFunding({...input,network:'mainnet-beta'},bundle),/Devnet|devnet/);
+ assert.throws(()=>reviewFixedImportedFunding(input,{...bundle,receipts:bundle.receipts.slice(1)}));
+});

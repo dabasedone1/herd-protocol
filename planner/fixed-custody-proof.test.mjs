@@ -77,6 +77,25 @@ test('paired journals observe fixed external proof, preserve zero fees/eligibili
  assert.equal(view.treasury.observedExternalCreditLamports,'1000');assert.equal(view.treasury.observedClaimedLamports,'0');
  assert.equal(view.historyCounts.receipts,0);assert.equal(view.historyCounts.ledger,0);assert.equal(view.historyCounts.custodyCredits,1);
  assert.equal(view.transactionsSent,0);assert.equal(view.treasury.claimedLamports,null);
+ // Connect the actual validated journal readback to a private candidate import.
+ // The only synthetic receipt is external funding; it must create no buying budget.
+ const {initializeCandidateInventory,importCandidateInventory}=await import('./candidate-inventory.mjs');
+ const {initializeDeliveryExclusions}=await import('./delivery-exclusion-index.mjs');
+ const {reviewAlignedCandidateFunding}=await import('./candidate-funding-review.mjs');
+ const inventoryPath=join(root,'candidates.sqlite'),csvPath=join(root,'candidates.csv'),deliveryPath=join(root,'delivery.sqlite');
+ const inventoryScope={network:'devnet',mode:'candidate-only',campaign:'fixture'},deliveryScope={network:'devnet',mode:'read-only',campaign:'fixture',mint:TESTNET.mint,treasury:TESTNET.treasury,payer:TESTNET.treasury,source:dbc.baseReceiver};
+ const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json';
+ const candidate=['1','1'.repeat(31)+'2','new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo','1','realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21','1','candidate only; onchain payout eligibility, optout and delivery checks pending','[]'];
+ await writeFile(csvPath,header+'\n'+candidate.map(x=>'"'+x.replaceAll('"','""')+'"').join(',')+'\n',{mode:0o600});
+ initializeCandidateInventory(inventoryPath,inventoryScope);
+ importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ const reviewInput={...cfg,asOf:101000,inventoryScope,inventoryPath,deliveryScope,deliveryPath,reviewedAcquisitionSignatures:[]};
+ const funding=await reviewAlignedCandidateFunding(reviewInput);
+ assert.equal(funding.importedCandidates,1);assert.equal(funding.remainingAccountingLamports,'0');assert.equal(funding.remainingObservedAcquiredRaw,'0');assert.equal(funding.observationTokenCeiling,0);assert.equal(funding.eligibleRecipients,0);assert.equal(funding.transactionsSent,0);
+ await assert.rejects(reviewAlignedCandidateFunding({...reviewInput,asOf:401001}),/Stale/);
+ await assert.rejects(reviewAlignedCandidateFunding({...reviewInput,reviewedAcquisitionSignatures:['unreviewed']}),/Unreviewed/);
+ await assert.rejects(reviewAlignedCandidateFunding({...reviewInput,deliveryScope:{...deliveryScope,mint:TESTNET.dbc}}),/scope mismatch/);
+
 
  const after=await readFile(journal,'utf8'),again=rpc();assert.deepEqual(await run(again),result);assert.equal(again.calls.includes('getTransaction'),false);assert.equal(await readFile(journal,'utf8'),after);
  // A rehashed forged record still fails its normalized accounting checks.
