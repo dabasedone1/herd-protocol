@@ -237,16 +237,70 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  }
  const config=await setup('good'),run=(cfg,r,ex=[])=>refreshAlignedObservations({...cfg,call:r.call,expectedSettlements:ex});
  assert.equal((await readAlignedObservations(config)).reason,'opening-only-no-reviewed-window');
+ const {initializeDevnetReadModel,advanceDevnetReadModel,readDevnetReadModel}=await import('./continuous-devnet-read-model.mjs');
+ const {cleanAnalytics,cleanWallet}=await import('../worker/public-feed.mjs');
+ const {writeFile}=await import('node:fs/promises');
+ const readDir=join(root,'private-model'),cp=join(readDir,'private-devnet-read-model-checkpoint.json');
+ await assert.rejects(initializeDevnetReadModel(readDir,config),/opening-only/);
+ await assert.rejects(advanceDevnetReadModel(readDir,config),/ENOENT/);
  const first=rpc(11),r1=await run(config,first);
  assert.equal(first.calls.filter(x=>x==='getMultipleAccounts').length,1);
  assert.equal(r1.status,'aligned-observations-not-eligibility');assert.equal(r1.sharedIndexReceipts,2);assert.equal(r1.observedInventoryAtomic,'40000000');
+ const initial=await initializeDevnetReadModel(readDir,config),model1=await readDevnetReadModel(readDir,config),view1=model1.readAnalytics();
+ assert.equal(initial.slot,11);assert.equal(view1.historyCounts.receipts,2);assert.equal(view1.treasury.observedClaimedLamports,'300000');assert.equal(view1.metrics.observedPaidLamports,'0');
+ assert.equal(view1.metrics.paidLamports,null);assert.equal(view1.treasury.claimedLamports,null);assert.equal(view1.publicFeedEligible,false);
+ assert.deepEqual(model1.readHistory('receipts',{limit:1}).rows,[view1.history.receipts[0]]);
+ assert.equal(model1.readHistory('receipts',{offset:1,limit:1}).nextOffset,null);
+ const mfile=join(config.mixedDir,'mixed-settlement-readonly.json'),hfile=join(config.holderDir,'holder-cursor-readonly.json');
+ const oldM=await readFile(mfile,'utf8'),oldH=await readFile(hfile,'utf8'),oldCP=await readFile(cp,'utf8');
+ assert.equal((await advanceDevnetReadModel(readDir,config)).status,'unchanged-private-observation');assert.equal(await readFile(cp,'utf8'),oldCP);
+ await assert.rejects(initializeDevnetReadModel(readDir,config),/already exists/);
  const last=rpc(13),r2=await run(config,last,expected);
+ await assert.rejects(readDevnetReadModel(readDir,config),/behind journals/);
+ const advanced=await advanceDevnetReadModel(readDir,config),model2=await readDevnetReadModel(readDir,config),view2=model2.readAnalytics();
+ assert.equal(advanced.slot,13);assert.notEqual(advanced.viewDigest,initial.viewDigest);assert.equal(view2.treasury.observedClaimedLamports,'300000');
+ assert.equal(view2.metrics.observedPaidLamports,'20000');assert.equal(view2.treasury.observedAirdroppedTokens,'10.000000');assert.equal(view2.treasury.observedInventoryTokens,'30.000000');
+ assert.equal(view2.metrics.observedWalletsReached,1);assert.equal(view2.metrics.observedSelfFundedConversions,0);assert.equal(view2.metrics.conversionRate,null);
+ assert.equal(view2.historyCounts.payouts,1);assert.equal(view2.historyCounts.airdrops,1);assert.equal(view2.historyCounts.receipts,2);assert.equal(view2.historyCounts.ledger,5);
+ assert.equal(view2.history.payouts[0].transactionUrl,'https://explorer.solana.com/tx/'+all[3].signature+'?cluster=devnet');
+ const paid=model2.readWallet(a('X')),dropped=model2.readWallet(recipient);
+ assert.equal(paid.records.observedPaidLamports,'20000');assert.equal(paid.records.observedClosingBalance,null);assert.equal(dropped.records.observedClosingBalance,'10.000000');
+ assert.equal(paid.records.earnedLamports,null);assert.equal(dropped.records.rank,null);assert.equal(dropped.records.observedPaidLamports,'0');assert.equal(model2.readWallet(a('K')),null);
+ assert.equal(model2.readWalletHistory(a('X'),'payouts',{limit:1}).rows[0].wallet,a('X'));assert.equal(model2.readWalletHistory(recipient,'payouts').total,0);
+ assert.equal(view2.updatedAt,null);assert.equal(model2.readHistory('receipts').viewDigest,advanced.viewDigest);
+ const env={HERD_PUBLIC_MINT:dbc.mint,HERD_PUBLIC_POOL:dbc.pool};
+ assert.throws(()=>cleanAnalytics({...view2,pool:dbc.pool,updatedAt:Date.now()},env),/Unverified/);
+ assert.throws(()=>cleanWallet({...paid,pool:dbc.pool,updatedAt:Date.now()},env,paid.address),/Unverified/);
+ assert.throws(()=>model2.readHistory('unknown'));assert.throws(()=>model2.readHistory('payouts',{limit:101}));
+ const newCP=await readFile(cp,'utf8'),newM=await readFile(mfile,'utf8'),newH=await readFile(hfile,'utf8');
+ assert.equal((await advanceDevnetReadModel(readDir,config)).status,'unchanged-private-observation');
+ assert.equal(await readFile(cp,'utf8'),newCP);
+ // Restore older valid source journals: the durable projection detects rollback.
+ await writeFile(mfile,oldM);await writeFile(hfile,oldH);
+ await assert.rejects(advanceDevnetReadModel(readDir,config),/regressed/);await assert.rejects(readDevnetReadModel(readDir,config),/regressed/);
+ assert.equal(await readFile(cp,'utf8'),newCP);await writeFile(mfile,newM);await writeFile(hfile,newH);
+ await writeFile(cp+'.tmp','interrupted');await assert.rejects(advanceDevnetReadModel(readDir,config),/Interrupted/);await assert.rejects(readDevnetReadModel(readDir,config),/Interrupted/);await rm(cp+'.tmp');
+ await writeFile(cp+'.lock','busy');await assert.rejects(advanceDevnetReadModel(readDir,config),/EEXIST/);await assert.rejects(readDevnetReadModel(readDir,config),/busy/);await rm(cp+'.lock');
+ await writeFile(cp,newCP.replace(advanced.viewDigest,'0'.repeat(64)));await assert.rejects(readDevnetReadModel(readDir,config),/checksum/);await writeFile(cp,newCP);
+ await assert.rejects(readDevnetReadModel(readDir,{...config,network:'mainnet-beta'}),/Devnet/);
+ assert.deepEqual((await readDevnetReadModel(readDir,config)).readAnalytics(),view2);
+ assert.equal(model1.readAnalytics().slot,11); // immutable historic generation, not restamped current
+ // A different valid journal window partition can reach the same slot with
+ // identical totals, but may not replace the original durable lineage.
+ const fork=await setup('fork');const forkResult=await run(fork,rpc(13),expected);
+ assert.equal(forkResult.watermark,13);assert.deepEqual(forkResult.observedTotals,r2.observedTotals);
+ await assert.rejects(advanceDevnetReadModel(readDir,fork),/lineage fork or rollback/);
+ assert.equal(await readFile(cp,'utf8'),newCP);
+
+
  assert.equal(r2.watermark,13);assert.equal(r2.mixedReceipts,4);assert.equal(r2.holderReceipts,3);assert.equal(r2.matchedReceipts,3);
  assert.equal(r2.observedInventoryAtomic,'30000000');assert.equal(r2.observedTotals.rewardPaidLamports,'20000');assert.equal(r2.observedSponsoredAtomic,'0');assert.equal(r2.eligibleRecipients,0);assert.equal(r2.transactionsSent,0);
  assert.deepEqual(await readAlignedObservations(config),r2);
  assert.deepEqual(await run(config,rpc(13)),r2); // no duplicate recorded or sent
  const timeout=await setup('timeout');await assert.rejects(run(timeout,rpc(11,{timeoutHolder:true})),/fixture holder transport timeout/);
  assert.equal((await readAlignedObservations(timeout)).reason,'watermarks-not-aligned');
+ await assert.rejects(initializeDevnetReadModel(join(root,'timeout-model'),timeout),/watermarks-not-aligned/);
+
  // Explicit later review, with no repeated settlement expectations, recovers
  // the read-only lagging cursor without replaying a completed action.
  assert.equal((await run(timeout,rpc(11))).sharedIndexReceipts,2);

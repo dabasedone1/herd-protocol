@@ -159,7 +159,7 @@ export async function readMixedCursor(dir,input){
 // detailed account/signature material directly through a public website API.
 export async function readMixedCursorEvidence(dir,input){
  const state=await load(dir),{v,c}=verify(state,scope(input));
- return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,observations:state.records.flatMap(r=>r.observations),summary:summary(v,c)};
+ return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,lineage:[state.openingChecksum,...state.records.map(r=>r.checksum)],observations:state.records.flatMap(r=>r.observations),summary:summary(v,c)};
 }
 export async function refreshMixedCursor(dir,input){
  const s=scope(input);check(keys(input,['network','mode','campaign','expectedSettlements','call'])&&typeof input.call==='function','Read-only mixed RPC adapter required');

@@ -71,6 +71,13 @@ test('paired journals observe fixed external proof, preserve zero fees/eligibili
  assert.equal(result.eligibleRecipients,0);assert.equal(result.spendableLamports,'0');assert.equal(result.transactionsSent,0);assert.equal(result.rawReceiptSourceAuthenticated,false);
  assert.equal(good.calls.filter(x=>x==='getTransaction').length,1);
  assert.deepEqual(await readAlignedObservations(cfg),result);
+ const {initializeDevnetReadModel,readDevnetReadModel}=await import('./continuous-devnet-read-model.mjs');
+ const readDir=join(root,'private-model');await initializeDevnetReadModel(readDir,cfg);
+ const view=(await readDevnetReadModel(readDir,cfg)).readAnalytics();
+ assert.equal(view.treasury.observedExternalCreditLamports,'1000');assert.equal(view.treasury.observedClaimedLamports,'0');
+ assert.equal(view.historyCounts.receipts,0);assert.equal(view.historyCounts.ledger,0);assert.equal(view.historyCounts.custodyCredits,1);
+ assert.equal(view.transactionsSent,0);assert.equal(view.treasury.claimedLamports,null);
+
  const after=await readFile(journal,'utf8'),again=rpc();assert.deepEqual(await run(again),result);assert.equal(again.calls.includes('getTransaction'),false);assert.equal(await readFile(journal,'utf8'),after);
  // A rehashed forged record still fails its normalized accounting checks.
  const state=JSON.parse(after),rec=state.records[0];rec.observations[0].observedExternalCreditLamports='1001';

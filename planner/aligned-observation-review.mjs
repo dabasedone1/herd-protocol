@@ -58,6 +58,13 @@ const readPair=async(mixedDir,holderDir,s)=>[await readMixedCursorEvidence(mixed
 export async function readAlignedObservations({mixedDir,holderDir,...input}){
  const s=scope(input),[m,h]=await readPair(mixedDir,holderDir,s);return compare(m,h,s);
 }
+// Internal private read-model input: compare the exact two journal readbacks
+// once, then return that same reviewed pair. Do not expose via HTTP.
+export async function readAlignedObservationEvidence({mixedDir,holderDir,...input}){
+ const s=scope(input),[mixed,holder]=await readPair(mixedDir,holderDir,s),report=compare(mixed,holder,s);
+ check(['aligned-observations-not-eligibility','aligned-no-shared-receipts'].includes(report.status),'Paired read model blocked: '+report.reason);
+ return {mixed,holder,report};
+}
 // Pin both scans to one union getMultipleAccounts context. The wrapper
 // serves only the exact subset queries of the two existing read-only cursors.
 export async function refreshAlignedObservations({mixedDir,holderDir,expectedSettlements,call,...input}){

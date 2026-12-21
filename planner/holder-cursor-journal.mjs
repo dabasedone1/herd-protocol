@@ -100,8 +100,8 @@ export async function initializeHolderCursor(dir,input){
 export async function readHolderCursor(dir,input){return verify(await load(dir),scope(input)).result}
 // Internal detailed evidence, never a public analytics response.
 export async function readHolderCursorEvidence(dir,input){
- const {v,c,result}=verify(await load(dir),scope(input));
- return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,observations:v.observations,summary:result};
+ const state=await load(dir),{v,c,result}=verify(state,scope(input));
+ return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,lineage:[state.openingChecksum,...state.records.map(r=>r.checksum)],observations:v.observations,summary:result};
 }
 export async function refreshHolderCursor(dir,input){
  const s=scope(input);check(keys(input,['network','mode','campaign','call'])&&typeof input.call==='function','Read-only holder RPC adapter required');

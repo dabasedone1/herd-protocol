@@ -29,3 +29,49 @@ HERD_PRIVATE_FIXED_EXPORT=/private/path/herd-devnet-receipts.json node --test *.
 ```
 
 The transport rejects backwards slot/time within one process and conflicting analytics content for the same version; duplicate claim/buyback identities, duplicate wallet+signature drop/payout identities, duplicate leaderboard wallets and duplicate round IDs are rejected. Aggregate multiple movements for the same identity before publication. A multi-recipient packet may share a signature across different wallets. The slot/time watermark is process-local, applies to both endpoints, and is not a durable rollback checkpoint or proof of finality. Production still needs atomic generation publication, durable reconciliation checkpoints, a bounded indexed storage adapter, end-to-end site validation with the verified mainnet ledger, and production-like concurrency/load testing. The private rehearsal's bounded pagination was exercised on 50,000 synthetic rows; a local authenticated HTTP fixture accepted 32 simultaneous requests. Neither is a production capacity claim.
+
+## Continuous private devnet projection checkpoint
+
+`planner/continuous-devnet-read-model.mjs` now consumes the *same* two
+durably read and reconciled mixed/holder journal snapshots through
+`readAlignedObservationEvidence`. It requires both scopes and the closing
+watermark, inventory, overlapping receipt digests and shared index heads to
+agree. A partially advanced pair cannot publish a view. It projects observed
+fee claims, buybacks, delivery amount/cost, payment batches and wallet-specific
+receipts, plus the bounded observed holder balance/lot data. External custody
+credits have a separate history; they are never claim revenue. Counts,
+amounts and conversions refer only to observations since the reviewed opening
+checkpoint (only later self-funded buys count toward observed conversion).
+Unknown lifetime, 24-hour, eligible, entitlement, rank, power and allocation
+fields stay null. No historical fee split is silently changed, and no
+production/current publication timestamp is generated.
+
+Use a separate private directory (0700) and explicit
+`initializeDevnetReadModel(dir,{mixedDir,holderDir,network:'devnet',
+mode:'read-only',campaign})` once, then `advanceDevnetReadModel` and
+`readDevnetReadModel` with the identical scope. The atomic, fsynced
+checkpoint pins both journal opening/head checksums and record indices,
+the observed slot/time and a digest of the normalized projection, **not**
+raw RPC bodies. Advancing requires both previous journal heads still occur
+at the same lineage indices. Regressed or forked journals, changed scope,
+conflicting same-slot data, stale publication, interrupted writes, busy
+locks and corrupt checkpoints fail closed. No-op replay preserves bytes.
+Reads reconstruct from the validated journals, compare the saved checkpoint
+and give a private immutable-generation model with bounded 100-row pages,
+generation digest and per-wallet histories. A missing/unknown wallet has
+no invented zero balance. This deliberately does not serve HTTP or write the
+production read-model directory; it refuses all non-devnet scope.
+
+The durable high-water mark assumes a private single-writer directory and
+retention of the checkpoint. A privileged party capable of rolling back
+all files together is outside this local checksum mechanism; an independent
+durable checkpoint and authenticated finality are still needed for
+production. No automatic pruning or checkpoint reset. The projection is
+bounded at 100,000 normalized history rows (under the existing 32 MiB /
+10,000-observation journal bounds), not a promise of 100k production-wallet
+throughput. Tests exercise two consecutive fixture windows, replay,
+catch-up, partial failure, rollback, fork, tampered checkpoint, wrong
+network, delivery and payout totals, transaction links, recipient isolation,
+and non-revenue custody proof. The prior real fixed receipt projection
+remains a distinct historical test; this new continuous path has not been
+validated with complete actual paired finality evidence.
