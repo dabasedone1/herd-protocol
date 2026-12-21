@@ -37,3 +37,34 @@ The private `readImportedCandidateObservationPage` and `observeImportedCandidate
 A **single** funded coverage comparison supports an explicitly bounded prefix up to 5,000 candidates (100 native accounts per RPC batch). The default 120 RPC read calls cover up to 100 wallets; larger prefixes require explicit `maxReadCalls` (at most 5,100). The entire comparison stops on budget exhaustion, regressing clocks, a stale 5-minute review window, slot drift, inconsistencies or RPC failure; it cannot return partial funding coverage. It calculates the one common observed funding ceiling after all candidates in the prefix have been observed and reports screened/deferred counts. It rejects research continuation cursors: **never sum unrelated page-level budgets or reserve the same funds twice**. More than one funded review is not a settlement; no payment is authorized. Actual 5,000-wallet RPC feasibility depends on the provider and the strict finalized-slot/time window.
 
 The optional archive test replays the same two historical receipts while supplying 105 distinct synthetic trader observations. It validates two native-account batches (100 and 5), one shared illustrative ceiling of 4 wallets/3,043,500 lamports, a default-budget 100-wallet review, read-only continuation for the remaining five, rejection of a continuation in the funded review, and failure without retry or partial results when the read budget is exhausted. These are synthetic account/rent/trader observations, not live recipient verification or a new transaction.
+
+## Independent offline staging audit
+
+`auditCandidateInventory` takes the private database path, the exact devnet
+candidate-only scope, and a separately retained private CSV path, expected
+revision and SHA-256 digest. Supply the independently retained expected
+exclusion revision, initial custody keys and any subsequently appended
+exclusion records. Do not obtain these expected values from the database
+being audited. A new database can pin reviewed additional initial custody
+keys through `initializeCandidateInventory(..., {initialCustodyWallets})`;
+later exclusions still use the append-only API. Keep the private custody
+manifest outside GitHub and out of logs.
+
+The audit opens the database read-only, checks the candidate-only schema,
+SQLite integrity and foreign-key checks, independently parses the exact saved
+CSV, and compares every active row (including evidence digest and ranking)
+and every exclusion against the separate checkpoint. It verifies the active
+generation only, not retired research history or actual trading eligibility.
+Import replay also compares active rows instead of trusting the recorded
+digest/count; a new import checks the written rows before committing. Missing
+fixed custody exclusions block candidate readback and selection.
+
+Run the audit on a private, quiescent staging copy with mode 0600 in a 0700
+directory and use only the aggregate result. Synthetic tests cover 40,497 rows,
+rank refresh, interrupted or altered writes, replay, stale scope/checkpoints,
+missing exclusions and row tampering. Audit success on a local copy is not
+proof of remote delivery; obtain a separate authenticated remote staging
+receipt before reporting a successful transfer. Do not transfer the CSV to
+a public endpoint or use it to bypass final on-chain observation or payment
+approval. No eligibility, transactions or remote import are created by this
+audit.

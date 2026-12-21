@@ -1,8 +1,8 @@
 // Private research-candidate import. Never an eligibility, payment or signer store.
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import {readSync,lstatSync,fstatSync,openSync,closeSync,constants} from 'node:fs';
-import {dirname} from 'node:path';
+import {readSync,lstatSync,fstatSync,openSync,closeSync,constants,realpathSync} from 'node:fs';
+import {dirname,resolve} from 'node:path';
 import {TESTNET} from '../analytics.mjs';
 import {SIGNER_SCOPE} from './fixed-receipt-reconcile.mjs';
 import {readDiscoveryRanking} from './discovery-index.mjs';
@@ -66,15 +66,19 @@ export function parseCandidateInventory(bytes){
  check(rows.length>0&&Math.max(...ranks)===rows.length,'Ranks must form a complete contiguous checkpoint');
  return {digest:hash(bytes),rows};
 }
-function privateParent(path){const s=lstatSync(dirname(path));check(s.isDirectory()&&(s.mode&0o077)===0,'Private candidate database directory required')}
+function privateParent(path){const parent=dirname(resolve(path)),s=lstatSync(parent);check(s.isDirectory()&&(s.mode&0o077)===0&&realpathSync(parent)===parent,'Private candidate database directory required')}
 function open(path){
- privateParent(path);const s=lstatSync(path);check(s.isFile()&&(s.mode&0o077)===0,'Private candidate database required');
+ privateParent(path);const s=lstatSync(path);check(s.isFile()&&s.nlink===1&&(s.mode&0o077)===0,'Private candidate database required');
  const db=new DatabaseSync(path);db.exec('PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000');return db;
 }
 function tx(db,write,fn){db.exec(write?'BEGIN IMMEDIATE':'BEGIN');try{const r=fn();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
 function use(path,input,fn){const s=scopes(input),db=open(path);try{const row=db.prepare('SELECT * FROM metadata').get();check(row?.version===1&&row.scope_hash===hash(JSON.stringify(s)),'Candidate scope mismatch');return fn(db,row)}finally{db.close()}}
-export function initializeCandidateInventory(path,input){
- const s=scopes(input);privateParent(path);closeSync(openSync(path,'wx',0o600));const db=open(path);
+function initialCustodyExclusions(extra){
+ check(Array.isArray(extra)&&extra.length<=1000&&extra.every(canonicalWallet)&&new Set(extra).size===extra.length&&extra.every(w=>!fixedExcluded.includes(w)),'Invalid private initial custody exclusions');
+ return [...fixedExcluded,...extra];
+}
+export function initializeCandidateInventory(path,input,{initialCustodyWallets=[]}={}){
+ const s=scopes(input),custodyExclusions=initialCustodyExclusions(initialCustodyWallets);privateParent(path);closeSync(openSync(path,'wx',0o600));const db=open(path);
  try{tx(db,true,()=>{
   db.exec(`CREATE TABLE metadata(version INTEGER NOT NULL, scope_hash TEXT NOT NULL, revision INTEGER, exclusion_revision INTEGER NOT NULL);
     CREATE TABLE imports(revision INTEGER PRIMARY KEY,digest TEXT NOT NULL, count INTEGER NOT NULL,latest_date TEXT NOT NULL);
@@ -82,10 +86,15 @@ export function initializeCandidateInventory(path,input){
     CREATE UNIQUE INDEX candidate_generation_rank ON candidates(revision,rank);
     CREATE TABLE exclusions(wallet TEXT PRIMARY KEY,reason TEXT NOT NULL);`);
   db.prepare('INSERT INTO metadata VALUES(1,?,NULL,0)').run(hash(JSON.stringify(s)));
-  const add=db.prepare('INSERT INTO exclusions VALUES(?,?)');for(const w of fixedExcluded){check(canonicalWallet(w),'Invalid fixed custody key');add.run(w,'custody')}
+  const add=db.prepare('INSERT INTO exclusions VALUES(?,?)');for(const w of custodyExclusions){check(canonicalWallet(w),'Invalid fixed custody key');add.run(w,'custody')}
  })}finally{db.close()}
 }
+function checkFixedExclusions(db){
+ const get=db.prepare('SELECT reason FROM exclusions WHERE wallet=?');
+ check(fixedExcluded.every(w=>get.get(w)?.reason==='custody'),'Required custody exclusion missing or altered');
+}
 const counts=(db,meta)=>{
+ checkFixedExclusions(db);
  const live=db.prepare('SELECT COUNT(*) AS n FROM candidates WHERE revision=?').get(meta.revision).n;
  const imported=meta.revision===null?null:db.prepare('SELECT * FROM imports WHERE revision=?').get(meta.revision);
  check(meta.revision===null?live===0:imported?.count===live,'Candidate revision count mismatch');
@@ -109,12 +118,68 @@ export function readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSo
  }finally{closeSync(fd)}
  return parsed;
 }
+// Compare the independently parsed checkpoint to every active persisted row,
+// not merely its recorded import digest or total. All error messages are
+// aggregate-only: no candidate address, rank or source is disclosed.
+function verifyActiveCandidateRows(db,meta,parsed,revision){
+ check(meta.revision===revision,'Candidate checkpoint revision mismatch');
+ const {digest,rows}=parsed,latestDate=rows.reduce((d,r)=>r.observedDate>d?r.observedDate:d,'');
+ const imp=db.prepare('SELECT * FROM imports WHERE revision=?').get(revision);
+ check(imp?.digest===digest&&imp.count===rows.length&&imp.latest_date===latestDate,'Candidate checkpoint metadata mismatch');
+ const expected=[...rows].sort((a,b)=>a.rank-b.rank);let i=0;
+ for(const x of db.prepare('SELECT * FROM candidates WHERE revision=? ORDER BY rank').iterate(revision)){
+  const r=expected[i++];
+  check(r&&x.wallet===r.wallet&&x.revision===revision&&x.rank===r.rank&&x.score===r.score&&x.source===r.source&&x.observed_date===r.observedDate&&x.activity_hours===r.activityHours&&x.row_digest===r.rowDigest,'Persisted candidate row differs from independent checkpoint');
+ }
+ check(i===rows.length,'Persisted candidate count differs from independent checkpoint');
+}
+const reason=x=>['custody','optout','blocked','reserved'].includes(x);
+function expectedExclusions(rev,initial,additional){
+ check(nat(rev)&&Array.isArray(additional)&&additional.length<=MAX_PERSISTED&&additional.every(e=>canonicalWallet(e.wallet)&&reason(e.reason)),'Independent exclusion evidence required');
+ const expected=new Map(initialCustodyExclusions(initial).map(w=>[w,'custody']));
+ for(const e of additional){check(!expected.has(e.wallet),'Independent exclusion evidence duplicated');expected.set(e.wallet,e.reason)}
+ check((rev===0)===(additional.length===0)&&rev<=additional.length,'Independent exclusion revision mismatch');
+ return expected;
+}
+// Explicit offline staging audit, against the independently retained private
+// CSV and reviewed exclusions; never derive expected data from the staged DB.
+// Read-only, bounded, aggregate result. Old inactive research rows are not
+// authenticated by this active-generation check and confer no eligibility.
+export function auditCandidateInventory(path,input,{csvPath,revision,expectedDigest,expectedExclusionRevision=0,expectedInitialCustodyWallets=[],expectedAdditionalExclusions=[]}={}){
+ const s=scopes(input);
+ check(nat(revision)&&revision>0&&typeof expectedDigest==='string'&&/^[a-f0-9]{64}$/.test(expectedDigest),'Independent saved candidate checkpoint required');
+ const parsed=readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSource:true});
+ const expected=expectedExclusions(expectedExclusionRevision,expectedInitialCustodyWallets,expectedAdditionalExclusions);
+ privateParent(path);const f=lstatSync(path);
+ check(f.isFile()&&f.nlink===1&&(f.mode&0o077)===0&&f.size>0&&f.size<=256*1024*1024,'Private bounded unlinked candidate database required');
+ const db=new DatabaseSync(path,{readOnly:true});
+ try{
+  db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  return tx(db,false,()=>{
+   const schema=db.prepare("SELECT name,type FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+   check(JSON.stringify(schema.map(x=>[x.name,x.type]))===JSON.stringify([['candidate_generation_rank','index'],['candidates','table'],['exclusions','table'],['imports','table'],['metadata','table']]),'Unexpected candidate-only database schema');
+   const integrity=db.prepare('PRAGMA integrity_check(1)').get();
+   check(integrity?.integrity_check==='ok'&&db.prepare('PRAGMA foreign_key_check').get()===undefined,'Candidate database integrity check failed');
+   check(db.prepare('SELECT COUNT(*) AS n FROM metadata').get().n===1,'Candidate metadata count mismatch');
+   const m=db.prepare('SELECT * FROM metadata').get();
+   check(m.version===1&&m.scope_hash===hash(JSON.stringify(s))&&m.exclusion_revision===expectedExclusionRevision,'Independent candidate scope or exclusion revision mismatch');
+   verifyActiveCandidateRows(db,m,parsed,revision);
+   let actual=0;
+   for(const e of db.prepare('SELECT * FROM exclusions').iterate()){
+    check(++actual<=expected.size&&expected.get(e.wallet)===e.reason,'Persisted exclusion differs from independent evidence');
+   }
+   check(actual===expected.size,'Persisted exclusion count differs from independent evidence');
+   check(db.prepare('SELECT COUNT(*) AS n FROM candidates').get().n<=MAX_PERSISTED,'Candidate history capacity exceeded');
+   return {...counts(db,m),status:'matches-independent-active-candidate-checkpoint',activeRowsVerified:parsed.rows.length,exclusionsVerified:actual,remoteImported:false};
+  });
+ }finally{db.close()}
+}
 export function importCandidateInventory(path,input,{csvPath,revision,expectedDigest,requirePrivateSource=false}){
  check(nat(revision)&&revision>0,'Explicit saved inventory revision required');
  const {digest,rows}=readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSource}),latestDate=rows.reduce((d,r)=>r.observedDate>d?r.observedDate:d,'');
  return use(path,input,(db,m)=>tx(db,true,()=>{
   const current=db.prepare('SELECT * FROM metadata').get();
-  if(current.revision===revision){const r=counts(db,current);check(r.digest===digest,'Conflicting candidate revision replay');return {...r,status:'unchanged-candidate-inventory',inserted:0}}
+  if(current.revision===revision){const r=counts(db,current);check(r.digest===digest,'Conflicting candidate revision replay');verifyActiveCandidateRows(db,current,{digest,rows},revision);return {...r,status:'unchanged-candidate-inventory',inserted:0}}
   check(current.revision===null||revision>current.revision,'Candidate revision regressed');
   if(current.revision!==null)check(latestDate>=db.prepare('SELECT latest_date FROM imports WHERE revision=?').get(current.revision).latest_date,'Candidate observation date regressed');
   db.prepare('INSERT INTO imports VALUES(?,?,?,?)').run(revision,digest,rows.length,latestDate);
@@ -122,6 +187,7 @@ export function importCandidateInventory(path,input,{csvPath,revision,expectedDi
   for(const r of rows)add.run(r.wallet,revision,r.rank,r.score,r.source,r.observedDate,r.activityHours,r.rowDigest);
   check(db.prepare('SELECT COUNT(*) AS n FROM candidates').get().n<=MAX_PERSISTED,'Candidate history capacity exceeded');
   db.prepare('UPDATE metadata SET revision=?').run(revision);
+  verifyActiveCandidateRows(db,{...current,revision},{digest,rows},revision);
   return {...counts(db,{...current,revision}),status:'imported-candidates-only',inserted:rows.length};
  }));
 }
