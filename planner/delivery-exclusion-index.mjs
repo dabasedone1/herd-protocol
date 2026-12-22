@@ -20,7 +20,7 @@ function scope(c){
  return {network:'devnet',mode:c.mode,campaign:c.campaign,mint:c.mint,treasury:c.treasury,payer:c.payer,source:c.source};
 }
 function open(path){
- const f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&(f.mode&0o077)===0,'Private regular delivery index required');
+ const f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&(f.mode&0o077)===0,'Private regular delivery index required');
  const db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');return db;
 }
 function tx(db,write,fn){db.exec(write?'BEGIN IMMEDIATE':'BEGIN');try{const r=fn();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
@@ -60,12 +60,13 @@ export function reviewDeliveryObservation(input,r,sourceKind){
  check(audit.recipientCount===recipients.length,'Delivery count mismatch');
  return {signature:r.signature,slot:r.slot,time:r.time,sourceKind,recipients:recipients.sort((a,b)=>sort(a.wallet,b.wallet)),feeLamports:audit.feeLamports,rentLamports:audit.rentLamports,receiptFingerprint:hash(t),rawReceiptSourceAuthenticated:false,transactionsSent:0};
 }
-function append(path,input,records,sourceKind){
- check(Array.isArray(records)&&records.length>0&&records.length<=5000,'Invalid delivery receipt batch');
+function append(path,input,records,sourceKind,pins){
+ check(Array.isArray(records)&&(pins||records.length>0)&&records.length<=5000,'Invalid delivery receipt batch');
  // A malformed receipt blocks the entire append. No partial history writes.
  const rows=records.map(r=>reviewDeliveryObservation(input,r,sourceKind));
  check(rows.reduce((n,r)=>n+r.recipients.length,0)<=5000,'Delivery observation batch exceeds bound');
- return use(path,input,db=>tx(db,true,()=>{
+ return use(path,input,(db,s)=>tx(db,true,()=>{
+  if(pins)check(summarizeDeliveryIndex(db,s).revision===pins.prior,'Independent prior delivery exclusion checkpoint mismatch');
   const get=db.prepare('SELECT fingerprint FROM receipts WHERE signature=?'),put=db.prepare('INSERT INTO receipts VALUES(?,?,?,?,?,?)'),add=db.prepare('INSERT INTO deliveries VALUES(?,?,?)');
   let newReceipts=0,replays=0;
   for(const r of rows){
@@ -75,7 +76,9 @@ function append(path,input,records,sourceKind){
    for(const p of r.recipients)add.run(r.signature,p.wallet,p.destination);
    newReceipts++;
   }
-  return {status:'delivery-exclusions-observed',newReceipts,replays,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
+  const next=pins?summarizeDeliveryIndex(db,s):null;
+  if(pins)check(next.revision===pins.next,'Independent next delivery exclusion checkpoint mismatch');
+  return {status:'delivery-exclusions-observed',newReceipts,replays,...(pins?{revision:next.revision,receiptCount:next.receiptCount,deliveryCount:next.deliveryCount,repeatDeliveryCount:next.repeatDeliveryCount,checkpointTransitionVerified:true}:{}),rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
  }));
 }
 export function appendDeliveryFixtures(path,input,records){
@@ -86,6 +89,11 @@ export function appendDeliveryFixtures(path,input,records){
 export function appendObservedDeliveryReceipts(path,input,records){
  check(input?.mode==='read-only','Devnet receipt observations only');return append(path,input,records,'observed-rpc');
 }
+// A reviewed no-new-delivery window is allowed, but never changes the pin.
+export function appendCheckpointBoundDeliveryObservations(path,input,records,transition){
+ check(input?.mode==='read-only'&&transition&&Object.keys(transition).length===2&&['prior','next'].every(k=>typeof transition[k]==='string'&&/^[a-f0-9]{64}$/.test(transition[k])),'Independent delivery exclusion transition required');
+ return append(path,input,records,'observed-rpc',structuredClone(transition));
+}
 export function importFixedDeliveryHistory(path,input,bundle,campaign){
  check(input?.mode==='read-only','Fixed operator evidence requires read-only index');
  const fixed=readFixedDeliveryObservation(bundle,campaign);
@@ -93,17 +101,23 @@ export function importFixedDeliveryHistory(path,input,bundle,campaign){
  return append(path,input,[fixed.receipt],'operator-fixed-export');
 }
 function summarizeDeliveryIndex(db,s){
-  const receipts=db.prepare('SELECT signature,fingerprint,recipient_count FROM receipts ORDER BY signature LIMIT 200001').all();
-  check(receipts.length<=200000,'Delivery history capacity exceeded');
+  const receipts=db.prepare('SELECT signature,fingerprint,slot,time,source_kind,recipient_count FROM receipts ORDER BY signature LIMIT 200001').all();
+  const valid=s.mode==='fixture-only'?id:x=>base58(x,32,44),validSig=s.mode==='fixture-only'?id:x=>base58(x,64,88);
+  check(receipts.length<=200000&&receipts.every(r=>validSig(r.signature)&&typeof r.fingerprint==='string'&&/^[a-f0-9]{64}$/.test(r.fingerprint)&&uint(r.slot)&&uint(r.time)&&uint(r.recipient_count)&&r.recipient_count>0&&r.recipient_count<=5000&&(s.mode==='fixture-only'?r.source_kind==='fixture':['operator-fixed-export','observed-rpc'].includes(r.source_kind))),'Invalid delivery receipt metadata or capacity');
   const count=db.prepare('SELECT COUNT(*) AS n FROM deliveries').get().n;
   check(count<=1000000&&count===receipts.reduce((n,r)=>n+r.recipient_count,0),'Delivery index record count or capacity mismatch');
   const counts=db.prepare('SELECT signature,COUNT(*) AS n FROM deliveries GROUP BY signature ORDER BY signature').all();
   check(counts.length===receipts.length&&counts.every((r,i)=>r.signature===receipts[i].signature&&r.n===receipts[i].recipient_count),'Per-receipt delivery count mismatch');
-  const revision=createHash('sha256');revision.update(JSON.stringify(receipts.map(r=>[r.signature,r.fingerprint,r.recipient_count])));
-  for(const r of db.prepare('SELECT signature,wallet,destination FROM deliveries ORDER BY signature,wallet').iterate())revision.update(JSON.stringify([r.signature,r.wallet,r.destination]));
+  // V2 commits every persisted fact and scope, including metadata omitted by v1.
+  const revision=createHash('sha256');revision.update(JSON.stringify(['delivery-exclusion-v2',s])+'\n');
+  for(const r of receipts)revision.update(JSON.stringify(['receipt',r.signature,r.fingerprint,r.slot,r.time,r.source_kind,r.recipient_count])+'\n');
+  for(const r of db.prepare('SELECT signature,wallet,destination FROM deliveries ORDER BY signature,wallet').iterate()){
+   check(validSig(r.signature)&&valid(r.wallet)&&valid(r.destination),'Invalid delivery recipient row');
+   revision.update(JSON.stringify(['delivery',r.signature,r.wallet,r.destination])+'\n');
+  }
   const rows=db.prepare('SELECT wallet,COUNT(*) AS n FROM deliveries GROUP BY wallet ORDER BY wallet LIMIT 200001').all();
   check(rows.length<=200000,'Delivery exclusion capacity exceeded');
-  return {network:'devnet',mode:s.mode,campaign:s.campaign,mint:s.mint,treasury:s.treasury,receiptCount:receipts.length,deliveryCount:count,repeatDeliveryCount:count-rows.length,excludedWallets:rows.map(r=>r.wallet),revision:revision.digest('hex'),rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
+  return {network:'devnet',mode:s.mode,campaign:s.campaign,mint:s.mint,treasury:s.treasury,receiptCount:receipts.length,deliveryCount:count,repeatDeliveryCount:count-rows.length,excludedWallets:rows.map(r=>r.wallet),revision:revision.digest('hex'),revisionSchema:2,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
 }
 export function readDeliveryExclusions(path,input){
  return use(path,input,(db,s)=>tx(db,false,()=>summarizeDeliveryIndex(db,s)));

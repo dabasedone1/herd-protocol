@@ -12,6 +12,7 @@ import {initializeHolderCursor} from './holder-cursor-journal.mjs';
 import {refreshAlignedObservations,readAlignedObservationEvidence} from './aligned-observation-review.mjs';
 import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
 import {reviewStagedReservedAlignedFunding,reviewStagedReservedFundedObservation} from '../ops/staged-candidate-bridge.mjs';
+import {initializeDeliveryExclusions,readDeliveryExclusions,appendObservedDeliveryReceipts,appendCheckpointBoundDeliveryObservations,reviewDeliveryObservation} from './delivery-exclusion-index.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
 import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel} from './indexed-devnet-read-model.mjs';
@@ -223,6 +224,58 @@ export async function advancePairedSequenceIndex(file,proposal,windows,transitio
  check(transition&&Object.hasOwn(transition,'prior')&&Object.hasOwn(transition,'next')&&(transition.prior===null||transition.prior&&typeof transition.prior==='object')&&transition.next&&typeof transition.next==='object','Explicit independent sequence checkpoints required');
  const guard=structuredClone(transition),fixed=pinSequence(proposal,windows,guard.expectedSequenceDigest),scope=indexScope(fixed.proposal);
  return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({...await advanceCheckpointBoundDevnetModel(file,scope,pair,{prior:guard.prior,next:guard.next}),sequenceDigest:guard.expectedSequenceDigest,windows:fixed.windows.length,...indexSafety}));
+}
+// Recover only the delivery receipts admitted by BOTH replayed journals.
+// Match the exact transaction digest, not a caller-supplied wallet list or
+// a transaction merely present in the captured RPC response.
+async function pairedDeliveryRecords(fixed,pair){
+ const {mixed,holder,report}=await readAlignedObservationEvidence(pair);
+ const claim=mixed.config.claimScopes[0],scope={network:'devnet',mode:'read-only',campaign:mixed.config.campaign,mint:holder.config.mint,treasury:holder.config.treasury,payer:holder.config.treasury,source:claim.baseReceiver};
+ const observed=mixed.observations.filter(o=>o.kind==='expected-delivery'),wanted=new Map(observed.map(o=>[o.signature,o])),found=new Map();
+ for(const w of fixed.windows)for(const row of w.reads){
+  if(row.method!=='getTransaction'||!wanted.has(row.params[0]))continue;
+  const o=wanted.get(row.params[0]),tx=row.result;
+  check(tx?.slot===o.slot&&tx.blockTime*1000===o.time&&tx.transaction?.signatures?.[0]===o.signature&&fingerprint(tx)===o.receiptDigest,'Paired delivery raw receipt mismatch');
+  found.set(o.signature,{signature:o.signature,slot:o.slot,time:o.time,finalized:true,tx});
+ }
+ const records=observed.map(o=>{
+  const raw=found.get(o.signature);check(raw,'Missing paired delivery raw receipt');
+  const evidence=reviewDeliveryObservation(scope,raw,'observed-rpc');
+  const order=x=>x.map(p=>[p.wallet,p.destination]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
+  check(JSON.stringify(order(evidence.recipients))===JSON.stringify(order(o.recipients))&&evidence.feeLamports===o.transactionFeeLamports&&evidence.rentLamports===o.rentLamports,'Paired delivery reconciliation mismatch');
+  return raw;
+ });
+ check(records.length<=5000&&records.reduce((n,r)=>n+wanted.get(r.signature).recipients.length,0)<=5000,'Paired delivery append work bound');
+ return {scope,records,watermark:report.watermark};
+}
+// Recompute proposed prior/next from a private disposable index, only for
+// deliveries within the reviewed opening + prefix. Earlier delivery history
+// needs separate retained evidence; absence is never proof of a new wallet.
+export async function derivePairedSequenceDeliveryWitness(proposal,windows,expectedSequenceDigest,priorWindowCount=0){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest);
+ check(nat(priorWindowCount)&&priorWindowCount<=fixed.windows.length,'Invalid paired delivery prefix');
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>{
+  const {scope,records,watermark}=await pairedDeliveryRecords(fixed,pair);
+  const dir=await mkdtemp(join(tmpdir(),'herd-delivery-witness-')),path=join(dir,'delivery.sqlite');
+  try{
+   initializeDeliveryExclusions(path,scope);
+   const priorSlot=priorWindowCount?fixed.windows[priorWindowCount-1].summary.watermark:fixed.proposal.mixed.opening.slot;
+   const priorRows=records.filter(r=>r.slot<=priorSlot),newRows=records.filter(r=>r.slot>priorSlot);
+   if(priorRows.length)appendObservedDeliveryReceipts(path,scope,priorRows);
+   const prior=readDeliveryExclusions(path,scope).revision;
+   if(newRows.length)appendObservedDeliveryReceipts(path,scope,newRows);
+   const next=readDeliveryExclusions(path,scope);
+   return {sequenceDigest:expectedSequenceDigest,priorWindowCount,watermark,prior,next:next.revision,receiptCount:next.receiptCount,deliveryCount:next.deliveryCount,repeatDeliveryCount:next.repeatDeliveryCount,...indexSafety};
+  }finally{await rm(dir,{recursive:true,force:true})}
+ });
+}
+export async function advancePairedSequenceDeliveryExclusions(file,proposal,windows,transition){
+ check(transition&&Object.keys(transition).length===3&&['expectedSequenceDigest','prior','next'].every(k=>typeof transition[k]==='string'&&/^[a-f0-9]{64}$/.test(transition[k])),'Explicit independent paired delivery transition required');
+ const guard=structuredClone(transition),fixed=pinSequence(proposal,windows,guard.expectedSequenceDigest);
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>{
+  const {scope,records,watermark}=await pairedDeliveryRecords(fixed,pair);
+  return {...appendCheckpointBoundDeliveryObservations(file,scope,records,{prior:guard.prior,next:guard.next}),sequenceDigest:guard.expectedSequenceDigest,watermark,...indexSafety};
+ });
 }
 // Derive a proposed pair pin without inspecting candidate or reservation
 // storage. Retain it separately before reviewing those sources. The pin

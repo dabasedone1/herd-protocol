@@ -221,9 +221,9 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  // Join those same real historical receipt shapes to a private candidate
  // snapshot. One historical delivered wallet and one synthetic candidate
  // must stay separate from eligibility; no new delivery is proposed.
- const {reviewStagedReservedPairedSequence}=await import('./validate-live-pair.mjs');
+ const {reviewStagedReservedPairedSequence,derivePairedSequenceDeliveryWitness,advancePairedSequenceDeliveryExclusions}=await import('./validate-live-pair.mjs');
  const {initializeCandidateInventory,importCandidateInventory}=await import('./candidate-inventory.mjs');
- const {initializeDeliveryExclusions,readDeliveryExclusions,appendObservedDeliveryReceipts}=await import('./delivery-exclusion-index.mjs');
+ const {initializeDeliveryExclusions,readDeliveryExclusions}=await import('./delivery-exclusion-index.mjs');
  const {createHash}=await import('node:crypto');
  const inventoryPath=join(root,'candidate.sqlite'),deliveryPath=join(root,'delivery.sqlite'),csvPath=join(root,'candidates.csv');
  const inventoryScope={network:'devnet',mode:'candidate-only',campaign:'archive-fixture-private-candidates'},deliveryScope={...scope,campaign:s.campaign,payer:treasury};
@@ -236,7 +236,32 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const stagedBytes=readFileSync(inventoryPath),transfer={manifest:{sha256:createHash('sha256').update(stagedBytes).digest('hex'),bytes:stagedBytes.length,candidates:2},checkpoint:{csvPath,revision:1,expectedDigest:imported.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]}};
  const candidateInput=()=>({...s,asOf:reward.time+1,inventoryPath,inventoryScope,deliveryPath,deliveryScope,reviewedAcquisitionSignatures:[buyback.signature],reservationReview:{reservation,expectedPair,expectedDeliveryRevision:readDeliveryExclusions(deliveryPath,deliveryScope).revision}});
  await assert.rejects(reviewStagedReservedPairedSequence(proposal,chain,sequenceDigest,candidateInput(),transfer),/Paired delivery receipt missing/);
- appendObservedDeliveryReceipts(deliveryPath,deliveryScope,[{...observations[0],time:drop.time,finalized:true}]);
+ // Build independent exclusion commitments from the complete paired replay,
+ // not from the destination index; no separate manually curated receipt list.
+ const openingWitness=await derivePairedSequenceDeliveryWitness(proposal,[chain[0]],pairedTranscriptSequenceDigest([chain[0]]));
+ assert.equal(openingWitness.receiptCount,0);assert.equal(openingWitness.prior,openingWitness.next);
+ const witness=await derivePairedSequenceDeliveryWitness(proposal,chain,sequenceDigest,1);
+ assert.equal(witness.receiptCount,1);assert.equal(witness.deliveryCount,1);assert.equal(witness.prior,openingWitness.next);
+ assert.equal(witness.transactionsSent,0);assert.equal(witness.rawReceiptSourceAuthenticated,false);assert(!JSON.stringify(witness).includes(recipient));
+ const transition={expectedSequenceDigest:sequenceDigest,prior:witness.prior,next:witness.next};
+ assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).revision,witness.prior);
+ await assert.rejects(advancePairedSequenceDeliveryExclusions(deliveryPath,proposal,chain,{...transition,expectedSequenceDigest:'0'.repeat(64)}),/digest mismatch/);
+ await assert.rejects(advancePairedSequenceDeliveryExclusions(deliveryPath,proposal,chain,{...transition,next:'0'.repeat(64)}),/next delivery exclusion checkpoint mismatch/);
+ assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).revision,witness.prior);
+ const advanced=await advancePairedSequenceDeliveryExclusions(deliveryPath,proposal,chain,transition);
+ assert.equal(advanced.newReceipts,1);assert.equal(advanced.checkpointTransitionVerified,true);assert.equal(advanced.revision,witness.next);
+ assert.equal(advanced.eligibleRecipients,0);assert.equal(advanced.transactionsSent,0);
+ await assert.rejects(advancePairedSequenceDeliveryExclusions(deliveryPath,proposal,chain,transition),/prior delivery exclusion checkpoint mismatch/);
+ const continuationWitness=await derivePairedSequenceDeliveryWitness(proposal,chain,sequenceDigest,2);
+ assert.equal(continuationWitness.prior,witness.next);assert.equal(continuationWitness.next,witness.next);
+ const replay=await advancePairedSequenceDeliveryExclusions(deliveryPath,proposal,chain,{...transition,prior:continuationWitness.prior,next:continuationWitness.next});
+ assert.equal(replay.replays,1);assert.equal(replay.newReceipts,0);
+ const {DatabaseSync}=await import('node:sqlite');
+ const db=new DatabaseSync(deliveryPath);try{db.prepare('UPDATE receipts SET time=time+1').run()}finally{db.close()}
+ assert.notEqual(readDeliveryExclusions(deliveryPath,deliveryScope).revision,witness.next);
+ await assert.rejects(advancePairedSequenceDeliveryExclusions(deliveryPath,proposal,chain,{...transition,prior:witness.next}),/prior delivery exclusion checkpoint mismatch/);
+ const restore=new DatabaseSync(deliveryPath);try{restore.prepare('UPDATE receipts SET time=time-1').run()}finally{restore.close()}
+ assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).revision,witness.next);
  const funded=await reviewStagedReservedPairedSequence(proposal,chain,sequenceDigest,candidateInput(),transfer);
  assert.equal(funded.observedClaimLamports,'7920000');assert.equal(funded.observedBuybackCount,1);assert.equal(funded.observedDeliveredRaw,'10000000');assert.equal(funded.importedCandidates,2);
  assert.equal(funded.locallyExcludedCandidates+funded.alreadyObservedDeliveredCandidates,1);assert.equal(funded.remainingResearchCandidates,1);assert.equal(funded.missingDeliveryExclusions,0);assert.equal(funded.observationTokenCeiling,0);

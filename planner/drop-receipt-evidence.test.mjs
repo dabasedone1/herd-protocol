@@ -74,4 +74,23 @@ test('durable delivery exclusion index replays identical receipts and retains re
  assert.throws(()=>appendObservedDeliveryReceipts(path,scope,[r1]),/read-only|observations/);
  assert.throws(()=>readDeliveryExclusions(path,{...scope,source:'other'}),/scope mismatch/);
  assert.throws(()=>appendDeliveryFixtures(path,scope,[{...r1,finalized:false}]),/finalized/);
+ // The v2 pin covers metadata as well as receipt fingerprints and wallets.
+ const {DatabaseSync}=await import('node:sqlite'),{linkSync,unlinkSync}=await import('node:fs');
+ const db=new DatabaseSync(path);
+ try{
+  db.prepare('UPDATE receipts SET slot=999 WHERE signature=?').run(r1.signature);
+  assert.notEqual(readDeliveryExclusions(path,scope).revision,latest.revision);
+  db.prepare('UPDATE receipts SET slot=? WHERE signature=?').run(r1.slot,r1.signature);
+  assert.equal(readDeliveryExclusions(path,scope).revision,latest.revision);
+  db.prepare("UPDATE receipts SET source_kind='observed-rpc' WHERE signature=?").run(r1.signature);
+  assert.throws(()=>readDeliveryExclusions(path,scope),/metadata/);
+  db.prepare("UPDATE receipts SET source_kind='fixture' WHERE signature=?").run(r1.signature);
+ }finally{db.close()}
+ const alias=join(dir,'alias');linkSync(path,alias);
+ assert.throws(()=>readDeliveryExclusions(path,scope),/Private regular/);
+ unlinkSync(alias);
+ assert.equal(readDeliveryExclusions(path,scope).revision,latest.revision);
+ const empty1=join(dir,'empty1'),empty2=join(dir,'empty2'),other={...scope,campaign:'other-campaign'};
+ initializeDeliveryExclusions(empty1,scope);initializeDeliveryExclusions(empty2,other);
+ assert.notEqual(readDeliveryExclusions(empty1,scope).revision,readDeliveryExclusions(empty2,other).revision);
 });
