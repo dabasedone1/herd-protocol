@@ -125,9 +125,9 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
 // neither block membership nor completeness/current balances are authenticated.
 test('fixed signed anchor transcript rehearses a no-new-receipt indexed generation',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
  const {deriveFixedPairedOpening}=await import('./paired-opening-evidence.mjs');
- const {recordPairedValidation,pairedTranscriptDigest,derivePairedTranscriptCheckpoint,advancePairedTranscriptIndex}=await import('./validate-live-pair.mjs');
+ const {recordPairedValidation,pairedTranscriptDigest,derivePairedTranscriptCheckpoint,advancePairedTranscriptIndex,recordPairedContinuation,pairedTranscriptSequenceDigest,derivePairedSequenceCheckpoint,advancePairedSequenceIndex}=await import('./validate-live-pair.mjs');
  const bundle=JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8')), {txs}=inspectFixedBundle(bundle),p=deriveFixedPairedOpening(bundle);
- const slot=p.mixed.opening.slot+1,time=p.holder.opening.asOf+1000;
+ let slot=p.mixed.opening.slot+1,time=p.holder.opening.asOf+1000;
  const anchors=new Map([...p.mixed.anchors,...p.holder.anchors].map(a=>[a.address,a]));
  const accounts=new Map(p.holder.opening.accounts.map(a=>[a.account,a]));
  const call=async(method,params)=>{
@@ -162,4 +162,19 @@ test('fixed signed anchor transcript rehearses a no-new-receipt indexed generati
  const changed=structuredClone(evidence);changed.reads.find(x=>x.method==='getTransaction').result.meta.fee++;
  const bytes=readFileSync(file);await assert.rejects(advancePairedTranscriptIndex(file,p,changed,{...transition,prior:checkpoint,expectedTranscriptDigest:pairedTranscriptDigest(changed)}));
  assert.deepEqual(readFileSync(file),bytes);
+ // Replay the genuine historical inputs into a second synthetic quiet
+ // closing window, preserving the first indexed commitment and its lineage.
+ slot++;time+=1000;
+ const windows=[evidence],prefix=pairedTranscriptSequenceDigest(windows);
+ const next=await recordPairedContinuation(p,windows,prefix,{call,clock:()=>time+1});
+ assert.equal(next.summary.priorWatermark,checkpoint.slot);assert.equal(next.summary.watermark,slot);
+ assert.equal(next.summary.signedMessageVerifiedReceipts,0);assert.equal(next.summary.finalityIndependentlyVerified,false);
+ assert.equal(next.summary.observedTotals.grossClaimLamports,'0');
+ windows.push(next);const sequencePin=pairedTranscriptSequenceDigest(windows),{checkpoint:nextCheckpoint}=await derivePairedSequenceCheckpoint(p,windows,sequencePin);
+ const guard={expectedSequenceDigest:sequencePin,prior:checkpoint,next:nextCheckpoint};
+ await advancePairedSequenceIndex(file,p,windows,guard);
+ const view=checkpointBoundDevnetReaders(file,scope,nextCheckpoint);
+ try{assert.equal(view.readAnalytics().slot,slot);assert.equal(view.readAnalytics().historyCounts.receipts,0);assert.equal(view.readAnalytics().completeHistoryVerified,false);assert.equal(view.readAnalytics().publicFeedEligible,false)}finally{view.close()}
+ const after=readFileSync(file);
+ assert.equal((await advancePairedSequenceIndex(file,p,windows,{...guard,prior:nextCheckpoint})).status,'replay');assert.deepEqual(readFileSync(file),after);
 });

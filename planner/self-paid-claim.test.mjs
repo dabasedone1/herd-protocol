@@ -529,32 +529,32 @@ test('historical endpoint proposal corroborates exact finalized anchors and capt
  next.tx.meta.preBalances[0]=Number(sr.closing.treasuryLamports);next.tx.meta.postBalances[0]=next.tx.meta.preBalances[0]+95000;
  for(const rows of [next.tx.meta.preTokenBalances,next.tx.meta.postTokenBalances])rows[0].uiTokenAmount.amount='30000000';
  const rows=[...all,next];
- function mock({alterAnchor=false,wrongGenesis=false,missingBlock=false,badSnapshot=false}={}){
+ function mock({alterAnchor=false,wrongGenesis=false,missingBlock=false,badSnapshot=false,closing=next,sourceRows=rows,omitHistory=false,failHolder=false}={}){
   const calls=[];
   const call=async(method,params)=>{
    calls.push(method);
    if(method==='getGenesisHash')return wrongGenesis?'wrong':TESTNET.genesis;
-   if(method==='getSlot')return 14;
+   if(method==='getSlot')return closing.slot;
    if(method==='getTransaction'){
-    const refined=structuredClone(rows.find(x=>x.signature===params[0])?.tx);
+    const refined=structuredClone(sourceRows.find(x=>x.signature===params[0])?.tx);
     if(alterAnchor&&params[0]===p.anchorProofs[0].signature)refined.meta.fee++;
     return refined;
    }
    if(method==='getBlock'){
-    const r=rows.find(x=>x.slot===params[0]);assert(r);
+    const r=sourceRows.find(x=>x.slot===params[0]);assert(r);
     return {blockTime:r.tx.blockTime,signatures:missingBlock&&params[0]===p.anchorProofs[0].slot?[]:[r.signature]};
    }
    if(method==='getMultipleAccounts'){
     assert.equal(params[1].commitment,'finalized');
-    return {context:{slot:14},value:params[0].map(k=>{
-     if(k===dbc.treasury)return {owner:SYSTEM,executable:false,lamports:String(next.tx.meta.postBalances[0]+(badSnapshot?1:0)),data:['','base64'],space:0};
+    return {context:{slot:closing.slot},value:params[0].map(k=>{
+     if(k===dbc.treasury)return {owner:SYSTEM,executable:false,lamports:String(closing.tx.meta.postBalances[0]+(badSnapshot?1:0)),data:['','base64'],space:0};
      if(k===dbc.mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,decimals:6,supply:opts.supplyAtomic,mintAuthority:null,freezeAuthority:null}}}};
      const a=accounts.find(x=>x.account===k);assert(a);
      return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{state:'initialized',mint:dbc.mint,owner:a.owner,tokenAmount:{decimals:6,amount:a.atomicAmount}}}}};
     })};
    }
    if(method==='getSignaturesForAddress'){
-    const [key,options]=params,found=rows.filter(r=>r.tx.transaction.message.accountKeys.some(k=>k.pubkey===key)).sort((a,b)=>b.slot-a.slot).map(r=>({signature:r.signature,slot:r.slot,err:null,confirmationStatus:'finalized'}));
+    const [key,options]=params;if(failHolder&&key===dest)throw Error('fixture holder history interrupted');const found=sourceRows.filter(r=>!omitHistory&&r.tx.transaction.message.accountKeys.some(k=>k.pubkey===key)).sort((a,b)=>b.slot-a.slot).map(r=>({signature:r.signature,slot:r.slot,err:null,confirmationStatus:'finalized'}));
     const start=options.before?found.findIndex(r=>r.signature===options.before)+1:0;return found.slice(start,start+options.limit);
    }
    throw Error('Unexpected method');
@@ -587,13 +587,87 @@ test('historical endpoint proposal corroborates exact finalized anchors and capt
  await assert.rejects(advancePairedTranscriptIndex(file,p,evidence,guard),/empty indexed generation/);
  const again=await advancePairedTranscriptIndex(file,p,evidence,{...guard,prior:nextCheckpoint});assert.equal(again.status,'replay');assert.deepEqual(readFileSync(file),after);
 
+
+ // Continue from the actual first-generation journal lineage after restart.
+ // A second independent claim must add once, without re-crediting the first.
+ const {recordPairedContinuation,pairedTranscriptSequenceDigest,derivePairedSequenceCheckpoint,advancePairedSequenceIndex}=await import('./validate-live-pair.mjs');
+ const second=claim(damm,{slot:15,signature:'3'.repeat(64),claimed:200000});
+ second.tx.meta.preBalances[0]=next.tx.meta.postBalances[0];second.tx.meta.postBalances[0]=second.tx.meta.preBalances[0]+195000;
+ for(const balances of [second.tx.meta.preTokenBalances,second.tx.meta.postTokenBalances])balances[0].uiTokenAmount.amount='30000000';
+ const moreRows=[...rows,second],prefix=[evidence],prefixPin=pairedTranscriptSequenceDigest(prefix);
+ const adapter=extra=>mock({closing:second,sourceRows:moreRows,...extra}).call;
+ const record=async extra=>recordPairedContinuation(p,prefix,prefixPin,{call:adapter(extra),clock:()=>15001});
+ const continuation=await record();
+ assert.equal(continuation.summary.priorWatermark,14);assert.equal(continuation.summary.watermark,15);
+ assert.equal(continuation.summary.observedTotals.grossClaimLamports,'300000');assert.equal(continuation.summary.mixedReceipts,2);
+ assert.equal(continuation.summary.transactionsSent,0);
+ const windows=[evidence,continuation],sequencePin=pairedTranscriptSequenceDigest(windows);
+ const {checkpoint:seqNext}=await derivePairedSequenceCheckpoint(p,windows,sequencePin);
+ assert.equal(seqNext.slot,15);
+ const advance={expectedSequenceDigest:sequencePin,prior:nextCheckpoint,next:seqNext};
+ // Fail before any permanent write, even when the altered transcript has
+ // an updated outer digest (the prior remains independently pinned).
+ for(const change of [
+  x=>x.reverse(),x=>x.push(x[1]),x=>x[1].priorTranscriptDigest='0'.repeat(64),
+  x=>x[1].reads.push(x[1].reads[0]),x=>x[1].ticks[0]=14000,
+  x=>x[1].summary.observedTotals.grossClaimLamports='400000',
+  x=>x[1].descriptors.expandedAccounts.push({account:source}),
+  x=>x[1].reads.find(r=>r.method==='getMultipleAccounts').result.value[0].lamports='1'
+ ]){
+  const bad=structuredClone(windows);change(bad);
+  await assert.rejects(advancePairedSequenceIndex(file,p,bad,{...advance,expectedSequenceDigest:pairedTranscriptSequenceDigest(bad)}));
+  assert.deepEqual(readFileSync(file),after);
+ }
+ await assert.rejects(advancePairedSequenceIndex(file,p,windows,{...advance,expectedSequenceDigest:'0'.repeat(64)}),/sequence digest mismatch/);
+ await assert.rejects(advancePairedSequenceIndex(file,p,windows,{...advance,prior:null}),/empty indexed generation/);
+ await assert.rejects(record({badSnapshot:true}),/Blocked/);
+ await assert.rejects(record({omitHistory:true}),/anchor missing/);
+ await assert.rejects(record({failHolder:true}),/holder history interrupted/);
+ assert.deepEqual(await record(),continuation);
+ await assert.rejects(recordPairedContinuation(p,prefix,prefixPin,{call:mock().call,clock:()=>15001}),/watermark must advance/);
+ await assert.rejects(recordPairedContinuation(p,prefix,prefixPin,{call:adapter(),clock:()=>13000}),/clock regressed/);
+ assert.deepEqual(readFileSync(file),after);
+ const updated=await advancePairedSequenceIndex(file,p,windows,advance);assert.equal(updated.slot,15);assert.equal(updated.checkpointTransitionVerified,true);
+ const afterSecond=readFileSync(file),seqRead=checkpointBoundDevnetReaders(file,scope,seqNext);
+ try{
+  assert.equal(seqRead.readAnalytics().treasury.observedClaimedLamports,'300000');
+  assert.deepEqual(seqRead.readHistory('receipts').rows.map(x=>x.signature),[second.signature,next.signature]);
+  assert.equal(seqRead.readAnalytics().publicFeedEligible,false);
+ }finally{seqRead.close()}
+ await assert.rejects(advancePairedSequenceIndex(file,p,prefix,{expectedSequenceDigest:prefixPin,prior:seqNext,next:nextCheckpoint}),/regressed/);
+ await assert.rejects(advancePairedSequenceIndex(file,p,windows,advance),/Independent indexed checkpoint mismatch/);
+ assert.equal((await advancePairedSequenceIndex(file,p,windows,{...advance,prior:seqNext})).status,'replay');
+ assert.deepEqual(readFileSync(file),afterSecond);
+ // A third window consumes an explicit reward receipt shape from a
+ // synthetic fixture; no payment authorization or signing is involved.
+ const reward=structuredClone(all[3]);reward.signature='4'.repeat(64);reward.slot=16;reward.time=16000;
+ reward.tx.slot=16;reward.tx.blockTime=16;reward.tx.transaction.signatures[0]=reward.signature;
+ reward.tx.meta.preBalances[0]=second.tx.meta.postBalances[0];reward.tx.meta.postBalances[0]=reward.tx.meta.preBalances[0]-25000;
+ const expectedReward={signature:reward.signature,kind:'reward',notBefore:15000,expiresAt:17000,maxFeeLamports:'5000',payments:[{wallet:reward.tx.transaction.message.accountKeys[1].pubkey,lamports:'20000'}]};
+ const rewardAdapter=()=>mock({closing:reward,sourceRows:[...moreRows,reward]}).call;
+ const recordReward=expectedSettlements=>recordPairedContinuation(p,windows,sequencePin,{call:rewardAdapter(),clock:()=>16001,expectedSettlements});
+ await assert.rejects(recordReward([]),/Blocked/);
+ await assert.rejects(recordReward([{...expectedReward,payments:[{...expectedReward.payments[0],lamports:'20001'}]}]),/Blocked/);
+ const third=await recordReward([expectedReward]);assert.equal(third.summary.observedTotals.rewardPaidLamports,'20000');
+ const finalWindows=[...windows,third],finalPin=pairedTranscriptSequenceDigest(finalWindows);
+ const {checkpoint:finalCheckpoint}=await derivePairedSequenceCheckpoint(p,finalWindows,finalPin);
+ const thirdGuard={expectedSequenceDigest:finalPin,prior:seqNext,next:finalCheckpoint};
+ const reclassified=structuredClone(finalWindows);reclassified[2].descriptors.expectedSettlements=[];
+ await assert.rejects(advancePairedSequenceIndex(file,p,reclassified,{...thirdGuard,expectedSequenceDigest:pairedTranscriptSequenceDigest(reclassified)}),/Blocked/);
+ assert.deepEqual(readFileSync(file),afterSecond);
+ const races=await Promise.allSettled([advancePairedSequenceIndex(file,p,finalWindows,thirdGuard),advancePairedSequenceIndex(file,p,finalWindows,thirdGuard)]);
+ assert.equal(races.filter(x=>x.status==='fulfilled').length,1);assert.equal(races.filter(x=>x.status==='rejected').length,1);
+ const finalBytes=readFileSync(file),finalRead=checkpointBoundDevnetReaders(file,scope,finalCheckpoint);
+ try{assert.equal(finalRead.readAnalytics().metrics.observedPaidLamports,'20000');assert.equal(finalRead.readAnalytics().treasury.observedClaimedLamports,'300000');assert.equal(finalRead.readHistory('payouts').rows[0].signature,reward.signature);assert.equal(finalRead.readAnalytics().transactionsSent,0)}finally{finalRead.close()}
+ assert.equal((await advancePairedSequenceIndex(file,p,finalWindows,{...thirdGuard,prior:finalCheckpoint})).status,'replay');assert.deepEqual(readFileSync(file),finalBytes);
+
  for(const options of [{alterAnchor:true},{wrongGenesis:true},{missingBlock:true}]){
   const f=mock(options);await assert.rejects(recordPairedValidation(p,{call:f.call,clock:()=>14001}));assert.equal(f.calls.includes('getMultipleAccounts'),false);
  }
  const blocked=await recordPairedValidation(p,{call:mock({badSnapshot:true}).call,clock:()=>14001});
  assert.equal(blocked.summary.status,'blocked-paired-observation');assert.equal(blocked.summary.transactionsSent,0);
  const blockedPin=pairedTranscriptDigest(blocked);await assert.rejects(derivePairedTranscriptCheckpoint(p,blocked,blockedPin),/Blocked paired evidence/);
- await assert.rejects(advancePairedTranscriptIndex(file,p,blocked,{...guard,prior:nextCheckpoint,expectedTranscriptDigest:blockedPin}),/Blocked paired evidence/);assert.deepEqual(readFileSync(file),after);
+ await assert.rejects(advancePairedTranscriptIndex(file,p,blocked,{...guard,prior:nextCheckpoint,expectedTranscriptDigest:blockedPin}),/Blocked paired evidence/);assert.deepEqual(readFileSync(file),finalBytes);
 
  // The actual fixed-campaign path requires the reviewed digest and signature
  // verification before accepting anchor evidence. Synthetic receipts may not

@@ -198,3 +198,47 @@ Neither test window establishes fresh devnet finality, current balances or
 complete holder history. A compatible independently corroborated continuing
 source journal and separate checkpoint custody are still necessary for a
 continuous trusted finalized feed.
+
+### Multiple bounded windows without resetting history
+
+A schema-1 initial transcript can now be extended by schema-2 continuation
+windows, replaying the *same* original journal lineage in private temporary
+directories. Unlike a single replacement capture, the prefix's journal heads
+are retained, so an independently pinned prior index can be advanced.
+
+- Retain the ordered transcript array and independent
+  `pairedTranscriptSequenceDigest(windows)` commitment. The array is capped
+  at 32 windows and 32 MiB **total**; each RPC window is capped at 1,500
+  recorded reads. Each continuation binds the previous transcript's exact
+  digest, original opening fingerprint, explicit expected settlement and
+  account-expansion observation descriptors, RPC queries and clock samples.
+- `recordPairedContinuation(proposal, windows, expectedSequenceDigest,
+  {call, clock, expectedSettlements, expandedAccounts})` reconstructs the
+  entire pinned prefix, then captures one strictly later finalized-watermark
+  window via only the read-only adapter. The original opening is not
+  replaced. Both cursors must reconcile before the next transcript is
+  returned. A timeout, blocked receipt, missing index or partial advancement
+  discards the disposable journals; the retained prefix remains intact.
+- `derivePairedSequenceCheckpoint(proposal, windows, expectedSequenceDigest)`
+  derives a proposed private index commitment without accessing the
+  destination. With the independently retained prior and reviewed next
+  checkpoints, `advancePairedSequenceIndex(file, proposal, windows,
+  {expectedSequenceDigest, prior, next})` verifies the whole chain before
+  using the atomic indexed writer. Restart with the same *committed* next
+  as prior is idempotent; stale prior, rollback, missing or reordered windows,
+  altered descriptors, unconsumed reads and competing transitions fail closed.
+- The first window verifies the historical signed anchor messages. On the
+  fixed campaign every newly fetched parsed transaction in later windows
+  must also pass existing signed-message verification; signature counts in
+  continuation summaries refer to that window only. Receipt and treasury
+  totals, by contrast, are cumulative observations from the reviewed opening.
+  Signed message verification is not independent RPC finality or history
+  authentication.
+
+The settlement descriptors are for observing already-existing receipts,
+not permission to build, submit or retry a payment. Synthetic claim and
+reward windows test cumulative accounting without double-counting; historical
+signed-anchor inputs are tested through two synthetic quiet closing windows.
+The harness has no production feed or signing path. At the explicit window
+or byte bound, a separately reviewed continuation/archive strategy is required;
+do not cut a new opening or discard evidence merely to resume processing.

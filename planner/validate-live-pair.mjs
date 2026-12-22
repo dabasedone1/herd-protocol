@@ -134,6 +134,94 @@ export async function advancePairedTranscriptIndex(file,proposal,bundle,transiti
   return {...result,transcriptDigest:guard.expectedTranscriptDigest,...indexSafety};
  });
 }
+// A bounded continuation chain reconstructs the SAME two temporary journals
+// from the original opening, rather than resetting the cursor each quarter.
+// The first transcript keeps schema 1; following windows use schema 2.
+const MAX_WINDOWS=32;
+const aligned=r=>['aligned-observations-not-eligibility','aligned-no-shared-receipts'].includes(r?.status)&&r.transactionsSent===0&&r.completeHistoryVerified===false&&r.rawReceiptSourceAuthenticated===false;
+export function pairedTranscriptSequenceDigest(windows){
+ check(Array.isArray(windows)&&windows.length>0&&windows.length<=MAX_WINDOWS,'Bounded paired transcript sequence required');
+ return pairedTranscriptDigest(windows); // same aggregate byte ceiling, not per-window times 32
+}
+function pinSequence(proposal,windows,pin){
+ check(typeof pin==='string'&&/^[a-f0-9]{64}$/.test(pin)&&pairedTranscriptSequenceDigest(windows)===pin,'Independent paired sequence digest mismatch');
+ return {proposal:structuredClone(proposal),windows:structuredClone(windows)};
+}
+function descriptors(d){
+ check(d&&Array.isArray(d.expectedSettlements)&&d.expectedSettlements.length<=200&&Array.isArray(d.expandedAccounts)&&d.expandedAccounts.length<=31&&Object.keys(d).length===2,'Explicit bounded observation descriptors required');
+ return structuredClone(d);
+}
+async function continueWindow(proposal,pair,prior,previousTick,d,{call,clock}){
+ check(aligned(prior)&&nat(previousTick)&&typeof call==='function'&&typeof clock==='function','Aligned prior window required');
+ const {expectedSettlements,expandedAccounts}=descriptors(d),begin=clock();
+ check(nat(begin)&&begin>=previousTick&&begin>=prior.asOf,'Paired continuation clock regressed');
+ const fixed=proposal.sourceDigest===FIXED_SIGNED_EXPORT_DIGEST,verified=new Map();
+ const rpc=async(method,params)=>{
+  check(METHODS.has(method),'Read-only paired continuation method required');
+  const result=await call(method,params);
+  if(fixed&&method==='getTransaction'){
+   check(result?.transaction?.signatures?.[0]===params[0],'Fixed continuation signature identity mismatch');
+   const next=verifyParsedSignedMessage(result),old=verified.get(params[0]);
+   check(!old||old.messageDigest===next.messageDigest&&old.signatureCount===next.signatureCount,'Conflicting continuation signed message');
+   verified.set(params[0],next);
+  }
+  return result;
+ };
+ check(await rpc('getGenesisHash',[])===TESTNET.genesis,'Devnet genesis mismatch');
+ const finalized=await rpc('getSlot',[{commitment:'finalized'}]);check(nat(finalized)&&finalized>prior.watermark,'Continuation finalized watermark must advance');
+ const result=await refreshAlignedObservations({...pair,expectedSettlements,expandedAccounts,call:rpc});
+ const end=clock();
+ check(nat(end)&&end>=begin&&end-begin<=MAX_AGE,'Paired continuation expired');
+ check(aligned(result)&&nat(result.watermark)&&result.watermark>=finalized&&result.watermark>prior.watermark&&nat(result.asOf)&&result.asOf>=prior.asOf&&result.asOf<=end&&end-result.asOf<=MAX_AGE,'Blocked, stale or regressed paired continuation');
+ return {...result,priorWatermark:prior.watermark,openingWatermark:proposal.mixed.opening.slot,
+  ...(fixed?{signedMessageVerifiedReceipts:verified.size,signedMessageSignaturesVerified:[...verified.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),
+  openingSourceAuthenticated:false,checkpointsSourceAuthenticated:false};
+}
+async function replaySequence(proposal,windows,afterReplay){
+ // replayPair owns temporary directory lifetime. Any exception, including
+ // a mixed-only advancement, discards that entire reconstruction.
+ return replayPair(proposal,windows[0],async(first,pair)=>{
+  let prior=first;
+  for(let i=1;i<windows.length;i++){
+   const b=windows[i],previous=windows[i-1];
+   check(b?.schema===2&&b.network==='devnet'&&b.openingFingerprint===fingerprint(proposal)&&b.priorTranscriptDigest===pairedTranscriptDigest(previous)&&b.transactionsSent===0&&Array.isArray(b.reads)&&b.reads.length<=MAX_CALLS&&Array.isArray(b.ticks)&&b.ticks.length===2,'Invalid paired continuation transcript');
+   let r=0,t=0;
+   const summary=await continueWindow(proposal,pair,prior,previous.ticks.at(-1),b.descriptors,{clock:()=>{check(t<b.ticks.length,'Missing continuation clock');return b.ticks[t++]},call:async(method,params)=>{
+    const row=b.reads[r++];check(row?.method===method&&JSON.stringify(row.params)===JSON.stringify(params)&&Object.hasOwn(row,'result'),'Paired continuation query mismatch');return structuredClone(row.result);
+   }});
+   check(r===b.reads.length&&t===b.ticks.length&&JSON.stringify(summary)===JSON.stringify(b.summary),'Unconsumed or contradictory continuation evidence');
+   prior=summary;
+  }
+  return afterReplay(prior,pair);
+ });
+}
+// Record another bounded observation only after replaying the independently
+// pinned prefix. The caller supplies observations/expected receipt shapes,
+// not payment permissions. No persistent writes or automatic retry.
+export async function recordPairedContinuation(proposal,windows,expectedSequenceDigest,{call,clock=Date.now,expectedSettlements=[],expandedAccounts=[]}){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest),d=descriptors({expectedSettlements,expandedAccounts});
+ check(fixed.windows.length<MAX_WINDOWS,'Paired continuation window limit');
+ return replaySequence(fixed.proposal,fixed.windows,async(prior,pair)=>{
+  const reads=[],ticks=[];let bytes=Buffer.byteLength(JSON.stringify(fixed.windows))+Buffer.byteLength(JSON.stringify(d));
+  const summary=await continueWindow(fixed.proposal,pair,prior,fixed.windows.at(-1).ticks.at(-1),d,{
+   clock:()=>{const x=clock();ticks.push(x);return x},call:async(method,params)=>{
+    check(reads.length<MAX_CALLS,'Paired continuation call limit');
+    const request=structuredClone(params),response=await call(method,params),row={method,params:request,result:structuredClone(response)};
+    bytes+=Buffer.byteLength(JSON.stringify(row));check(bytes<=MAX_BYTES-1048576,'Paired continuation size limit');reads.push(row);return response;
+   }});
+  const next={schema:2,network:'devnet',openingFingerprint:fingerprint(fixed.proposal),priorTranscriptDigest:pairedTranscriptDigest(fixed.windows.at(-1)),descriptors:d,reads,ticks,summary,transactionsSent:0};
+  pairedTranscriptSequenceDigest([...fixed.windows,next]);return next;
+ });
+}
+export async function derivePairedSequenceCheckpoint(proposal,windows,expectedSequenceDigest){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest),scope=indexScope(fixed.proposal);
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,checkpoint:await deriveIndexedDevnetExpectedCheckpoint(scope,pair),...indexSafety}));
+}
+export async function advancePairedSequenceIndex(file,proposal,windows,transition){
+ check(transition&&Object.hasOwn(transition,'prior')&&Object.hasOwn(transition,'next')&&(transition.prior===null||transition.prior&&typeof transition.prior==='object')&&transition.next&&typeof transition.next==='object','Explicit independent sequence checkpoints required');
+ const guard=structuredClone(transition),fixed=pinSequence(proposal,windows,guard.expectedSequenceDigest),scope=indexScope(fixed.proposal);
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({...await advanceCheckpointBoundDevnetModel(file,scope,pair,{prior:guard.prior,next:guard.next}),sequenceDigest:guard.expectedSequenceDigest,windows:fixed.windows.length,...indexSafety}));
+}
 async function load(path){const s=await lstat(path);check(s.isFile()&&s.size<=MAX_BYTES,'Bounded regular evidence file required');return JSON.parse(await readFile(path,'utf8'))}
 async function main(){
  const [mode,source,path,...extra]=process.argv.slice(2);
