@@ -71,6 +71,24 @@ test('paired journals observe fixed external proof, preserve zero fees/eligibili
  assert.equal(result.eligibleRecipients,0);assert.equal(result.spendableLamports,'0');assert.equal(result.transactionsSent,0);assert.equal(result.rawReceiptSourceAuthenticated,false);
  assert.equal(good.calls.filter(x=>x==='getTransaction').length,1);
  assert.deepEqual(await readAlignedObservations(cfg),result);
+ // End-to-end paired reservation readback on the custody-only fixture.
+ // These pins are retained by the fixture harness, not a genuine witness.
+ const {readAlignedObservationEvidence}=await import('./aligned-observation-review.mjs');
+ const {reviewReservedPairedObservations}=await import('./reserved-paired-review.mjs');
+ const {reservedCampaignDigest}=await import('./reserved-campaign-review.mjs');
+ const pair=await readAlignedObservationEvidence(cfg);
+ const descriptor={scope:{...S,source:dbc.baseReceiver},campaignId:cfg.campaign,openingAt:100000,opening:{rewardPrincipalLamports:'0',rewardFeeLamports:'0',airdropDeliveryLamports:'0',inventoryRaw:'0'},priorReceiptSignatures:[],priorDeliveredWallets:[],rounds:[]};
+ const reservation={descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[]};
+ const expectedPair={mixedChecksum:pair.mixed.checksum,holderChecksum:pair.holder.checksum,watermark:pair.report.watermark,asOf:pair.report.asOf};
+ const pairedInput={reservation,paired:cfg,expectedPair};
+ const joined=await reviewReservedPairedObservations(pairedInput);
+ assert.equal(joined.pairedMatchedPaymentReceipts,0);assert.equal(joined.spendableLamports,'0');assert.equal(joined.eligibleRecipients,0);assert.equal(joined.transactionsSent,0);assert.equal(joined.rawReceiptSourceAuthenticated,false);
+ for(const k of ['mixedChecksum','holderChecksum'])await assert.rejects(reviewReservedPairedObservations({...pairedInput,expectedPair:{...expectedPair,[k]:'0'.repeat(64)}}),/checkpoint mismatch/);
+ await assert.rejects(reviewReservedPairedObservations({...pairedInput,expectedPair:{...expectedPair,watermark:100}}),/checkpoint mismatch/);
+ await assert.rejects(reviewReservedPairedObservations({...pairedInput,paired:{...cfg,campaign:'another'}}),/campaign mismatch/);
+ const late={...descriptor,openingAt:102000};
+ await assert.rejects(reviewReservedPairedObservations({...pairedInput,reservation:{...reservation,descriptor:late,expectedDigest:reservedCampaignDigest(late)}}),/cover reservation/);
+
  const {initializeDevnetReadModel,readDevnetReadModel}=await import('./continuous-devnet-read-model.mjs');
  const readDir=join(root,'private-model');await initializeDevnetReadModel(readDir,cfg);
  const view=(await readDevnetReadModel(readDir,cfg)).readAnalytics();

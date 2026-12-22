@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {resolve} from 'node:path';
 import {TESTNET} from '../analytics.mjs';
 import {reservedSettlementManifestDigest} from './reserved-settlement-review.mjs';
-import {readReservedReviewJournal} from './reserved-settlement-checkpoint.mjs';
+import {readReservedReviewJournal,readReservedReviewJournalEvidence} from './reserved-settlement-checkpoint.mjs';
 const check=(ok,message)=>{if(!ok)throw Error(message)};
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
 const id=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(x);
@@ -58,7 +58,8 @@ function prepare(input){
 // The operator/witness retains this commitment externally. The function is
 // not an independent witness and never derives expected pins from disk.
 export function reservedCampaignDigest(input){return hash(prepare(structuredClone(input)))}
-export function reviewReservedCampaign({descriptor,expectedDigest,roundDirectories}){
+function reviewCampaign({descriptor,expectedDigest,roundDirectories},details){
+ const read=details?readReservedReviewJournalEvidence:readReservedReviewJournal;
  descriptor=structuredClone(descriptor);
  const pin=prepare(descriptor);check(hex(expectedDigest)&&hash(pin)===expectedDigest,'Independent campaign descriptor pin mismatch');
  check(Array.isArray(roundDirectories)&&roundDirectories.length===descriptor.rounds.length&&roundDirectories.every(p=>typeof p==='string'&&p.length>0),'Explicit private round directories required');
@@ -78,7 +79,7 @@ export function reviewReservedCampaign({descriptor,expectedDigest,roundDirectori
    expiresAt=Math.max(expiresAt,e.expiresAt);
   }
   const options={manifest,expectedDigest:manifestDigest,expectedCheckpoint:checkpoint};
-  const result=readReservedReviewJournal(dirs[i],options),r=result.review;
+  const result=read(dirs[i],options),r=result.review;
   check(checkpoint.observedAt>=observedThrough&&r.reservationCount===manifest.reservations.length,'Campaign observation time or reservation count mismatch');
   if(r.matchedReceiptCount){
    const first=r.firstObservedPosition,last=r.lastObservedPosition;
@@ -106,6 +107,11 @@ export function reviewReservedCampaign({descriptor,expectedDigest,roundDirectori
  }
  // Recheck all independently pinned journal snapshots before returning a
  // count-only read model. A concurrent append or missing journal blocks.
- for(let i=0;i<results.length;i++)check(same(readReservedReviewJournal(dirs[i],results[i].options),results[i].result),'Reservation journal changed during campaign review');
- return {network:'devnet',mode:'read-only',status:unresolvedReservationCount?'campaign-unresolved-reservations-retained':'campaign-observations-matched-not-authorization',campaignDigest:expectedDigest,roundCount:results.length,completedRoundCount:completed,matchedReceiptCount,unresolvedReservationCount,reservedDeliveryRecipients:delivered.size-pin.priorDeliveredWallets.length,observedDeliveryRecipients,observedRewardRecipients,maxObservedPacketBytes,opening:pin.opening,reserved:strings(reserved),observed:strings(observed),unreservedAccounting:strings(remaining),nextWindowNotBefore:observedThrough,lastObservedPosition:lastPosition,reservationReleaseAuthorized:false,retryAuthorized:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,fundingProvenanceVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+ for(let i=0;i<results.length;i++)check(same(read(dirs[i],results[i].options),results[i].result),'Reservation journal changed during campaign review');
+ const review={network:'devnet',mode:'read-only',status:unresolvedReservationCount?'campaign-unresolved-reservations-retained':'campaign-observations-matched-not-authorization',campaignDigest:expectedDigest,roundCount:results.length,completedRoundCount:completed,matchedReceiptCount,unresolvedReservationCount,reservedDeliveryRecipients:delivered.size-pin.priorDeliveredWallets.length,observedDeliveryRecipients,observedRewardRecipients,maxObservedPacketBytes,opening:pin.opening,reserved:strings(reserved),observed:strings(observed),unreservedAccounting:strings(remaining),nextWindowNotBefore:observedThrough,lastObservedPosition:lastPosition,reservationReleaseAuthorized:false,retryAuthorized:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,fundingProvenanceVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+ return details?{review,receipts:results.flatMap(x=>x.result.receipts)}:review;
 }
+export function reviewReservedCampaign(input){return reviewCampaign(input,false)}
+// Internal private evidence; do not publish individual candidate/receipt rows.
+export function inspectReservedCampaign(input){return reviewCampaign(input,true)}
+

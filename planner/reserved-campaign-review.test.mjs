@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import {createHash} from 'node:crypto';
+import {inspectExpectedSettlement} from './expected-settlement-review.mjs';
+import {compareReservedPaymentEvidence} from './reserved-paired-review.mjs';
 import {TESTNET,TEST_RECEIPTS} from '../analytics.mjs';
 import {inspectFixedBundle} from './fixed-receipt-reconcile.mjs';
 import {reservedSettlementManifestDigest} from './reserved-settlement-review.mjs';
 import {calculateReservedReviewCheckpoint,initializeReservedReviewJournal,appendReservedReviewObservations} from './reserved-settlement-checkpoint.mjs';
-import {reservedCampaignDigest,reviewReservedCampaign} from './reserved-campaign-review.mjs';
+import {reservedCampaignDigest,reviewReservedCampaign,inspectReservedCampaign} from './reserved-campaign-review.mjs';
 
 const scope={network:'devnet',mode:'read-only',treasury:TESTNET.treasury,mint:TESTNET.mint,source:'544aigGfkYjeFqhdYY83bwfUNuTGjwxKCwQXFDtDYcw4'};
 const sig=label=>TEST_RECEIPTS.find(x=>x[0]===label)[1];
@@ -75,6 +78,25 @@ test('actual historical delivery then two reward windows cross-check independent
  assert.equal(result.spendableTokenAmount,'0');assert.equal(result.fundingProvenanceVerified,false);assert.equal(result.rawReceiptSourceAuthenticated,false);assert.equal(result.completeHistoryVerified,false);assert.equal(result.transactionsSent,0);
  const d=r.descriptor([a,b,c]),pin=reservedCampaignDigest(d);
  assert.deepEqual(r.review([a,b,c],d,pin),result);
+ // Reconcile against a separately parsed projection of the actual archived
+ // transactions, not a second copy of the reservation summary. The holder
+ // projection here is a fixture; it is NOT complete historical RPC evidence.
+ const details=inspectReservedCampaign({descriptor:d,expectedDigest:pin,roundDirectories:[a.dir,b.dir,c.dir]});
+ assert.deepEqual(details.review,result);assert.equal(details.receipts.length,3);
+ const mixed=obs.map((o,i)=>({...inspectExpectedSettlement({status:'unclassified',signature:o.signature,slot:o.slot,order:o.order,time:o.tx.blockTime*1000,tx:o.tx},scope,[delivery,reward,ranked][i].expectation),order:o.order,receiptDigest:createHash('sha256').update(JSON.stringify(o.tx)).digest('hex')}));
+ const holder=[{signature:mixed[0].signature,slot:mixed[0].slot,order:mixed[0].order,time:mixed[0].time,receiptDigest:mixed[0].receiptDigest}];
+ const input={reserved:details.receipts,mixed,holder,openingAt,openingSlot:obs[0].slot-1,watermark:obs[2].slot,asOf:ranked.expectation.expiresAt};
+ assert.equal(compareReservedPaymentEvidence(input),3);
+ for(const mutate of [
+  x=>x.mixed.pop(),x=>x.mixed.push({...x.mixed[2],signature:sig('buyback')}),
+  x=>x.mixed.push(x.mixed[0]),x=>x.mixed[0].receiptDigest='0'.repeat(64),
+  x=>x.mixed[0].recipients[0].destination=TESTNET.holders[1],
+  x=>{x.mixed[2].payments[0].lamports=String(BigInt(x.mixed[2].payments[0].lamports)+1n);x.mixed[2].payments[1].lamports=String(BigInt(x.mixed[2].payments[1].lamports)-1n)},
+  x=>x.mixed[1].order++,x=>x.mixed[1].time++,x=>x.mixed[0].rentLamports='0',
+  x=>x.holder.pop(),x=>x.holder[0].receiptDigest='0'.repeat(64),x=>x.watermark--,
+  x=>x.openingSlot=obs[0].slot,x=>x.reserved.pop()
+ ]){const changed=structuredClone(input);mutate(changed);assert.throws(()=>compareReservedPaymentEvidence(changed))}
+
  assert.throws(()=>r.review([a,b],r.descriptor([a,b]),pin),/descriptor pin/);
  assert.throws(()=>r.review([a,c,b]),/discontinuity|history|overlap/);
  const changed=structuredClone(d);changed.rounds[1].checkpoint=d.rounds[0].checkpoint;
@@ -101,4 +123,50 @@ test('actual historical delivery then two reward windows cross-check independent
  const dup=manifest('dup-delivery',afterDrop,[...previous,sig('airdrop')],[],{...structuredClone(delivery),id:'other',expectation:{...structuredClone(delivery.expectation),signature:sig('reward'),notBefore:1797706286000,expiresAt:1797706320000,maxRentLamports:'100000'}});
  const bdup=r.make(dup);
  assert.throws(()=>r.review([a,bdup]),/history/);
+});
+
+test('actual archived reward joins both durable cursors and pinned reservation journal using synthetic RPC extent, never authorizes payment',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
+ const {initializeMixedCursor}=await import('./mixed-cursor-journal.mjs');
+ const {initializeHolderCursor}=await import('./holder-cursor-journal.mjs');
+ const {fixedSelfPaidClaimScopes}=await import('./fixed-self-paid-claims.mjs');
+ const {refreshAlignedObservations,readAlignedObservationEvidence}=await import('./aligned-observation-review.mjs');
+ const {reviewReservedPairedObservations}=await import('./reserved-paired-review.mjs');
+ const r=root(t),o=actual()[1],round=r.make(manifest('reward-only',initial,previous,[],reward),[o]),descriptor=r.descriptor([round]);
+ const dir=mkdtempSync(join(tmpdir(),'herd-reserved-paired-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const scopes=fixedSelfPaidClaimScopes(),[dbc,damm]=scopes;
+ const cfg={network:'devnet',mode:'read-only',campaign:descriptor.campaignId,mixedDir:join(dir,'mixed'),holderDir:join(dir,'holder')};
+ const limits={pageSize:2,maxPages:4,maxReceipts:10},supplyAtomic='100000000';
+ const accounts=[{account:dbc.baseReceiver,owner:scope.treasury,atomicAmount:'20000000'},{account:dbc.baseVault,owner:'FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM',atomicAmount:'30000000'},{account:damm.baseVault,owner:'HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC',atomicAmount:'40000000'},{account:'V'.repeat(32),owner:TESTNET.holders[0],atomicAmount:'10000000'}];
+ const old='T'.repeat(64),anchor=address=>({address,signature:old,slot:o.slot-1});
+ const addresses=[dbc.pool,dbc.baseVault,dbc.quoteVault,damm.pool,damm.baseVault,damm.quoteVault,scope.treasury,damm.position,damm.positionNft,dbc.baseReceiver];
+ const identity={network:cfg.network,mode:cfg.mode,campaign:cfg.campaign};
+ await initializeMixedCursor(cfg.mixedDir,{...identity,claimScopes:scopes,opening:{slot:o.slot-1,treasuryLamports:String(o.tx.meta.preBalances[0]),inventoryRaw:'20000000'},anchors:addresses.map(anchor),supplyAtomic,limits});
+ await initializeHolderCursor(cfg.holderDir,{...identity,mint:scope.mint,treasury:scope.treasury,trackedOwners:[TESTNET.holders[0]],buyScopes:scopes.map(s=>({...s,decimals:6})),opening:{slot:o.slot-1,asOf:openingAt,accounts},anchors:[scope.mint,...accounts.map(a=>a.account)].map(anchor),supplyAtomic,limits});
+ const TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',SYSTEM='11111111111111111111111111111111',slot=o.slot+1,asOf=reward.expectation.expiresAt;
+ const calls=[];
+ const call=async(method,params)=>{
+  calls.push(method);
+  if(method==='getGenesisHash')return TESTNET.genesis;
+  if(method==='getSlot')return slot;
+  if(method==='getMultipleAccounts')return {context:{slot},value:params[0].map(k=>{
+   if(k===scope.treasury)return {owner:SYSTEM,executable:false,lamports:o.tx.meta.postBalances[0],data:['','base64'],space:0};
+   if(k===scope.mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,decimals:6,supply:supplyAtomic,mintAuthority:null,freezeAuthority:null}}}};
+   const a=accounts.find(x=>x.account===k);assert(a);return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{state:'initialized',owner:a.owner,mint:scope.mint,tokenAmount:{decimals:6,amount:a.atomicAmount}}}}};
+  })};
+  if(method==='getSignaturesForAddress'){const [address,opt]=params;const rows=[...(address===scope.treasury?[{signature:o.signature,slot:o.slot,err:null,confirmationStatus:'finalized'}]:[]),{signature:old,slot:o.slot-1,err:null,confirmationStatus:'finalized'}];return rows.slice(opt.before?rows.findIndex(x=>x.signature===opt.before)+1:0)}
+  if(method==='getTransaction'){assert.equal(params[0],o.signature);return structuredClone(o.tx)}
+  if(method==='getBlock')return params[0]===o.slot?{blockTime:o.tx.blockTime,signatures:[o.signature]}:{blockTime:asOf/1000,signatures:[]};
+  throw Error('Unexpected RPC method');
+ };
+ const paired=await refreshAlignedObservations({...cfg,expectedSettlements:[reward.expectation],call});
+ assert.equal(paired.status,'aligned-no-shared-receipts');assert.equal(paired.observedTotals.rewardPaidLamports,'4200000');
+ const pair=await readAlignedObservationEvidence(cfg);
+ const expectedPair={mixedChecksum:pair.mixed.checksum,holderChecksum:pair.holder.checksum,watermark:slot,asOf};
+ const reservation={descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[round.dir]};
+ const request={reservation,paired:cfg,expectedPair},before=calls.length;
+ const joined=await reviewReservedPairedObservations(request);
+ assert.equal(joined.pairedMatchedPaymentReceipts,1);assert.equal(joined.observed.rewardPrincipalLamports,'4200000');assert.equal(joined.observedRewardRecipients,1);assert.equal(joined.spendableLamports,'0');assert.equal(joined.transactionsSent,0);assert.equal(calls.length,before);
+ const pending=r.make(manifest('reward-only',initial,previous,[],reward)),pendingDescriptor=r.descriptor([pending]);
+ await assert.rejects(reviewReservedPairedObservations({...request,reservation:{descriptor:pendingDescriptor,expectedDigest:reservedCampaignDigest(pendingDescriptor),roundDirectories:[pending.dir]}}),/Missing or unexpected paired payment/);
+ assert.deepEqual(await reviewReservedPairedObservations(request),joined);
 });

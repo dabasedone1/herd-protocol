@@ -63,11 +63,11 @@ function prepare(m){
 // Retain the reviewed manifest commitment OUTSIDE the receipt source/journal.
 // Computing this from the same untrusted receipt under review is not a witness.
 export function reservedSettlementManifestDigest(m){return digest(prepare(m).manifest)}
-export function reviewReservedDevnetSettlements({manifest,expectedDigest,observations,observedAt}){
+export function inspectReservedDevnetSettlements({manifest,expectedDigest,observations,observedAt}){
  const {manifest:m,reserved}=prepare(manifest);
  check(hash(expectedDigest)&&digest(m)===expectedDigest&&nat(observedAt),'Independent reservation manifest pin required');
  check(Array.isArray(observations)&&observations.length<=m.reservations.length,'Invalid receipt review extent');
- const expectations=new Map(m.reservations.map(x=>[x.expectation.signature,x])),seen=new Set(),rows=[];
+ const expectations=new Map(m.reservations.map(x=>[x.expectation.signature,x])),seen=new Set(),rows=[],receipts=[];
  const actual=Object.fromEntries(budgets.map(k=>[k,0n]));let dropped=0,paid=0,lastSlot=-1,lastOrder=-1,lastTime=-1,maxObservedPacketBytes=0;
  for(const o of observations){
   check(keys(o,['signature','slot','order','status','tx'])&&keys(o.status,['slot','confirmationStatus','err'])&&o.status.confirmationStatus==='finalized'&&o.status.err===null&&o.status.slot===o.slot&&nat(o.slot)&&nat(o.order)&&o.tx?.slot===o.slot&&o.tx.meta?.err===null&&o.tx.transaction?.signatures?.[0]===o.signature,'Non-finalized or failed receipt; retain reservation');
@@ -86,9 +86,14 @@ export function reviewReservedDevnetSettlements({manifest,expectedDigest,observa
    paid+=f.payments.length;actual.rewardPrincipalLamports+=amount(f.paidLamports);actual.rewardFeeLamports+=amount(f.transactionFeeLamports);
   }
   rows.push({reservationId:r.id,signature:o.signature,slot:o.slot,order:o.order,messageDigest:signed.messageDigest,packetBytes:signed.packetBytes,receiptDigest:digest(o)});
+  receipts.push({...f,order:o.order,receiptDigest:createHash('sha256').update(JSON.stringify(o.tx)).digest('hex')});
   seen.add(o.signature);lastSlot=o.slot;lastOrder=o.order;lastTime=time;
  }
  check(budgets.every(k=>actual[k]<=reserved[k]),'Observed receipt accounting exceeds reservation');
  const totals=x=>Object.fromEntries(budgets.map(k=>[k,String(x[k])]));
- return {network:'devnet',mode:'read-only',status:seen.size===expectations.size?'observed-reservations-matched-not-authorization':'unresolved-reservations-retained',reservationDigest:expectedDigest,observationDigest:digest(rows),reservationCount:expectations.size,matchedReceiptCount:seen.size,unresolvedReservationCount:expectations.size-seen.size,observedDeliveryRecipients:dropped,observedRewardRecipients:paid,maxObservedPacketBytes,firstObservedPosition:rows.length?{slot:rows[0].slot,order:rows[0].order}:null,lastObservedPosition:rows.length?{slot:lastSlot,order:lastOrder}:null,reserved:totals(reserved),observed:totals(actual),reservationReleaseAuthorized:false,retryAuthorized:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+ const review={network:'devnet',mode:'read-only',status:seen.size===expectations.size?'observed-reservations-matched-not-authorization':'unresolved-reservations-retained',reservationDigest:expectedDigest,observationDigest:digest(rows),reservationCount:expectations.size,matchedReceiptCount:seen.size,unresolvedReservationCount:expectations.size-seen.size,observedDeliveryRecipients:dropped,observedRewardRecipients:paid,maxObservedPacketBytes,firstObservedPosition:rows.length?{slot:rows[0].slot,order:rows[0].order}:null,lastObservedPosition:rows.length?{slot:lastSlot,order:lastOrder}:null,reserved:totals(reserved),observed:totals(actual),reservationReleaseAuthorized:false,retryAuthorized:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+ return {review,receipts};
 }
+// Preserve the existing aggregate-only interface. Receipt details are private.
+export function reviewReservedDevnetSettlements(input){return inspectReservedDevnetSettlements(input).review}
+

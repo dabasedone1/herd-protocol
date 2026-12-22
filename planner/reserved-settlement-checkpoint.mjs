@@ -5,7 +5,7 @@ import {constants,openSync,closeSync,readSync,writeFileSync,fsyncSync,fstatSync,
 import {join,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const repo=realpathSync(fileURLToPath(new URL('..',import.meta.url)));
-import {reviewReservedDevnetSettlements} from './reserved-settlement-review.mjs';
+import {reviewReservedDevnetSettlements,inspectReservedDevnetSettlements} from './reserved-settlement-review.mjs';
 const file='reserved-settlement-observations.json',lock=file+'.lock',temp=file+'.tmp';
 const MAX_BYTES=64*1024*1024;
 const check=(ok,message)=>{if(!ok)throw Error(message)};
@@ -105,13 +105,20 @@ export function initializeReservedReviewJournal(dir,input){
   return {state:snapshot(result,previousCheckpoint,observedAt,observations),result};
  });
 }
-export function readReservedReviewJournal(dir,input){
+function readJournal(dir,input,details){
  const {manifest,expectedDigest,expectedCheckpoint}=structuredClone(input),d=privateDir(dir);
  check(absent(join(d,lock))&&absent(join(d,temp)),'Interrupted or active reservation observation write; review required');
- const result=inspect(load(d),manifest,expectedDigest,expectedCheckpoint);
+ const state=load(d),result=inspect(state,manifest,expectedDigest,expectedCheckpoint);
+ if(details){
+  const exact=inspectReservedDevnetSettlements({manifest,expectedDigest,observations:state.observations,observedAt:state.observedAt});
+  check(same(exact.review,result.review),'Reservation detail review mismatch');result.receipts=exact.receipts;
+ }
  check(absent(join(d,lock))&&absent(join(d,temp)),'Reservation observation write overlapped read');
  return result;
 }
+export function readReservedReviewJournal(dir,input){return readJournal(dir,input,false)}
+// Internal private evidence from the exact pinned snapshot read.
+export function readReservedReviewJournalEvidence(dir,input){return readJournal(dir,input,true)}
 export function appendReservedReviewObservations(dir,input){
  const {manifest,expectedDigest,expectedCurrentCheckpoint,expectedNextCheckpoint,observedAt,addedObservations}=structuredClone(input);
  return mutate(dir,d=>{

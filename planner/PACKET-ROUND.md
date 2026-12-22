@@ -94,3 +94,45 @@ globally conflicting checkpoints, duplicate histories, overlapping windows,
 budget inflation, rollback and fabricated slot/order regression. The receipt
 messages are historical; these are not verified live quarter-hour payouts,
 current balances, or a production security review.
+
+### Paired reservation and observation review
+
+The internal `reviewReservedPairedObservations({reservation, paired,
+expectedPair})` in `reserved-paired-review.mjs` combines the above
+campaign review with the validated mixed treasury and holder cursors.
+Supply the same devnet campaign identifier and mint/treasury/inventory source,
+the private reservation directories and retained campaign digest, and an
+externally retained `expectedPair` containing `mixedChecksum`,
+`holderChecksum`, `watermark` and `asOf`. The two cursor watermarks
+must align and cover the reservation observation extent. The expected
+checkpoints must come from a separate trusted process, not from the
+files being audited.
+
+Every observed payment since the campaign opening must match one reserved
+receipt by signature, full parsed-transaction JSON SHA-256, slot, block
+order, time, exact fees, delivery rent and token quantity or reward amount,
+and every recipient/destination. Delivery receipts also require the same
+holder observation. Earlier observed payments must already be represented
+by the pinned exclusion history. Extra, missing, redistributed, changed or
+rolled-back observations fail closed. Both sources are reopened before
+returning aggregate results; no raw addresses/receipts are returned by
+the paired review. A pending reservation remains pending even if the
+paired observations match everything observed so far. There is no release,
+retry, funding proof or eligibility decision.
+
+The historical regression independently parses the three original archived
+devnet payment receipts into the expected mixed shape and compares them
+to the durable reservation review; the corresponding holder row is a
+synthetic fixture. The paired durable-journal wrapper is tested with an
+isolated synthetic custody-only journal, including stale pins and
+cross-campaign rejection. These are offline integration checks, not an
+independent attestation of the archive, a complete live paired holder
+history (new token accounts remain unsupported by that cursor), or a
+production payment authorization.
+
+A second integration regression uses the original archived 4,200,000-lamport
+reward transaction as the RPC fixture, with explicitly synthetic opening
+anchors, holder snapshot and block extent. It passes both durable cursors,
+the pinned reservation journal and the paired audit across repeated reads,
+and rejects a paired observed payment whose reservation remains pending.
+No network call or additional transaction is made by this test.
