@@ -2,7 +2,7 @@
 import {createHash} from 'node:crypto';
 import {mkdir,open,readFile,rename,unlink,lstat} from 'node:fs/promises';
 import {join} from 'node:path';
-import {reviewTrackedMintWindow} from './mint-window-review.mjs';
+import {reviewTrackedMintWindow,validateHolderExpansion} from './mint-window-review.mjs';
 import {replayMintObservations} from './mint-observation-ledger.mjs';
 import {replayClassifiedHolderLots} from './holder-lot-review.mjs';
 import {validateDiscoveryScope} from './trader-discovery.mjs';
@@ -32,7 +32,7 @@ function config(x){
  check(keys(x,['network','mode','campaign','mint','supplyAtomic','treasury','trackedOwners','buyScopes','opening','anchors','limits'])&&addr(x.mint)&&addr(x.treasury)&&x.mint!==x.treasury&&amount(x.supplyAtomic)>0n&&keys(x.opening,['slot','asOf','accounts'])&&nat(x.opening.slot)&&nat(x.opening.asOf),'Invalid holder opening configuration');
  const opening={slot:x.opening.slot,asOf:x.opening.asOf,accounts:accounts(x.opening.accounts,x.supplyAtomic)};
  const tracked=new Set([x.mint,...opening.accounts.map(a=>a.account)]);check(tracked.size===opening.accounts.length+1,'Mint/account alias');
- check(Array.isArray(x.trackedOwners)&&x.trackedOwners.length>0&&x.trackedOwners.length<=31&&new Set(x.trackedOwners).size===x.trackedOwners.length&&x.trackedOwners.every(w=>addr(w)&&w!==x.treasury&&opening.accounts.some(a=>a.owner===w)),'Reviewed tracked owners required');
+ check(Array.isArray(x.trackedOwners)&&x.trackedOwners.length>0&&x.trackedOwners.length<=31&&new Set(x.trackedOwners).size===x.trackedOwners.length&&x.trackedOwners.every(w=>addr(w)&&w!==x.treasury),'Reviewed tracked owners required');
  check(Array.isArray(x.buyScopes)&&x.buyScopes.length>0&&x.buyScopes.length<=2,'Missing scoped buy routes');
  const buyScopes=x.buyScopes.map(validateDiscoveryScope).sort((a,b)=>sorted(a.route,b.route));
  check(buyScopes.every(q=>q.mint===x.mint&&q.treasury===x.treasury&&tracked.has(q.baseVault))&&new Set(buyScopes.map(q=>q.route)).size===buyScopes.length,'Conflicting holder buy scope');
@@ -43,16 +43,24 @@ function config(x){
 }
 function initial(c){return {checkpoint:c.opening,anchors:c.anchors,observations:[],seen:new Set(c.anchors.map(a=>a.signature)),checksum:hash(c),windows:0}}
 function apply(v,c,r){
- check(keys(r,['checkpoint','anchors','observations','previousChecksum','checksum'])&&r.previousChecksum===v.checksum,'Invalid holder journal record');
+ const hasExpansion=Object.hasOwn(r,'expansion'),expansion=validateHolderExpansion(v.checkpoint,c.mint,hasExpansion?r.expansion:[]);
+ check(hasExpansion===(expansion.length>0),'Invalid holder cohort expansion record');
+ check(keys(r,['checkpoint','anchors','observations','previousChecksum','checksum',...(hasExpansion?['expansion']:[])])&&r.previousChecksum===v.checksum,'Invalid holder journal record');
  const {checksum,...body}=r;check(checksum===hash(body),'Holder journal checksum mismatch');
  const cp=r.checkpoint;
  check(keys(cp,['slot','asOf','accounts'])&&nat(cp.slot)&&cp.slot>v.checkpoint.slot&&nat(cp.asOf)&&cp.asOf>=v.checkpoint.asOf&&Array.isArray(r.observations)&&r.observations.length<=c.limits.maxReceipts&&v.observations.length+r.observations.length<=10000,'Holder history review bound or checkpoint regression');
  const after=accounts(cp.accounts,c.supplyAtomic),ledger=new Map(v.checkpoint.accounts.map(a=>[a.account,{owner:a.owner,amount:amount(a.atomicAmount)}])),head=new Map(v.anchors.map(a=>[a.address,a]));
- check(after.length===ledger.size&&after.every(a=>ledger.get(a.account)?.owner===a.owner),'Expanded or changed holder account cohort requires review');
- const next=anchors(r.anchors,cp.slot,new Set(head.keys()));
+ const pending=new Map(expansion.map(a=>[a.account,a]));
+ check(after.length===ledger.size+pending.size&&after.every(a=>(ledger.get(a.account)??pending.get(a.account))?.owner===a.owner),'Expanded or changed holder account cohort requires review');
+ const next=anchors(r.anchors,cp.slot,new Set([...head.keys(),...pending.keys()]));
  let slot=v.checkpoint.slot,order=-1,time=v.checkpoint.asOf;
  for(const o of r.observations){
-  check(sig(o.signature)&&!v.seen.has(o.signature)&&nat(o.slot)&&o.slot>v.checkpoint.slot&&o.slot<=cp.slot&&nat(o.order)&&(o.slot>slot||o.slot===slot&&o.order>order)&&nat(o.time)&&o.time>=time&&o.time<=cp.asOf&&/^[a-f0-9]{64}$/.test(o.receiptDigest)&&Array.isArray(o.createdAccounts)&&o.createdAccounts.length===0&&o.observedTotalAtomic===c.supplyAtomic,'Invalid or replayed holder receipt');
+  check(sig(o.signature)&&!v.seen.has(o.signature)&&nat(o.slot)&&o.slot>v.checkpoint.slot&&o.slot<=cp.slot&&nat(o.order)&&(o.slot>slot||o.slot===slot&&o.order>order)&&nat(o.time)&&o.time>=time&&o.time<=cp.asOf&&/^[a-f0-9]{64}$/.test(o.receiptDigest)&&Array.isArray(o.createdAccounts)&&new Set(o.createdAccounts).size===o.createdAccounts.length&&o.createdAccounts.length<=expansion.length&&o.observedTotalAtomic===c.supplyAtomic,'Invalid or replayed holder receipt');
+  for(const account of o.createdAccounts){
+   const a=pending.get(account);
+   check(a&&a.creationSignature===o.signature&&a.creationSlot===o.slot&&Array.isArray(o.receiptAddresses)&&o.receiptAddresses.includes(account),'Unreconciled new holder account creation');
+   ledger.set(account,{owner:a.owner,amount:0n});head.set(account,{address:account,signature:o.signature,slot:o.slot});pending.delete(account);
+  }
   check(Array.isArray(o.receiptAddresses)&&o.receiptAddresses.length>0&&new Set(o.receiptAddresses).size===o.receiptAddresses.length&&o.receiptAddresses.every(a=>head.has(a))&&Array.isArray(o.moves),'Missing holder receipt index evidence');
   for(const m of o.moves){
    const from=ledger.get(m.source),to=ledger.get(m.destination),n=amount(m.atomicAmount);
@@ -62,7 +70,7 @@ function apply(v,c,r){
   for(const a of o.receiptAddresses)head.set(a,{address:a,signature:o.signature,slot:o.slot});
   v.seen.add(o.signature);v.observations.push(o);slot=o.slot;order=o.order;time=o.time;
  }
- check(after.every(a=>ledger.get(a.account).amount===amount(a.atomicAmount))&&next.every(a=>eq(a,head.get(a.address))),'Holder closing account or anchor mismatch');
+ check(pending.size===0&&after.every(a=>ledger.get(a.account).amount===amount(a.atomicAmount))&&next.every(a=>eq(a,head.get(a.address))),'Holder closing account or anchor mismatch');
  v.checkpoint={slot:cp.slot,asOf:cp.asOf,accounts:after};v.anchors=next;v.checksum=checksum;v.windows++;
 }
 function view(v,c){
@@ -104,17 +112,18 @@ export async function readHolderCursorEvidence(dir,input){
  return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,lineage:[state.openingChecksum,...state.records.map(r=>r.checksum)],observations:v.observations,summary:result};
 }
 export async function refreshHolderCursor(dir,input){
- const s=scope(input);check(keys(input,['network','mode','campaign','call'])&&typeof input.call==='function','Read-only holder RPC adapter required');
- const call=input.call;
+ const s=scope(input);check(keys(input,['network','mode','campaign','call',...(Object.hasOwn(input,'expandedAccounts')?['expandedAccounts']:[])])&&typeof input.call==='function','Read-only holder RPC adapter required');
+ const call=input.call,requestedExpansion=structuredClone(Object.hasOwn(input,'expandedAccounts')?input.expandedAccounts:[]);
  return locked(dir,async()=>{
   const state=await load(dir),{v,c,result}=verify(state,s);
   check(state.records.length<2000,'Holder review window limit; no automatic history pruning');
-  const r=await reviewTrackedMintWindow({...s,mint:c.mint,supplyAtomic:c.supplyAtomic,checkpoint:{slot:v.checkpoint.slot,accounts:v.checkpoint.accounts},anchors:v.anchors,...c.limits,holderReview:{treasury:c.treasury,trackedOwners:c.trackedOwners,buyScopes:c.buyScopes},call});
+  const expansion=validateHolderExpansion(v.checkpoint,c.mint,requestedExpansion);
+  const r=await reviewTrackedMintWindow({...s,mint:c.mint,supplyAtomic:c.supplyAtomic,checkpoint:{slot:v.checkpoint.slot,accounts:v.checkpoint.accounts},anchors:v.anchors,expandedAccounts:expansion,...c.limits,holderReview:{treasury:c.treasury,trackedOwners:c.trackedOwners,buyScopes:c.buyScopes},call});
   if(r.status!=='tracked-window-consistent-not-committed')return {...result,status:r.status,reason:r.reason,cursorCommitted:false,proposedWatermark:r.snapshotSlot};
   check(r.holderEvidence&&r.holderEvidence.observations.length===r.observedReceipts&&r.candidateCheckpoint.slot===r.snapshotSlot,'Holder evidence/snapshot mismatch');
-  const cp={slot:r.snapshotSlot,asOf:r.holderEvidence.asOf,accounts:accounts(r.candidateCheckpoint.accounts,c.supplyAtomic)},nextAnchors=anchors(r.candidateAnchors,cp.slot,new Set(v.anchors.map(a=>a.address)));
+  const cp={slot:r.snapshotSlot,asOf:r.holderEvidence.asOf,accounts:accounts(r.candidateCheckpoint.accounts,c.supplyAtomic)},nextAnchors=anchors(r.candidateAnchors,cp.slot,new Set([...v.anchors.map(a=>a.address),...expansion.map(a=>a.account)]));
   if(cp.slot===v.checkpoint.slot){check(!r.observedReceipts&&eq(cp,v.checkpoint)&&eq(nextAnchors,v.anchors),'Conflicting same-slot holder snapshot');return {...result,status:'unchanged'}}
-  const body={checkpoint:cp,anchors:nextAnchors,observations:r.holderEvidence.observations,previousChecksum:v.checksum},record={...body,checksum:hash(body)};
+  const body={checkpoint:cp,anchors:nextAnchors,observations:r.holderEvidence.observations,previousChecksum:v.checksum,...(expansion.length?{expansion}:{})},record={...body,checksum:hash(body)};
   const next={...state,records:[...state.records,record]},reviewed=verify(next,s);
   await persist(dir,next);return {...reviewed.result,newObservedReceipts:r.observedReceipts};
  });

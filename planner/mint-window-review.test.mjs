@@ -56,3 +56,33 @@ test('wrong scope/genesis, unfinalized snapshot and missing anchors fail before 
  await assert.rejects(run(mock(),{anchors:anchors.slice(1)}),/anchored/);
  for(const f of [{wrongGenesis:true},{wrongAuthority:true},{wrongOwner:true},{delegated:true},{slotTooNew:true},{missingAnchor:true}])await assert.rejects(run(mock(f)));
 });
+
+test('reviewed creation anchor retains later new-account activity and rejects index gaps',async()=>{
+ const fresh='L'.repeat(32),created={account:fresh,owner:recipient,atomicAmount:'10000000'},later={...created,atomicAmount:'5000000'},initialDest=opening[1],finalDest={...initialDest,atomicAmount:'25000000'};
+ const create=makeReceipt({slot:8,accounts:[source,dest,fresh],pre:opening,post:[{...opening[0],atomicAmount:'70000000'},initialDest,created],newAccounts:[fresh],instructions:[ix('initializeAccount3',{mint,account:fresh,owner:recipient}),ix('transferChecked',{mint,source,destination:fresh,authority:owner,tokenAmount:{amount:'10000000',decimals:6}})]});
+ const transfer=makeReceipt({slot:10,signature:'H'.repeat(64),accounts:[fresh,dest],pre:[created,initialDest],post:[later,finalDest],instructions:[ix('transferChecked',{mint,source:fresh,destination:dest,authority:recipient,tokenAmount:{amount:'5000000',decimals:6}})]});
+ const expansion=[{account:fresh,owner:recipient,creationSignature:create.signature,creationSlot:create.slot}];
+ function adapter({omitLater=false,omitCreation=false,omitOldCreation=false}={}){
+  return {call:async(method,params)=>{
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return 10;
+   if(method==='getMultipleAccounts'){assert.deepEqual(params[0],[mint,source,dest,fresh]);return {context:{slot:10},value:[mintSnapshot(),accountSnapshot(opening[0],'70000000'),accountSnapshot(finalDest,'25000000'),accountSnapshot(later,'5000000')]}}
+   if(method==='getSignaturesForAddress'){
+    const [key,opt]=params,rs=[transfer,create].filter(r=>r.tx.transaction.message.accountKeys.some(k=>k.pubkey===key)&&!(key===fresh&&((omitLater&&r===transfer)||(omitCreation&&r===create)))&&!(omitOldCreation&&key!==fresh&&r===create)).map(r=>row(r.signature,r.slot));
+    if(key!==fresh)rs.push(row(anchorSig,5));return rs.slice(opt.before?rs.findIndex(x=>x.signature===opt.before)+1:0).slice(0,opt.limit);
+   }
+   if(method==='getTransaction')return [create,transfer].find(r=>r.signature===params[0]).tx;
+   if(method==='getBlock'){const r=[create,transfer].find(r=>r.slot===params[0]);return {blockTime:r.tx.blockTime,signatures:[r.signature]}}
+   throw Error('Unexpected RPC');
+  }};
+ }
+ const result=await run(adapter(),{expandedAccounts:expansion});
+ assert.equal(result.status,'tracked-window-consistent-not-committed');assert.equal(result.observedReceipts,2);
+ assert.deepEqual(result.candidateAnchors.find(a=>a.address===fresh),{address:fresh,signature:transfer.signature,slot:10});
+ assert.equal(result.candidateCheckpoint.accounts.find(a=>a.account===fresh).atomicAmount,'5000000');
+ assert.equal((await run(adapter({omitLater:true}),{expandedAccounts:expansion})).reason,'missing-cross-anchor-evidence');
+ assert.equal((await run(adapter({omitOldCreation:true}),{expandedAccounts:expansion})).reason,'new-account-creation-anchor-not-reconciled');
+ await assert.rejects(run(adapter({omitCreation:true}),{expandedAccounts:expansion}),/anchor missing/);
+ await assert.rejects(run(adapter(),{expandedAccounts:[...expansion,...expansion]}),/creation anchor/);
+ await assert.rejects(run(adapter(),{expandedAccounts:[{...expansion[0],creationSlot:9}]}),/Anchor slot mismatch/);
+});
