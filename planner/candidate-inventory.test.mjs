@@ -337,3 +337,22 @@ test('activity-only tracker and Vybe evidence imports exact private-style schema
  }
  assert.equal(put(ws,2,edit).pendingCandidates,4);
 });
+
+test('explicit ascending and descending 14D activity-only sort companion binds the primary row without inferring profitability',t=>{
+ const {path,put,dir}=setup(t),ws=[wallet(80201),wallet(80202),wallet(80203)],source='https://www.solanatracker.io/leaderboard/pnl';
+ const edit=(r,i)=>{
+  const sort=i===0?'ROI ascending, 14D':'ROI descending, 14D',e={source,source_activity_window:'14 days',source_rank:1,source_displayed_trade_count:'25',source_reported_last_active:'2h ago',coverage_caveat:'provider leaderboard; not complete trade history, no verified profitability or volume, no individual RPC validation'};
+  if(i!==2)e.source_sort=sort;
+  Object.assign(r,{2:'new candidate 2026-12-22; SolanaTracker 14D',3:'Solana; venue not verified',4:'2h ago',5:'2',6:'within 24h at observation',7:'unknown; numeric PnL not captured',8:'',9:'',10:'',11:'',12:'1',13:sort,14:'25',15:source,16:'2026-12-22',17:'',19:JSON.stringify(e)});
+ };
+ const original=put(ws,1,edit);assert.equal(original.pendingCandidates,3);
+ for(const mutate of [
+  r=>{const e=JSON.parse(r[19]);delete e.source_sort;r[19]=JSON.stringify(e)},
+  r=>r[13]='ROI descending, 14D',
+  r=>{const e=JSON.parse(r[19]);e.source_sort='profit';r[19]=JSON.stringify(e)},
+  r=>r[10]='100',r=>r[17]='99',r=>r[18]='eligible'
+ ]){assert.throws(()=>put(ws,2,(r,i)=>{edit(r,i);if(!i)mutate(r)}));assert.equal(readCandidateInventory(path,scope).digest,original.digest)}
+ const r=put(ws,2,edit);assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);assert.equal(put(ws,2,edit).inserted,0);
+ const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
+ assert.equal(auditCandidateInventory(path,scope,{csvPath,revision:2,expectedDigest:r.digest}).activeRowsVerified,3);
+});

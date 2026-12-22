@@ -586,6 +586,7 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const guarded={...baseInput,reservationReview:guard(descriptor)};
  const bounded=await reviewStagedReservedFundedObservation({...guarded,call:observation()},transfer);
  assert.equal(bounded.reservationCheckpointVerified,true);assert.equal(bounded.illustrativeWalletCeiling,1);assert.equal(bounded.transactionsSent,0);
+ assert.equal(bounded.packetCoverage.packetCount,1);assert.equal(bounded.packetCoverage.maxPacketBytes,387);assert.equal(bounded.packetCoverage.deliveryReserveLamports,'760875');assert.equal(bounded.packetCoverage.actualMessageSizeVerified,false);assert.equal(bounded.packetCoverage.recipientMappingCreated,false);
  assert.deepEqual(await reviewStagedReservedFundedObservation({...guarded,call:observation()},transfer),bounded);
  const narrow={...descriptor,opening:{...descriptor.opening,airdropDeliveryLamports:'700000'}};
  const less=await reviewStagedReservedFundedObservation({...baseInput,reservationReview:guard(narrow),call:observation()},transfer);assert.equal(less.illustrativeWalletCeiling,0);

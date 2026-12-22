@@ -174,8 +174,13 @@ function activityOnlyAge({cohort,asOf,platforms,activity,hours,priority,profit,w
  const newer=kind==='SolanaTracker 14D';
  const m=(newer?/^(\d+)([mhd]) ago$/:/^(\d+)([mhd])$/).exec(activity),age=m?Number(m[1])*({m:1/60,h:1,d:24}[m[2]]):NaN;
  check(Number.isFinite(age)&&age<=336&&(Math.abs(age-Number(hours))<1e-9||Math.abs(Math.round(age*10000)/10000-Number(hours))<1e-9)&&priority===(age<=24?'within 24h at observation':age<=168?'within 7d at observation':'within 30d at observation'),'Inconsistent tracker activity age');
- if(newer)check(profit==='unknown; numeric PnL not captured'&&sort==='ROI descending, 14D'&&exactKeys(e,['source','source_activity_window','source_rank','source_displayed_trade_count','source_reported_last_active','coverage_caveat'])&&e.source===url&&e.source_activity_window==='14 days'&&e.source_rank===Number(sourceRank)&&e.source_displayed_trade_count===trades&&e.source_reported_last_active===activity&&e.coverage_caveat===tracker14Caveat,'Invalid tracker 14D activity-only evidence');
- else check(profit==='unknown; only provider trade activity recorded'&&sort==='trades'&&exactKeys(e,['window_days','source_rank','last_active_as_reported','displayed_trades','source','observation_date','coverage_caveat'])&&e.window_days===14&&e.source_rank===Number(sourceRank)&&e.last_active_as_reported===activity&&e.displayed_trades===trades&&e.source===url&&e.observation_date===asOf&&e.coverage_caveat===activityCaveat,'Invalid tracker trade activity-only evidence');
+ if(newer){
+  const legacyKeys=['source','source_activity_window','source_rank','source_displayed_trade_count','source_reported_last_active','coverage_caveat'];
+  // Historical rows omitted sort in their companion; only their original
+  // descending primary form is allowed. New asc/desc rows must bind both.
+  const sortVerified=exactKeys(e,legacyKeys)?sort==='ROI descending, 14D':exactKeys(e,[...legacyKeys,'source_sort'])&&['ROI ascending, 14D','ROI descending, 14D'].includes(sort)&&e.source_sort===sort;
+  check(profit==='unknown; numeric PnL not captured'&&sortVerified&&e.source===url&&e.source_activity_window==='14 days'&&e.source_rank===Number(sourceRank)&&e.source_displayed_trade_count===trades&&e.source_reported_last_active===activity&&e.coverage_caveat===tracker14Caveat,'Invalid tracker 14D activity-only evidence');
+ }else check(profit==='unknown; only provider trade activity recorded'&&sort==='trades'&&exactKeys(e,['window_days','source_rank','last_active_as_reported','displayed_trades','source','observation_date','coverage_caveat'])&&e.window_days===14&&e.source_rank===Number(sourceRank)&&e.last_active_as_reported===activity&&e.displayed_trades===trades&&e.source===url&&e.observation_date===asOf&&e.coverage_caveat===activityCaveat,'Invalid tracker trade activity-only evidence');
  return Number(hours);
 }
 

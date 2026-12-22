@@ -263,3 +263,23 @@ reviews remain diagnostics only. Tests use the archived operator claim, purchase
 and delivery receipts with synthetic clocks, openings and account observations;
 these do not authenticate the RPC source, prove complete history or authorize
 production use.
+
+The subsequent 14D activity-only research revision explicitly records the ROI
+board sort in its companion evidence. Ascending and descending forms are
+accepted only when the displayed sort matches the primary row exactly; the
+old companion without sort remains valid only for its original descending
+form. Neither direction establishes profitability, losses, or payout eligibility.
+
+A guarded positive acquisition/delivery comparison now also produces an
+anonymous count-only packet journal opening rehearsal. It charges every
+recipient's full assumed fee and observed ATA rent, protects the original
+reservation ceilings, and splits at ten recipients (at most 1,206 estimated
+wire bytes for the narrowly defined one-signature v0 delivery-only shape,
+without lookup tables or compute budget instructions). The fixture uses
+ordinal synthetic labels only, not actual candidate addresses, and never
+constructs a transaction or records a reservation. Different priority
+instructions, account layouts or fee settings require exact message sizing
+and simulation before authorization; no actual message size or live fee
+quote is asserted by this arithmetic. The actual archived claim/purchase
+positive integration checks the resulting one-wallet reserve; the 5,000
+recipient capacity and packet bounds are synthetic.

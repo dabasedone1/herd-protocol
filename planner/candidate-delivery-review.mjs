@@ -1,4 +1,5 @@
 // Count-only devnet feasibility review. No quote, signing, intent, or settlement.
+import {reviewReservedPacketCoverage} from './reserved-packet-coverage.mjs';
 import {TESTNET} from '../analytics.mjs';
 import {reviewAlignedCandidateFunding} from './candidate-funding-review.mjs';
 import {observeImportedCandidates,readImportedCandidateSelectionDigest} from './candidate-inventory.mjs';
@@ -62,5 +63,5 @@ export async function reviewFundedCandidateObservation(input){
  const after=await reviewAlignedCandidateFunding(opts),end=clock();
  check(JSON.stringify(after)===JSON.stringify(funding)&&readImportedCandidateSelectionDigest(opts.inventoryPath,opts.inventoryScope,opts)===snapshot.selectionDigest,'Funding or candidate selection changed during review');
  check(nat(end)&&end>=begin&&end-begin<=maxAge&&end-input.asOf<=maxAge&&nat(endBlock?.blockTime)&&endBlock.blockTime*1000>=funding.asOf&&endBlock.blockTime*1000<=end&&end-endBlock.blockTime*1000<=maxAge,'Expired delivery cost observation');
- return {...base,...result,rpcObservationMade:true,readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation,endingSlot:endSlot,observedAt:end};
+ return {...base,...result,...(funding.reservationCheckpointVerified?{packetCoverage:reviewReservedPacketCoverage({funding,coverage:result,asOf:end})}:{}),rpcObservationMade:true,readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation,endingSlot:endSlot,observedAt:end};
 }
