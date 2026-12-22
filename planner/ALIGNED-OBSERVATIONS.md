@@ -3,13 +3,13 @@
 The previously independent mixed settlement and holder cursors can now share
 one finalized account snapshot and reconcile their overlapping evidence.
 `refreshAlignedObservations({mixedDir, holderDir, network, mode, campaign,
-expectedSettlements, call})` is a read-only observer, not a payment worker.
+expectedSettlements, expandedAccounts, call})` is a read-only observer, not a payment worker.
 Initialize the two existing private journals separately with reviewed opening
 checkpoints and anchors (see MIXED-CURSOR.md and HOLDER-CURSOR.md).
 
 - Require the same campaign, opening watermark, mint, treasury, supply, two
   supported route scopes, shared inventory and base-vault indexes, and matching
-  opening inventory and shared anchors. Scope expansion requires review.
+  opening inventory and shared anchors. An optional explicit `expandedAccounts` descriptor list follows HOLDER-CURSOR.md: validated against the current holder checkpoint before RPC; no aliases with the mixed indexes, and no creation after the paired snapshot. The account union includes these new destinations.
 - Read the union of the two pinned snapshot account sets at one finalized RPC
   context (at most 33 accounts), then pass only the exact subset snapshots to
   the existing two refreshers. Each still validates finalized history, raw
@@ -32,7 +32,12 @@ persist before a holder refresh fails. A subsequent joined read refuses
 unaligned watermarks. A transport error stops the call; review the durable
 readbacks and settlement expectations before a separate read-only refresh.
 Never resubmit an already observed expectation or execute a payment to recover
-the checkpoint. Use a single operator/writer for the pair; do not run
+the checkpoint. For a mixed-success/holder-failure during a new-account delivery,
+retain the still-unconsumed creation descriptors, omit already-observed settlement
+expectations only after verifying the durable mixed readback, and resume read-only
+reconciliation. Conflicting index metadata about a creation anchor blocks the holder
+cursor. Once the holder descriptor is consumed do not submit it again. Both
+readbacks must descend from their prior local checksum lineages. Use a single operator/writer for the pair; do not run
 independent refreshers concurrently. Bounds for both journals are 2,000
 windows, 10,000 stored observations and 32 MiB; stop at a bound instead of
 pruning or resetting history. The paired report's watermark/asOf describe
@@ -41,8 +46,15 @@ historical observation evidence, not a guarantee of current freshness.
 The integration fixture validates two routes, a delivery and reward, same-slot
 readback, single snapshot, missing shared index receipt despite independently
 consistent closing balances, changed raw receipt representation, and partial
-refresh/explicit read-only catch-up. Real paired cursor advancement awaits
-complete finalized devnet archive evidence for the fixed reviewed cohort.
+refresh/explicit read-only catch-up. A new synthetic ATA fixture and separate exact archived claim, buyback, new-account
+airdrop, sponsored conversion purchase and reward rehearsal test interrupted
+creation-index reads, explicit catch-up, one finalized snapshot, conservation,
+no duplicate delivery, and both checkpoint-bound indexed and private read-model
+projection. The archived fixture uses synthetic history/index anchors, closing
+snapshots and a zero placeholder for the not-yet-created DAMM account; it is not
+a real complete or independently authenticated chain-history capture. A sponsored
+purchase never counts as a self-funded conversion. Real complete paired cursor
+advancement still requires independently authenticated finalized chain-history evidence.
 No raw operator export is stored in the repository.
 
 ## Site readiness gate

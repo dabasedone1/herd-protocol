@@ -2,6 +2,7 @@
 // Neither an entitlement calculation nor a production authorization.
 import {readMixedCursorEvidence,refreshMixedCursor} from './mixed-cursor-journal.mjs';
 import {readHolderCursorEvidence,refreshHolderCursor} from './holder-cursor-journal.mjs';
+import {validateHolderExpansion} from './mint-window-review.mjs';
 import {TESTNET} from '../analytics.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
@@ -67,16 +68,20 @@ export async function readAlignedObservationEvidence({mixedDir,holderDir,...inpu
 }
 // Pin both scans to one union getMultipleAccounts context. The wrapper
 // serves only the exact subset queries of the two existing read-only cursors.
-export async function refreshAlignedObservations({mixedDir,holderDir,expectedSettlements,call,...input}){
+export async function refreshAlignedObservations({mixedDir,holderDir,expectedSettlements,expandedAccounts=[],call,...input}){
  const s=scope(input);check(typeof call==='function'&&Array.isArray(expectedSettlements),'Explicit read-only pair and settlement expectations required');
- const expected=structuredClone(expectedSettlements),[m,h]=await readPair(mixedDir,holderDir,s);inspectScope(m,h);
+ const expected=structuredClone(expectedSettlements),requestedExpansion=structuredClone(expandedAccounts),[m,h]=await readPair(mixedDir,holderDir,s);inspectScope(m,h);
  const mc=m.config,hc=h.config,source=mc.claimScopes[0].baseReceiver;
- const mixedKeys=[hc.treasury,source,hc.mint],holderKeys=[hc.mint,...h.checkpoint.accounts.map(a=>a.account)],union=[...new Set([...mixedKeys,...holderKeys])];
+ const expansion=validateHolderExpansion(h.checkpoint,hc.mint,requestedExpansion);
+ const mixedAddresses=new Set([hc.treasury,...m.anchors.map(a=>a.address)]);
+ check(expansion.every(a=>!mixedAddresses.has(a.account)),'New holder token account aliases a mixed index');
+ const mixedKeys=[hc.treasury,source,hc.mint],holderKeys=[hc.mint,...h.checkpoint.accounts.map(a=>a.account),...expansion.map(a=>a.account)],union=[...new Set([...mixedKeys,...holderKeys])];
  check(union.length<=33,'Paired snapshot account bound');
  const min=Math.max(m.checkpoint.slot,h.checkpoint.slot);
  check(await call('getGenesisHash',[])===TESTNET.genesis,'Devnet genesis mismatch');
  const snapshot=await call('getMultipleAccounts',[union,{encoding:'jsonParsed',commitment:'finalized',minContextSlot:min}]);
  check(nat(snapshot?.context?.slot)&&snapshot.context.slot>=min&&Array.isArray(snapshot.value)&&snapshot.value.length===union.length,'Incomplete paired snapshot');
+ check(expansion.every(a=>a.creationSlot<=snapshot.context.slot),'New holder account creation beyond paired snapshot');
  const fixed=structuredClone(snapshot),slots=new Map(union.map((k,i)=>[k,i]));
  let served=0;
  const reader=async(method,params)=>{
@@ -90,10 +95,11 @@ export async function refreshAlignedObservations({mixedDir,holderDir,expectedSet
  // advertise a joined checkpoint until both durable readbacks reconcile.
  const mr=await refreshMixedCursor(mixedDir,{...s,expectedSettlements:expected,call:reader});
  if(!mr.cursorCommitted)return {...resultBase(s),status:'blocked-paired-observation',reason:'mixed-refresh-blocked',mixedWatermark:mr.watermark,holderWatermark:h.checkpoint.slot};
- const hr=await refreshHolderCursor(holderDir,{...s,call:reader});
+ const hr=await refreshHolderCursor(holderDir,{...s,expandedAccounts:expansion,call:reader});
  if(!hr.cursorCommitted)return {...resultBase(s),status:'blocked-paired-observation',reason:'holder-refresh-blocked-after-mixed',mixedWatermark:mr.watermark,holderWatermark:hr.watermark};
  check(served===2&&mr.watermark===fixed.context.slot&&hr.watermark===fixed.context.slot,'Paired refresh watermark changed');
  const [afterM,afterH]=await readPair(mixedDir,holderDir,s);
- check(afterM.checkpoint.slot===fixed.context.slot&&afterH.checkpoint.slot===fixed.context.slot,'Paired durable readback changed');
+ check(afterM.checkpoint.slot===fixed.context.slot&&afterH.checkpoint.slot===fixed.context.slot&&afterM.lineage[m.lineage.length-1]===m.checksum&&afterH.lineage[h.lineage.length-1]===h.checksum,'Paired durable readback changed');
+ check(expansion.every(a=>afterH.checkpoint.accounts.some(x=>x.account===a.account&&x.owner===a.owner)&&afterH.observations.some(o=>o.signature===a.creationSignature&&o.slot===a.creationSlot&&o.createdAccounts.includes(a.account))),'Paired expansion missing from durable readback');
  return compare(afterM,afterH,s);
 }

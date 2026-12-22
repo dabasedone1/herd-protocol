@@ -1,0 +1,122 @@
+// Historical raw receipts only from the private export. The adapter,
+// placeholder DAMM account, anchor rows and closing snapshots are fixtures.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {TESTNET,TEST_RECEIPTS} from '../analytics.mjs';
+import {MANIFEST} from './export-known-devnet-receipts.mjs';
+import {inspectFixedBundle} from './fixed-receipt-reconcile.mjs';
+import {fixedSelfPaidClaimScopes} from './fixed-self-paid-claims.mjs';
+import {replayMintObservations} from './mint-observation-ledger.mjs';
+import {initializeMixedCursor,readMixedCursorEvidence} from './mixed-cursor-journal.mjs';
+import {initializeHolderCursor,readHolderCursorEvidence} from './holder-cursor-journal.mjs';
+import {refreshAlignedObservations,readAlignedObservations} from './aligned-observation-review.mjs';
+import {initializeDevnetReadModel,advanceDevnetReadModel,readDevnetReadModel} from './continuous-devnet-read-model.mjs';
+import {initializeIndexedDevnetModel,deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel,auditIndexedDevnetGeneration,checkpointBoundDevnetReaders} from './indexed-devnet-read-model.mjs';
+const TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',SYSTEM='11111111111111111111111111111111';
+test('paired archive claim, buyback, new ATA delivery and sponsored purchase/reward advance private trackers across an interrupted holder refresh',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
+ const root=mkdtempSync(join(tmpdir(),'herd-paired-expansion-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const {txs,digest}=inspectFixedBundle(JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8')));
+ assert.equal(digest,'dcf6bc94b32a11a83b8612d06711feed1813f08446f181db20c6f76d129fed41');
+ const receipts=MANIFEST.filter(r=>r.campaign==='analytics').map(({signature})=>{const tx=txs.get(signature);return {signature,slot:tx.slot,time:tx.blockTime*1000,order:0,tx}}).sort((a,b)=>a.slot-b.slot);
+ const byLabel=label=>receipts.find(o=>o.signature===TEST_RECEIPTS.find(([k])=>k===label)[1]);
+ const claim=byLabel('claim'),buyback=byLabel('buyback'),drop=byLabel('airdrop'),conversion=byLabel('conversion'),reward=byLabel('reward');
+ const s={network:'devnet',mode:'read-only',campaign:'archive-paired-expansion'},mint=TESTNET.mint,treasury=TESTNET.treasury,supplyAtomic='1000000000000000';
+ const routes=fixedSelfPaidClaimScopes(),[dbc,damm]=routes,source=dbc.baseReceiver;
+ const baseline={...s,mint,supplyAtomic,genesis:true,opening:[],openingSlot:receipts[0].slot-1};
+ // DAMM has not yet been created. This zero row/anchor deliberately exercises
+ // the two-route paired contract in a fixture, not a claimed real opening.
+ const placeholder={account:damm.baseVault,owner:'HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC',atomicAmount:'0'};
+ const holdings=slot=>[...replayMintObservations({...baseline,receipts:receipts.filter(o=>o.slot<=slot)}).accounts,placeholder];
+ const slot=claim.slot-1,opening=holdings(slot),beforeDrop=holdings(buyback.slot),afterDrop=holdings(drop.slot);
+ const added=afterDrop.filter(a=>!beforeDrop.some(b=>b.account===a.account));assert.equal(added.length,1);
+ const recipient=added[0].owner,destination=added[0].account;
+ assert.equal(recipient,TESTNET.holders[0]);
+ const expansion=[{account:destination,owner:recipient,creationSignature:drop.signature,creationSlot:drop.slot}];
+ const delivery={kind:'delivery',signature:drop.signature,notBefore:drop.time,expiresAt:drop.time+1000,maxFeeLamports:'6400',maxRentLamports:'754475',recipients:[{wallet:recipient,destination}]};
+ const payment={kind:'reward',signature:reward.signature,notBefore:reward.time,expiresAt:reward.time+1000,maxFeeLamports:'6400',payments:[{wallet:recipient,lamports:'4200000'}]};
+ const old='T'.repeat(64),anchor=address=>({address,signature:old,slot}),limits={pageSize:2,maxPages:10,maxReceipts:10};
+ const addresses=[dbc.pool,dbc.baseVault,dbc.quoteVault,damm.pool,damm.baseVault,damm.quoteVault,treasury,damm.position,damm.positionNft,source];
+ const native=(o,field)=>o.tx.meta[field][o.tx.transaction.message.accountKeys.findIndex(k=>k.pubkey===treasury)];
+ const pair={...s,mixedDir:join(root,'mixed'),holderDir:join(root,'holder')},privateModel=join(root,'model'),indexed=join(root,'view.sqlite'),indexScope={...s,mint,pools:routes.map(q=>q.pool)};
+ await initializeMixedCursor(pair.mixedDir,{...s,claimScopes:routes,opening:{slot,treasuryLamports:String(native(claim,'preBalances')),inventoryRaw:opening.find(a=>a.account===source).atomicAmount},anchors:addresses.map(anchor),supplyAtomic,limits});
+ await initializeHolderCursor(pair.holderDir,{...s,mint,treasury,supplyAtomic,trackedOwners:[recipient],buyScopes:routes.map(q=>({...q,decimals:6})),opening:{slot,asOf:claim.time-1000,accounts:opening},anchors:[mint,...opening.map(a=>a.account)].map(anchor),limits});
+ const window=receipts.filter(o=>o.slot>=claim.slot&&o.slot<=reward.slot);
+ function rpc(last,{timeout=false,conflict=false,missing=false}={}){
+  const calls=[],at=holdings(last.slot),rows=window.filter(o=>o.slot<=last.slot);
+  return {calls,call:async(method,params)=>{
+   calls.push(method);
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return last.slot;
+   if(method==='getMultipleAccounts'){
+    assert.equal(calls.filter(m=>m===method).length,1);assert.equal(params[1].commitment,'finalized');
+    assert.equal(params[0].includes(destination),last.slot>=drop.slot);
+    return {context:{slot:last.slot},value:params[0].map(k=>{
+     if(k===treasury)return {owner:SYSTEM,executable:false,lamports:native(last,'postBalances'),data:['','base64'],space:0};
+     if(k===mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,supply:supplyAtomic,decimals:6,mintAuthority:null,freezeAuthority:null}}}};
+     const a=at.find(x=>x.account===k);assert(a);return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{state:'initialized',mint,owner:a.owner,tokenAmount:{decimals:6,amount:a.atomicAmount}}}}};
+    })};
+   }
+   if(method==='getSignaturesForAddress'){
+    const [key,opt]=params;if(timeout&&key===destination)throw Error('fixture creation-index timeout');
+    const found=rows.filter(o=>o.tx.transaction.message.accountKeys.some(k=>k.pubkey===key)&&!(missing&&key===destination&&o===drop)).reverse().map(o=>({signature:o.signature,slot:o.slot,confirmationStatus:'finalized',err:conflict&&key===destination&&o===drop?{fixture:'failed'}:null}));
+    if(key!==destination)found.push({signature:old,slot,err:null,confirmationStatus:'finalized'});
+    return found.slice(opt.before?found.findIndex(x=>x.signature===opt.before)+1:0).slice(0,opt.limit);
+   }
+   if(method==='getTransaction'){const o=rows.find(o=>o.signature===params[0]);assert(o);return structuredClone(o.tx)}
+   if(method==='getBlock'){const o=rows.find(o=>o.slot===params[0]);assert(o);return {blockTime:o.tx.blockTime,signatures:[o.signature]}}
+   throw Error('unexpected read method');
+  }};
+ }
+ const run=(r,expectedSettlements=[],expandedAccounts=[])=>refreshAlignedObservations({...pair,expectedSettlements,expandedAccounts,call:r.call});
+ const first=await run(rpc(buyback));assert.equal(first.status,'aligned-observations-not-eligibility');assert.equal(first.matchedReceipts,2);
+ assert.equal(first.observedTotals.grossClaimLamports,'7920000');
+ const prior=await initializeDevnetReadModel(privateModel,pair),priorExpected=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pair);
+ initializeIndexedDevnetModel(indexed,indexScope);
+ await advanceCheckpointBoundDevnetModel(indexed,indexScope,pair,{prior:null,next:priorExpected});
+ const priorH=await readHolderCursorEvidence(pair.holderDir,s),priorM=await readMixedCursorEvidence(pair.mixedDir,s);
+ // Invalid descriptors fail even before any RPC, leaving both cursors unchanged.
+ const invalid=rpc(drop);await assert.rejects(run(invalid,[delivery],[{...expansion[0],account:treasury}]),/aliases a mixed index/);assert.deepEqual(invalid.calls,[]);
+ const future=rpc(drop);await assert.rejects(run(future,[delivery],[{...expansion[0],creationSlot:drop.slot+1}]),/beyond paired snapshot/);
+ assert.equal((await readMixedCursorEvidence(pair.mixedDir,s)).checksum,priorM.checksum);
+ // A timeout after the mixed journal saved the observed delivery must not
+ // allow a joined read, publish a generation, or resubmit the expectation.
+ await assert.rejects(run(rpc(drop,{timeout:true}),[delivery],expansion),/creation-index timeout/);
+ const partial=await readMixedCursorEvidence(pair.mixedDir,s);assert.equal(partial.checkpoint.slot,drop.slot);
+ assert.equal((await readHolderCursorEvidence(pair.holderDir,s)).checksum,priorH.checksum);
+ assert.equal((await readAlignedObservations(pair)).reason,'watermarks-not-aligned');
+ await assert.rejects(advanceDevnetReadModel(privateModel,pair),/watermarks-not-aligned/);
+ await assert.rejects(deriveIndexedDevnetExpectedCheckpoint(indexScope,pair),/watermarks-not-aligned/);
+ assert.equal(auditIndexedDevnetGeneration(indexed,indexScope,priorExpected).viewDigest,prior.viewDigest);
+ await assert.rejects(run(rpc(drop),[delivery],expansion),/already observed/);
+ // Retry only read-only history, with the original creation witness still
+ // outstanding and no already consumed settlement expectation.
+ await assert.rejects(run(rpc(drop,{conflict:true}),[],expansion),/Conflicting indexed anchor metadata/);
+ await assert.rejects(run(rpc(drop,{missing:true}),[],expansion),/anchor missing/);
+ assert.equal((await readHolderCursorEvidence(pair.holderDir,s)).checksum,priorH.checksum);
+ assert.equal((await readMixedCursorEvidence(pair.mixedDir,s)).checksum,partial.checksum);
+ const second=await run(rpc(drop),[],expansion);assert.equal(second.status,'aligned-observations-not-eligibility');assert.equal(second.matchedReceipts,3);assert.equal(second.observedTotals.deliveredAtomic,'10000000');
+ assert.equal(second.observedTotals.deliveryRentLamports,'754475');assert.equal(second.observedTotals.deliveryNetworkFeesLamports,'6400');
+ const holderAfter=await readHolderCursorEvidence(pair.holderDir,s);assert.equal(holderAfter.summary.holders[0].unagedAtomic,'10000000');
+ await assert.rejects(run(rpc(drop),[],expansion),/creation anchor/);
+ assert.deepEqual(await run(rpc(drop)),second);
+ // New account stays tracked in later windows. No repeated payout/delivery.
+ const third=await run(rpc(reward),[payment]);assert.equal(third.status,'aligned-observations-not-eligibility',JSON.stringify(third));assert.equal(third.observedTotals.rewardPaidLamports,'4200000');
+ assert.equal(third.observedTotals.deliveredAtomic,'10000000');assert.equal(third.observedTotals.buyReceipts,'2');
+ assert.equal(third.eligibleRecipients,0);assert.equal(third.transactionsSent,0);assert.equal(third.completeHistoryVerified,false);
+ const next=await advanceDevnetReadModel(privateModel,pair),view=await readDevnetReadModel(privateModel,pair),analytics=view.readAnalytics();
+ assert.equal(next.slot,reward.slot);assert.equal(analytics.historyCounts.airdrops,1);assert.equal(analytics.historyCounts.payouts,1);
+ assert.equal(analytics.treasury.observedClaimedLamports,'7920000');assert.equal(analytics.treasury.observedBuybackInputLamports,'100000');assert.equal(analytics.metrics.observedPaidLamports,'4200000');assert.equal(analytics.metrics.observedWalletsReached,1);
+ // The archive's conversion purchase is sponsored, not genuine conversion.
+ assert.equal(analytics.metrics.observedSelfFundedConversions,0);assert.equal(analytics.metrics.convertedBuyers,null);
+ assert.equal(view.readWallet(recipient).records.observedPaidLamports,'4200000');
+ const expected=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pair);
+ await advanceCheckpointBoundDevnetModel(indexed,indexScope,pair,{prior:priorExpected,next:expected});
+ assert.equal(auditIndexedDevnetGeneration(indexed,indexScope,expected).contentDigest,expected.contentDigest);
+ const reader=checkpointBoundDevnetReaders(indexed,indexScope,expected);t.after(()=>reader.close());
+ assert.deepEqual(reader.readAnalytics(),analytics);assert.deepEqual(reader.readWallet(recipient),view.readWallet(recipient));
+ assert.equal(reader.readHistory('airdrops').rows[0].signature,drop.signature);assert.equal(reader.readHistory('payouts').rows[0].signature,reward.signature);
+ assert.equal(reader.readAnalytics().publicFeedEligible,false);
+});

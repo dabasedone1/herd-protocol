@@ -17,18 +17,22 @@ export async function collectFinalized({call,network,anchors,pageSize=100,maxPag
  // finalized node at or beyond it, and defer all newer history.
  check(throughSlot===undefined||(safe(throughSlot)&&throughSlot<=finalized),'Snapshot slot not finalized');
  const watermark=throughSlot??finalized;
- const candidates=new Map(),nextAnchors=[];
+ const candidates=new Map(),nextAnchors=[],anchorRows=[];
  for(const anchor of anchors){check(anchor.slot<=watermark,'Anchor ahead of finalized watermark');let before,found=false,newHead=null,lastSlot=Infinity;const seen=new Set();
   for(let page=0;page<maxPages&&!found;page++){
    const options={limit:pageSize,commitment:'finalized',minContextSlot:watermark,...(before?{before}:{})};const rows=await rpc('getSignaturesForAddress',[anchor.address,options]);check(Array.isArray(rows)&&rows.length<=pageSize,'Malformed history page');if(!rows.length)break;
    for(const r of rows){check(signature(r.signature)&&safe(r.slot)&&r.slot<=lastSlot&&r.confirmationStatus==='finalized'&&!seen.has(r.signature),'Invalid/non-progressing history');seen.add(r.signature);lastSlot=r.slot;
-    if(r.signature===anchor.signature){check(r.slot===anchor.slot,'Anchor slot mismatch');found=true;break}
+    if(r.signature===anchor.signature){check(r.slot===anchor.slot,'Anchor slot mismatch');anchorRows.push({signature:r.signature,slot:r.slot,err:r.err??null});found=true;break}
     if(r.slot>watermark)continue;newHead??={address:anchor.address,signature:r.signature,slot:r.slot};
     const old=candidates.get(r.signature);if(old){check(old.slot===r.slot&&errJSON(old.err)===errJSON(r.err),'Conflicting signature metadata');old.addresses.push(anchor.address)}else candidates.set(r.signature,{signature:r.signature,slot:r.slot,err:r.err??null,addresses:[anchor.address]});check(candidates.size<=maxReceipts,'Receipt budget exceeded');
    }
    before=rows.at(-1).signature;
   }
   check(found,'History anchor missing: no cursor advance');nextAnchors.push(newHead??{...anchor});
+ }
+ for(const a of anchorRows){
+  const receipt=candidates.get(a.signature);
+  check(!receipt||receipt.slot===a.slot&&errJSON(receipt.err)===errJSON(a.err),'Conflicting indexed anchor metadata');
  }
  const blocks=new Map(),receipts=[];
  for(const row of candidates.values()){

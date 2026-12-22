@@ -587,3 +587,51 @@ test('historical endpoint proposal corroborates exact finalized anchors and capt
   const e=structuredClone(evidence);change(e);await assert.rejects(replayPairedValidation(p,e));
  }
 });
+
+test('synthetic paired new ATA delivery conserves inventory/rent and survives an explicit read-only catch-up',async t=>{
+ const {initializeMixedCursor,readMixedCursorEvidence}=await import('./mixed-cursor-journal.mjs');
+ const {initializeHolderCursor,readHolderCursorEvidence}=await import('./holder-cursor-journal.mjs');
+ const {readAlignedObservations,refreshAlignedObservations}=await import('./aligned-observation-review.mjs');
+ const {mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const root=await mkdtemp(join(tmpdir(),'herd-paired-new-ata-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const {all,expected,payerBefore,mixedAnchors}=mixedFixture(),drop=all[2],recipient=a('V'),dest=a('W'),source=dbc.baseReceiver;
+ const t0=drop.tx,m=t0.meta,msg=t0.transaction.message,rent=754475;
+ msg.accountKeys.push({pubkey:ATA,signer:false,writable:false},{pubkey:SYSTEM,signer:false,writable:false});
+ m.preBalances.push(1,1);m.postBalances.push(1,1);m.preBalances[4]=0;m.postBalances[4]=rent;m.postBalances[0]-=rent;m.preTokenBalances.pop();
+ msg.instructions.unshift(p(ATA,'createIdempotent',{source:dbc.treasury,wallet:recipient,account:dest,mint:dbc.mint,systemProgram:SYSTEM,tokenProgram:TOKEN}));
+ m.innerInstructions=[{index:0,instructions:[p(TOKEN,'getAccountDataSize',{mint:dbc.mint}),p(SYSTEM,'createAccount',{newAccount:dest,owner:TOKEN,source:dbc.treasury,space:165,lamports:rent}),p(TOKEN,'initializeImmutableOwner',{account:dest}),p(TOKEN,'initializeAccount3',{account:dest,mint:dbc.mint,owner:recipient})]}];
+ const settlement={...expected[0],maxRentLamports:String(rent)},expansion=[{account:dest,owner:recipient,creationSignature:drop.signature,creationSlot:drop.slot}];
+ const s={network:'devnet',mode:'read-only',campaign:'synthetic-paired-new-ata'},pair={...s,mixedDir:join(root,'mixed'),holderDir:join(root,'holder')};
+ const supplyAtomic='240000000',limits={pageSize:2,maxPages:4,maxReceipts:5},opening=[{account:source,owner:dbc.treasury,atomicAmount:'40000000'},{account:dbc.baseVault,owner:AUTH,atomicAmount:'100000000'},{account:damm.baseVault,owner:DAUTH,atomicAmount:'100000000'}];
+ const closing=[{...opening[0],atomicAmount:'30000000'},...opening.slice(1),{account:dest,owner:recipient,atomicAmount:'10000000'}];
+ await initializeMixedCursor(pair.mixedDir,{...s,claimScopes:scopes,opening:{slot:11,treasuryLamports:String(payerBefore),inventoryRaw:'40000000'},anchors:mixedAnchors.map(a=>({...a,slot:11})),supplyAtomic,limits});
+ await initializeHolderCursor(pair.holderDir,{...s,mint:dbc.mint,treasury:dbc.treasury,supplyAtomic,trackedOwners:[recipient],buyScopes:scopes.map(q=>({...q,decimals:6})),opening:{slot:11,asOf:11000,accounts:opening},anchors:[dbc.mint,...opening.map(a=>a.account)].map(address=>({address,signature:old,slot:11})),limits});
+ function rpc(omitAnchor=false){
+  return async(method,params)=>{
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return drop.slot;
+   if(method==='getMultipleAccounts')return {context:{slot:drop.slot},value:params[0].map(k=>{
+    if(k===dbc.treasury)return {owner:SYSTEM,executable:false,lamports:m.postBalances[0],data:['','base64'],space:0};
+    if(k===dbc.mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,supply:supplyAtomic,decimals:6,mintAuthority:null,freezeAuthority:null}}}};
+    const a=closing.find(x=>x.account===k);assert(a);return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{state:'initialized',mint:dbc.mint,owner:a.owner,tokenAmount:{decimals:6,amount:a.atomicAmount}}}}};
+   })};
+   if(method==='getSignaturesForAddress'){
+    const [key,opt]=params,rows=msg.accountKeys.some(k=>k.pubkey===key)&&!(omitAnchor&&key===dest)?[{signature:drop.signature,slot:drop.slot,err:null,confirmationStatus:'finalized'}]:[];
+    if(key!==dest)rows.push({signature:old,slot:11,err:null,confirmationStatus:'finalized'});
+    return rows.slice(opt.before?rows.findIndex(x=>x.signature===opt.before)+1:0).slice(0,opt.limit);
+   }
+   if(method==='getTransaction'){assert.equal(params[0],drop.signature);return structuredClone(t0)}
+   if(method==='getBlock'){assert.equal(params[0],drop.slot);return {blockTime:t0.blockTime,signatures:[drop.signature]}}
+   throw Error('Unexpected RPC');
+  }
+ }
+ const initialH=await readHolderCursorEvidence(pair.holderDir,s);
+ await assert.rejects(refreshAlignedObservations({...pair,expectedSettlements:[settlement],expandedAccounts:expansion,call:rpc(true)}),/anchor missing/);
+ const partial=await readMixedCursorEvidence(pair.mixedDir,s);assert.equal(partial.checkpoint.slot,12);
+ assert.equal((await readHolderCursorEvidence(pair.holderDir,s)).checksum,initialH.checksum);
+ assert.equal((await readAlignedObservations(pair)).reason,'watermarks-not-aligned');
+ const done=await refreshAlignedObservations({...pair,expectedSettlements:[],expandedAccounts:expansion,call:rpc()});
+ assert.equal(done.status,'aligned-observations-not-eligibility');assert.equal(done.matchedReceipts,1);assert.equal(done.observedTotals.deliveredAtomic,'10000000');assert.equal(done.observedTotals.deliveryRentLamports,String(rent));assert.equal(done.observedInventoryAtomic,'30000000');
+ const held=await readHolderCursorEvidence(pair.holderDir,s);assert.equal(held.summary.holders[0].unagedAtomic,'10000000');assert.equal(held.summary.holders[0].eligibleWeight,'0');assert.equal(done.transactionsSent,0);
+ assert.deepEqual(await refreshAlignedObservations({...pair,expectedSettlements:[],call:rpc()}),done);
+});
