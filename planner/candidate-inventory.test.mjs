@@ -307,3 +307,33 @@ test('SolRadar archive research imports both exact evidence formats without gran
  const blank=parseCandidateInventory(csv([a,b],(r,i)=>edit(r,i,i===1?{source_wallet_url:''}:{})));
  assert.equal(blank.rows[1].score,0);
 });
+
+test('activity-only tracker and Vybe evidence imports exact private-style schemas with conservative unknown age and no profit or eligibility',t=>{
+ const {dir,path,put}=setup(t),ws=[wallet(80001),wallet(80002),wallet(80003),wallet(80004)],asOf='2026-12-22',tracker='https://www.solanatracker.io/leaderboard/pnl',vybe='https://solana-top-traders-api.vybenetwork.com/';
+ const caveat='Provider indexed wallet trader data; not independent RPC account validation, cost basis, or payout eligibility.';
+ const rows=[
+  {kind:'tracker observed trade activity',activity:'3h',hours:'3.0',priority:'within 24h at observation',sort:'trades',trades:'125.2K',source:tracker,e:{window_days:14,source_rank:1,last_active_as_reported:'3h',displayed_trades:'125.2K',source:tracker,observation_date:asOf,coverage_caveat:caveat}},
+  {kind:'vybe observed trade activity',activity:'traded within 30d (provider); exact last trade unknown',hours:'',priority:'within 30d at observation',sort:'realized PnL; activity only recorded',trades:'25',source:vybe,e:{window_days:30,token_mint:wallet(888),source_rank:1,source_trade_count_30d:25,source_trade_count_24h:0,source:vybe,observation_date:asOf,coverage_caveat:caveat}},
+  {kind:'vybe observed trade activity',activity:'traded within 24h (provider)',hours:'',priority:'within 24h at observation',sort:'realized PnL; activity only recorded',trades:'25',source:vybe,e:{window_days:30,token_mint:wallet(888),source_rank:1,source_trade_count_30d:25,source_trade_count_24h:5,source:vybe,observation_date:asOf,coverage_caveat:caveat}},
+  {kind:'SolanaTracker 14D',activity:'4m ago',hours:'0.0667',priority:'within 24h at observation',profit:'unknown; numeric PnL not captured',sort:'ROI descending, 14D',trades:'191',source:tracker,e:{source:tracker,source_activity_window:'14 days',source_rank:1,source_displayed_trade_count:'191',source_reported_last_active:'4m ago',coverage_caveat:'provider leaderboard; not complete trade history, no verified profitability or volume, no individual RPC validation'}}
+ ];
+ const edit=(r,i)=>{const q=rows[i];Object.assign(r,{2:'new candidate '+asOf+'; '+q.kind,3:'Solana; venue not verified',4:q.activity,5:q.hours,6:q.priority,7:q.profit??'unknown; only provider trade activity recorded',8:'',9:'',10:'',11:'',12:'1',13:q.sort,14:q.trades,15:q.source,16:asOf,17:'',19:JSON.stringify(q.e)})};
+ const parsed=parseCandidateInventory(csv(ws,edit));assert.deepEqual(parsed.rows.map(r=>r.activityHours),[3,720,24,0.0667]);assert(parsed.rows.every(r=>r.score===0));
+ const original=put(ws,1,edit),csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
+ assert.equal(original.pendingCandidates,4);assert.equal(original.eligibleRecipients,0);assert.equal(original.transactionsSent,0);
+ assert.equal(auditCandidateInventory(path,scope,{csvPath,revision:1,expectedDigest:original.digest}).activeRowsVerified,4);
+ assert.equal(put(ws,1,edit).inserted,0);
+ const mutateEvidence=(r,k,v)=>{const e=JSON.parse(r[19]);e[k]=v;r[19]=JSON.stringify(e)};
+ for(const [i,mutate] of [
+  [0,r=>mutateEvidence(r,'window_days',90)],[0,r=>mutateEvidence(r,'displayed_trades','2')],[0,r=>r[5]='0'],[0,r=>r[17]='1'],
+  [1,r=>mutateEvidence(r,'source_trade_count_24h',26)],[1,r=>mutateEvidence(r,'source_trade_count_30d',26)],[1,r=>mutateEvidence(r,'token_mint','invalid')],
+  [1,r=>r[5]='1'],[1,r=>r[6]='within 24h at observation'],[2,r=>mutateEvidence(r,'source_trade_count_24h',0)],
+  [3,r=>mutateEvidence(r,'source_activity_window','7 days')],[3,r=>r[5]='0.01'],[3,r=>r[10]='9'],
+  [3,r=>mutateEvidence(r,'source_rank',3)],[3,r=>mutateEvidence(r,'profit_usd',100)],[3,r=>r[18]='eligible'],
+  [3,r=>r[15]='https://example.com']
+ ]){
+  assert.throws(()=>put(ws,2,(r,j)=>{edit(r,j);if(i===j)mutate(r)}));
+  assert.equal(readCandidateInventory(path,scope).digest,original.digest);
+ }
+ assert.equal(put(ws,2,edit).pendingCandidates,4);
+});

@@ -225,3 +225,19 @@ Existing narrower positive-PnL and other broad research schemas keep their
 previous validation. Only the independently pinned private CSV and DB
 contain research addresses or source evidence; these never enter public
 test fixtures, feeds or logs.
+
+### Additional activity-only research evidence
+The candidate-only importer explicitly accepts three newer saved research
+cohorts: SolanaTracker trade activity (14-day provider window), SolanaTracker
+14D displayed ROI ordering without captured numerical PnL, and Vybe provider
+30-day token-trader counts. Exact source, provider window, rank, displayed
+count, cohort date (where retained), observation text and caveats are checked.
+Vybe requires a canonical token mint, positive 30-day count and a nonnegative
+24-hour count no greater than the 30-day count. An individual last-trade time
+is **not** inferred: a blank age stores 24 or 720 hours as a conservative
+provider-window bound, according to the verified count relationship. No
+actual activity timestamp, PnL, volume, eligibility or delivery is established.
+All three schemas require blank PnL/volume/score and explicitly pending
+eligibility, and the exact original evidence remains in the private CSV.
+Unrecognized schemas and inconsistent or inflated evidence fail closed; old
+schemas, custody exclusions, revision checks and private audit are unchanged.

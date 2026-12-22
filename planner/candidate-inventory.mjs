@@ -151,6 +151,34 @@ function validRadarRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hour
  return sort==='observed trade count'&&e.coverage_caveat==='SolRadar observed trade archive; not complete trade history, no verified profitability or volume, no individual RPC validation';
 }
 
+// Explicit activity-only provider schemas from newer private research revisions.
+// No display-only amounts are admitted as profit, volume, or holding evidence.
+// A missing individual age is represented internally by the conservative
+// provider window upper bound, not an invented last-trade timestamp.
+const activityCohort=x=>/^new candidate \d{4}-\d{2}-\d{2}; (tracker observed trade activity|vybe observed trade activity|SolanaTracker 14D)$/.exec(x)?.[1]??null;
+const trackerPnl='https://www.solanatracker.io/leaderboard/pnl',vybeUrl='https://solana-top-traders-api.vybenetwork.com/';
+const activityCaveat='Provider indexed wallet trader data; not independent RPC account validation, cost basis, or payout eligibility.';
+const tracker14Caveat='provider leaderboard; not complete trade history, no verified profitability or volume, no individual RPC validation';
+const exactKeys=(e,keys)=>e&&typeof e==='object'&&!Array.isArray(e)&&Object.keys(e).length===keys.length&&keys.every(k=>Object.hasOwn(e,k));
+const positiveDisplayed=x=>x.length<=32&&/^\d+(?:\.\d+)?[KMB]?$/.test(x)&&Number.isFinite(Number(x.replace(/[KMB]$/,'')))&&Number(x.replace(/[KMB]$/,''))>0;
+function activityOnlyAge({cohort,asOf,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,score,status},e){
+ const kind=activityCohort(cohort);
+ check(kind&&date(asOf)&&cohort===`new candidate ${asOf}; ${kind}`&&platforms==='Solana; venue not verified'&&[window,volume,pnl,profitPlatform,score].every(x=>x==='')&&status===candidateOnly&&positiveInt(sourceRank)&&positiveDisplayed(trades),'Invalid activity-only candidate research row');
+ if(kind==='vybe observed trade activity'){
+  check(url===vybeUrl&&profit==='unknown; only provider trade activity recorded'&&sort==='realized PnL; activity only recorded'&&hours===''&&positiveInt(trades)&&exactKeys(e,['window_days','token_mint','source_rank','source_trade_count_30d','source_trade_count_24h','source','observation_date','coverage_caveat'])&&e.window_days===30&&canonicalWallet(e.token_mint)&&e.source_rank===Number(sourceRank)&&e.source_trade_count_30d===Number(trades)&&nat(e.source_trade_count_24h)&&e.source_trade_count_24h<=e.source_trade_count_30d&&e.source===url&&e.observation_date===asOf&&e.coverage_caveat===activityCaveat,'Invalid Vybe activity-only evidence');
+  const recent=e.source_trade_count_24h>0;
+  check(activity===(recent?'traded within 24h (provider)':'traded within 30d (provider); exact last trade unknown')&&priority===(recent?'within 24h at observation':'within 30d at observation'),'Inconsistent provider activity window');
+  return recent?24:720;
+ }
+ check(url===trackerPnl&&numeric(hours),'Invalid tracker activity-only source or age');
+ const newer=kind==='SolanaTracker 14D';
+ const m=(newer?/^(\d+)([mhd]) ago$/:/^(\d+)([mhd])$/).exec(activity),age=m?Number(m[1])*({m:1/60,h:1,d:24}[m[2]]):NaN;
+ check(Number.isFinite(age)&&age<=336&&(Math.abs(age-Number(hours))<1e-9||Math.abs(Math.round(age*10000)/10000-Number(hours))<1e-9)&&priority===(age<=24?'within 24h at observation':age<=168?'within 7d at observation':'within 30d at observation'),'Inconsistent tracker activity age');
+ if(newer)check(profit==='unknown; numeric PnL not captured'&&sort==='ROI descending, 14D'&&exactKeys(e,['source','source_activity_window','source_rank','source_displayed_trade_count','source_reported_last_active','coverage_caveat'])&&e.source===url&&e.source_activity_window==='14 days'&&e.source_rank===Number(sourceRank)&&e.source_displayed_trade_count===trades&&e.source_reported_last_active===activity&&e.coverage_caveat===tracker14Caveat,'Invalid tracker 14D activity-only evidence');
+ else check(profit==='unknown; only provider trade activity recorded'&&sort==='trades'&&exactKeys(e,['window_days','source_rank','last_active_as_reported','displayed_trades','source','observation_date','coverage_caveat'])&&e.window_days===14&&e.source_rank===Number(sourceRank)&&e.last_active_as_reported===activity&&e.displayed_trades===trades&&e.source===url&&e.observation_date===asOf&&e.coverage_caveat===activityCaveat,'Invalid tracker trade activity-only evidence');
+ return Number(hours);
+}
+
 // Strict RFC-style quotes, CRLF/LF, escaped quotes. Do not interpret formulas,
 // source URLs, addresses or embedded evidence as executable input.
 function* csvRows(text){
@@ -174,11 +202,13 @@ export function parseCandidateInventory(bytes){
   check(a.length===header.length&&rows.length<MAX_ROWS,'Invalid candidate row count');
   const [rank,w,cohort,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,asOf,score,status,evidence]=a;
   check(positiveInt(rank)&&Number(rank)<=MAX_ROWS&&!ranks.has(Number(rank))&&canonicalWallet(w)&&!wallets.has(w),'Noncanonical wallet or duplicate wallet/rank');
-  const broad=broadCohort(cohort),recent=recentCohort(cohort),radar=radarCohort(cohort);
-  check(radar||recent||broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
+  const broad=broadCohort(cohort),recent=recentCohort(cohort),radar=radarCohort(cohort),activityOnly=activityCohort(cohort);
+  check(activityOnly||radar||recent||broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
   if(broad)check(positiveInt(sourceRank)&&['win','tokens','trades'].includes(sort)&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&status===candidateOnly,'Invalid broad candidate-only research row');
   const extra=JSON.parse(evidence);
-  if(radar)check(validRadarRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},extra),'Invalid SolRadar candidate research evidence');
+  let activityHours=Number(hours);
+  if(activityOnly)activityHours=activityOnlyAge({cohort,asOf,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,score,status},extra);
+  else if(radar)check(validRadarRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},extra),'Invalid SolRadar candidate research evidence');
   else {
   check(Array.isArray(extra)&&extra.length<=100&&extra.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&(Object.hasOwn(x,'board_or_report_updated_utc')?recentProviderEvidence(x,w):source(x.source)&&date(x.observed_date_Bali)&&(!thriveVenue(x.source)||validThriveEvidence(x))&&(!dedgeSource(x.source)||validDedgeEvidence(x)))),'Invalid candidate supplemental evidence');
   if(broad)check(broadTrackerRow({cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score},extra),'Invalid broad activity evidence');
@@ -186,7 +216,7 @@ export function parseCandidateInventory(bytes){
   if(!recent&&thriveVenue(url))check(extra.some(e=>matchingThrivePrimary(e,{url,asOf,activity,hours,priority,window,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching attributed board evidence');
   if(!recent&&dedgeSource(url))check(extra.some(e=>matchingDedgePrimary(e,{url,asOf,activity,hours,priority,profit,window,volume,pnl,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching cached SOL research evidence');
   }
-  rows.push({wallet:w,rank:Number(rank),score:Number(score),source:url,observedDate:asOf,activityHours:Number(hours),rowDigest:hash(JSON.stringify(a))});
+  rows.push({wallet:w,rank:Number(rank),score:Number(score),source:url,observedDate:asOf,activityHours,rowDigest:hash(JSON.stringify(a))});
   ranks.add(Number(rank));wallets.add(w);
  }
  check(rows.length>0&&Math.max(...ranks)===rows.length,'Ranks must form a complete contiguous checkpoint');
