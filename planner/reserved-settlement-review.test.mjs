@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {TESTNET,TEST_RECEIPTS} from '../analytics.mjs';
 import {inspectFixedBundle} from './fixed-receipt-reconcile.mjs';
-import {reservedSettlementManifestDigest,reviewReservedDevnetSettlements} from './reserved-settlement-review.mjs';
+import {reservedSettlementManifestDigest,reviewReservedDevnetSettlements,reviewReservedUnsignedMessages} from './reserved-settlement-review.mjs';
 const scope={network:'devnet',mode:'read-only',treasury:TESTNET.treasury,mint:TESTNET.mint,source:'544aigGfkYjeFqhdYY83bwfUNuTGjwxKCwQXFDtDYcw4'};
 const sig=(label)=>TEST_RECEIPTS.find(x=>x[0]===label)[1];
 const common={notBefore:1797706270000,expiresAt:1797706320000,maxFeeLamports:'7000'};
@@ -52,4 +52,36 @@ test('actual ranked reward receipt rejects redistribution with identical treasur
  const r=review(m);assert.equal(r.observedRewardRecipients,3);assert.equal(r.observed.rewardPrincipalLamports,'10557766');
  const changed=structuredClone(m),p=changed.reservations[0].expectation.payments;[p[0].lamports,p[1].lamports]=[p[1].lamports,p[0].lamports];
  assert.throws(()=>review(changed),/Reward amount/);
+});
+
+test('archived delivery and reward unsigned envelopes bind exact account flags, instructions, wire size and later signed receipt to independent reservation message pins',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async()=>{
+ const {verifyParsedSignedMessage,measureParsedUnsignedMessage}=await import('./signed-message-audit.mjs');
+ const {txs}=inspectFixedBundle(JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8')));
+ const m=normal(),o=['airdrop','reward'].map(label=>{const signature=sig(label),tx=txs.get(signature);return {signature,slot:tx.slot,order:0,status:{slot:tx.slot,confirmationStatus:'finalized',err:null},tx}});
+ const messages=o.map((x,i)=>{
+  const wire=verifyParsedSignedMessage(x.tx),r=m.reservations[i];r.maxPacketBytes=wire.packetBytes;r.expectedMessageDigest=wire.messageDigest;
+  return {reservationId:r.id,envelope:{version:x.tx.version,transaction:{message:structuredClone(x.tx.transaction.message),signatures:['1'.repeat(64)]}}};
+ });
+ const pin=reservedSettlementManifestDigest(m),review=(manifest=m,rows=messages,expectedDigest=pin)=>reviewReservedUnsignedMessages({manifest,messages:rows,expectedDigest});
+ assert.deepEqual(review(),{network:'devnet',mode:'read-only',status:'pinned-unsigned-message-shapes-matched-not-authorization',reservationCount:2,deliveryRecipients:1,rewardRecipients:1,maxPacketBytes:439,feeQuoteVerified:false,ataDerivationVerified:false,blockhashFreshnessVerified:false,eligibleRecipients:0,paymentAuthorized:false,spendableLamports:'0',transactionsSent:0});
+ assert.equal(audit(m,o,pin).matchedReceiptCount,2);
+ const bad=structuredClone(m);bad.reservations[0].expectedMessageDigest='a'.repeat(64);assert.throws(()=>audit(bad,o),/pinned unsigned envelope/);assert.throws(()=>review(bad),/manifest pin/);
+ assert.throws(()=>review(m,messages.slice(0,1)),/Complete/);assert.throws(()=>review(m,[messages[0],messages[0]]),/repeated/);
+ const signed=structuredClone(messages);signed[0].envelope.transaction.signatures=o[0].tx.transaction.signatures;assert.throws(()=>review(m,signed),/zero signature/);
+ const short=structuredClone(m);short.reservations[0].maxPacketBytes--;assert.throws(()=>review(short,messages,reservedSettlementManifestDigest(short)),/size/);
+ // Re-pin each mutated message to demonstrate that a digest alone does not
+ // establish the correct economic or account semantics.
+ for(const [i,mutate] of [
+  [0,t=>t.message.instructions.find(x=>x.parsed?.type==='transferChecked').parsed.info.tokenAmount.amount='10000001'],
+  [0,t=>t.message.instructions=t.message.instructions.filter(x=>x.parsed?.type!=='createIdempotent')],
+  [0,t=>{const a=t.message.instructions;a.push(a.at(-1))}],
+  [0,t=>{const a=t.message.instructions;a.push(a.shift())}],
+  [1,t=>t.message.instructions.find(x=>x.parsed?.type==='transfer').parsed.info.lamports++],
+  [1,t=>t.message.instructions[0].data='1'],
+  [1,t=>t.message.accountKeys.at(-1).writable=true]
+ ]){
+  const n=structuredClone(m),rows=structuredClone(messages);mutate(rows[i].envelope.transaction);
+  assert.throws(()=>{const wire=measureParsedUnsignedMessage(rows[i].envelope);n.reservations[i].expectedMessageDigest=wire.messageDigest;n.reservations[i].maxPacketBytes=wire.packetBytes;review(n,rows,reservedSettlementManifestDigest(n))});
+ }
+ const low=structuredClone(m);low.reservations[0].expectation.maxFeeLamports='1400';assert.throws(()=>review(low,messages,reservedSettlementManifestDigest(low)),/priority fee/);
 });

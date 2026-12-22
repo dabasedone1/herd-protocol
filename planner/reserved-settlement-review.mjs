@@ -3,7 +3,8 @@
 import {createHash} from 'node:crypto';
 import {TESTNET} from '../analytics.mjs';
 import {validateSettlementExpectation,inspectExpectedSettlement} from './expected-settlement-review.mjs';
-import {verifyParsedSignedMessage} from './signed-message-audit.mjs';
+import {verifyParsedSignedMessage,measureParsedUnsignedMessage} from './signed-message-audit.mjs';
+import {checkSettlementMessageShape} from './settlement-message-shape.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const U64=2n**64n;
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
@@ -35,8 +36,10 @@ function prepare(m){
  const signatures=new Set(m.priorReceiptSignatures),deliveries=new Set(m.priorDeliveredWallets),destinations=new Set(),rewards=new Set(),ids=new Set();
  const reserved=Object.fromEntries(budgets.map(k=>[k,0n]));let drops=0,pays=0;
  const reservations=m.reservations.map(r=>{
-  const sized=keys(r,['id','expectation','maxPacketBytes']);
+  const messagePinned=keys(r,['id','expectation','maxPacketBytes','expectedMessageDigest']);
+  const sized=messagePinned||keys(r,['id','expectation','maxPacketBytes']);
   check((sized||keys(r,['id','expectation']))&&id(r.id)&&!ids.has(r.id),'Repeated reservation ID');ids.add(r.id);
+  if(messagePinned)check(hash(r.expectedMessageDigest),'Invalid reviewed unsigned message pin');
   if(sized)check(nat(r.maxPacketBytes)&&r.maxPacketBytes>0&&r.maxPacketBytes<=1232,'Invalid reviewed packet size limit');
   const raw=r.expectation,isDrop=raw?.kind==='delivery';
   check(keys(raw,[...expectedKeys,...(isDrop?['maxRentLamports','recipients']:['payments'])])&&base58(raw.signature,64)&&!signatures.has(raw.signature),'Unknown shape or reused receipt signature');
@@ -55,7 +58,7 @@ function prepare(m){
    for(const p of e.payments){check(!rewards.has(p.wallet),'Repeated reward in a reservation window');rewards.add(p.wallet);reserved.rewardPrincipalLamports+=amount(p.lamports)}
    reserved.rewardFeeLamports+=amount(e.maxFeeLamports);
   }
-  return {id:r.id,expectation:e,...(sized?{maxPacketBytes:r.maxPacketBytes}:{})};
+  return {id:r.id,expectation:e,...(sized?{maxPacketBytes:r.maxPacketBytes}:{}),...(messagePinned?{expectedMessageDigest:r.expectedMessageDigest}:{})};
  });
  check(budgets.every(k=>reserved[k]<=opening[k]),'Reservation exceeds its separate budget or inventory');
  return {manifest:{scope:s,windowId:m.windowId,opening:m.opening,priorReceiptSignatures:[...m.priorReceiptSignatures].sort(),priorDeliveredWallets:[...m.priorDeliveredWallets].sort(),reservations},reserved};
@@ -77,6 +80,10 @@ export function inspectReservedDevnetSettlements({manifest,expectedDigest,observ
   // to parsed balance/recipient validation. Metadata is NOT signed.
   const signed=verifyParsedSignedMessage(o.tx);
   check(signed.packetBytes<=(r.maxPacketBytes??1232),'Signed wire size exceeds reviewed packet limit');
+  if(r.expectedMessageDigest){
+   check(signed.messageDigest===r.expectedMessageDigest,'Finalized message differs from pinned unsigned envelope');
+   checkSettlementMessageShape(o.tx.transaction.message,m.scope,r.expectation);
+  }
   maxObservedPacketBytes=Math.max(maxObservedPacketBytes,signed.packetBytes);
   const f=inspectExpectedSettlement({status:'unclassified',signature:o.signature,slot:o.slot,order:o.order,time,tx:o.tx},m.scope,r.expectation);
   check(amount(f.transactionFeeLamports)>0n,"Missing observed network fee");
@@ -97,3 +104,23 @@ export function inspectReservedDevnetSettlements({manifest,expectedDigest,observ
 // Preserve the existing aggregate-only interface. Receipt details are private.
 export function reviewReservedDevnetSettlements(input){return inspectReservedDevnetSettlements(input).review}
 
+
+// Review exact zero-signature envelopes against an independently retained
+// reservation manifest. Existing historical signature references are labels
+// for this offline rehearsal; no new signatures are generated or returned.
+export function reviewReservedUnsignedMessages({manifest,expectedDigest,messages}){
+ const {manifest:m}=prepare(manifest);
+ check(hash(expectedDigest)&&digest(m)===expectedDigest,'Independent reservation manifest pin required');
+ check(Array.isArray(messages)&&messages.length===m.reservations.length&&m.reservations.every(r=>r.expectedMessageDigest),'Complete independently pinned unsigned envelopes required');
+ const seen=new Set(),byId=new Map(m.reservations.map(r=>[r.id,r]));let deliveries=0,rewards=0,maxPacketBytes=0;
+ for(const row of messages){
+  const r=byId.get(row?.reservationId),t=row?.envelope;
+  check(keys(row,['reservationId','envelope'])&&r&&!seen.has(r.id)&&keys(t,['version','transaction'])&&keys(t.transaction,['signatures','message']),'Unknown, repeated or non-envelope input');
+  const wire=measureParsedUnsignedMessage(t);
+  check(wire.signatureCount===1&&wire.packetBytes<=r.maxPacketBytes&&wire.messageDigest===r.expectedMessageDigest,'Unsigned envelope size or pinned message mismatch');
+  const n=checkSettlementMessageShape(t.transaction.message,m.scope,r.expectation);
+  if(r.expectation.kind==='delivery')deliveries+=n;else rewards+=n;
+  seen.add(r.id);maxPacketBytes=Math.max(maxPacketBytes,wire.packetBytes);
+ }
+ return {network:'devnet',mode:'read-only',status:'pinned-unsigned-message-shapes-matched-not-authorization',reservationCount:seen.size,deliveryRecipients:deliveries,rewardRecipients:rewards,maxPacketBytes,feeQuoteVerified:false,ataDerivationVerified:false,blockhashFreshnessVerified:false,eligibleRecipients:0,paymentAuthorized:false,spendableLamports:'0',transactionsSent:0};
+}

@@ -151,3 +151,28 @@ destinations measure 1,206 bytes. This verifies only the fixture layout, not
 the actual future packet, ATA derivation, fees, account existence, blockhash
 freshness, finality, eligibility or authorization. Different layouts require
 fresh measurement and independent review.
+
+### Exact message pins across reservation and receipt review
+
+A reservation can now include `expectedMessageDigest` alongside its explicit
+wire-size ceiling. The independently retained manifest digest includes both.
+`reviewReservedUnsignedMessages` compares a complete set of zero-signature
+parsed envelopes against those pins, without returning messages or executable
+bytes. For this narrow devnet rehearsal, it also checks the exact treasury,
+writable and signer account sets, each idempotent account creation followed by
+an exact 10 HERD checked transfer, each reserved reward principal, and an
+optional bounded compute-unit limit and price prelude. The priority fee must
+leave room within the reserved fee ceiling; actual base fee and ATA rent
+remain separate unverified quotes. No raw receipt metadata is accepted in
+this envelope interface. Later signed receipt admission checks the same
+message digest and shape before accounting for finalized observations.
+Older manifests without message pins retain their historical review semantics.
+
+The private archive rehearsal replaces only existing signature placeholders
+with zeros in memory and compares them to the existing verified signed
+message digests. It tests altered amounts, unexpected instructions, account
+flags, fee ceiling, duplicate envelopes, stale pins and partial durable
+journal restart. It uses archived signature references as identifiers;
+this is not a mechanism to assign new signatures or authorize future
+payments. ATA derivation, fresh blockhash, real recipient eligibility,
+actual fees, complete history and independent finality remain unverified.

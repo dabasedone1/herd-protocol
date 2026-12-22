@@ -132,3 +132,25 @@ test('separate processes competing for one independently pinned checkpoint canno
  assert.equal(persisted.review.matchedReceiptCount,1);assert.equal(persisted.review.unresolvedReservationCount,1);
  assert.equal(persisted.review.transactionsSent,0);assert.equal(persisted.review.retryAuthorized,false);
 });
+
+test('pinned unsigned-message identity survives durable partial receipt append, restart and stale-pin rejection',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
+ const {verifyParsedSignedMessage}=await import('./signed-message-audit.mjs');
+ const {reviewReservedUnsignedMessages}=await import('./reserved-settlement-review.mjs');
+ const obs=actual(),manifest=setupManifest();
+ const messages=obs.map((o,i)=>{
+  const r=manifest.reservations[i];r.expectedMessageDigest=verifyParsedSignedMessage(o.tx).messageDigest;
+  return {reservationId:r.id,envelope:{version:o.tx.version,transaction:{message:structuredClone(o.tx.transaction.message),signatures:['1'.repeat(64)]}}};
+ });
+ const s=setup(t,manifest),firstAt=1797706290000,lastAt=1797706325000;
+ assert.equal(reviewReservedUnsignedMessages({...s.base,messages}).reservationCount,2);
+ s.initialize();const first=s.make(s.opening,obs.slice(0,1),firstAt);
+ s.append(s.opening,first,obs.slice(0,1),firstAt);
+ const before=readFileSync(s.path),changed=structuredClone(manifest);
+ changed.reservations[1].expectedMessageDigest='b'.repeat(64);
+ assert.throws(()=>readReservedReviewJournal(s.dir,{manifest:changed,expectedDigest:reservedSettlementManifestDigest(changed),expectedCheckpoint:first}));
+ assert.throws(()=>s.append(first,first,[],lastAt),/No new/);
+ assert.deepEqual(readFileSync(s.path),before);assert.equal(s.read(first).review.unresolvedReservationCount,1);
+ const next=s.make(first,obs,lastAt),complete=s.append(first,next,obs.slice(1),lastAt);
+ assert.equal(complete.review.matchedReceiptCount,2);assert.deepEqual(s.read(next),complete);
+ assert.throws(()=>s.read(first),/rollback/);assert.equal(complete.review.transactionsSent,0);
+});
