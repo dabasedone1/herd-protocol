@@ -12,6 +12,7 @@ import {initializeHolderCursor} from './holder-cursor-journal.mjs';
 import {refreshAlignedObservations} from './aligned-observation-review.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
+import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel} from './indexed-devnet-read-model.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const MAX_BYTES=32*1024*1024,MAX_CALLS=1500,MAX_AGE=300000;
@@ -20,7 +21,8 @@ const blockArgs={commitment:'finalized',transactionDetails:'signatures',rewards:
 const fingerprint=p=>createHash('sha256').update(JSON.stringify(p)).digest('hex');
 // A proposal comes from a reviewed opening reference, not independent proof.
 // The CLI uses only deriveFixedPairedOpening and the fixed digest.
-export async function runPairedValidation(proposal,{call,clock}){
+export async function runPairedValidation(proposal,options){return runPairedValidationInternal(proposal,options)}
+async function runPairedValidationInternal(proposal,{call,clock},onReplayed){
  const {mixed,holder,anchorProofs,sourceDigest}=structuredClone(proposal);
  check(mixed?.network==='devnet'&&mixed.mode==='read-only'&&holder?.network==='devnet'&&holder.mode==='read-only'&&mixed.campaign===holder.campaign&&mixed.opening.slot===holder.opening.slot&&typeof call==='function'&&typeof clock==='function'&&Array.isArray(anchorProofs)&&anchorProofs.length>0&&anchorProofs.length<=40,'Invalid paired read-only proposal');
  const fixed=mixed.campaign==='herdtest-fixed-observation'||sourceDigest===FIXED_SIGNED_EXPORT_DIGEST;
@@ -65,7 +67,8 @@ export async function runPairedValidation(proposal,{call,clock}){
   const r=await refreshAlignedObservations({...common,mixedDir,holderDir,expectedSettlements:[],call:rpc});
   const end=clock();check(nat(end)&&end>=begin&&end-begin<=MAX_AGE,'Paired validation expired');
   if(r.status.startsWith('aligned-'))check(nat(r.asOf)&&r.asOf<=end&&end-r.asOf<=MAX_AGE&&r.watermark>=finalized,'Paired closing snapshot stale or regressed');
-  return {...r,anchorReceiptsCorroborated:anchorProofs.length,...(fixed?{signedMessageVerifiedReceipts:verifiedMessages.size,signedMessageSignaturesVerified:[...verifiedMessages.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),openingWatermark:mixed.opening.slot,openingSourceAuthenticated:false,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+  const summary={...r,anchorReceiptsCorroborated:anchorProofs.length,...(fixed?{signedMessageVerifiedReceipts:verifiedMessages.size,signedMessageSignaturesVerified:[...verifiedMessages.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),openingWatermark:mixed.opening.slot,openingSourceAuthenticated:false,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+  return onReplayed?await onReplayed(summary,{...common,mixedDir,holderDir}):summary;
  }finally{await rm(dir,{recursive:true,force:true})}
 }
 // Evidence transcript excludes original export and credentialed RPC URL.
@@ -80,13 +83,56 @@ export async function recordPairedValidation(proposal,{call,clock=Date.now}){
  return {schema:1,network:'devnet',openingFingerprint:fingerprint(fixed),reads,ticks,summary,transactionsSent:0};
 }
 export async function replayPairedValidation(proposal,bundle){
+ return replayPair(proposal,bundle);
+}
+async function replayPair(proposal,bundle,afterReplay){
  check(bundle?.schema===1&&bundle.network==='devnet'&&bundle.openingFingerprint===fingerprint(proposal)&&bundle.transactionsSent===0&&Array.isArray(bundle.reads)&&bundle.reads.length<=MAX_CALLS&&Array.isArray(bundle.ticks)&&bundle.ticks.length<=MAX_CALLS&&Buffer.byteLength(JSON.stringify(bundle))<=MAX_BYTES,'Invalid paired evidence bundle');
  let r=0,t=0;
- const summary=await runPairedValidation(proposal,{clock:()=>{check(t<bundle.ticks.length,'Missing paired clock');return bundle.ticks[t++]},call:async(method,params)=>{
+ // The disposable journals exist until the complete transcript and summary
+ // have matched. Never publish or write a persistent index before that test.
+ return runPairedValidationInternal(proposal,{clock:()=>{check(t<bundle.ticks.length,'Missing paired clock');return bundle.ticks[t++]},call:async(method,params)=>{
   const row=bundle.reads[r++];check(row?.method===method&&JSON.stringify(row.params)===JSON.stringify(params)&&Object.hasOwn(row,'result'),'Paired evidence query mismatch');return structuredClone(row.result);
- }});
- check(r===bundle.reads.length&&t===bundle.ticks.length&&JSON.stringify(summary)===JSON.stringify(bundle.summary),'Unconsumed or contradictory paired evidence');
- return {...summary,replayedOperatorEvidence:true,rawReceiptSourceAuthenticated:false};
+ }},async(summary,pair)=>{
+  check(r===bundle.reads.length&&t===bundle.ticks.length&&JSON.stringify(summary)===JSON.stringify(bundle.summary),'Unconsumed or contradictory paired evidence');
+  if(afterReplay){
+   check(['aligned-observations-not-eligibility','aligned-no-shared-receipts'].includes(summary.status)&&summary.transactionsSent===0&&summary.completeHistoryVerified===false&&summary.rawReceiptSourceAuthenticated===false,'Blocked paired evidence cannot become an indexed generation');
+   return afterReplay(summary,pair);
+  }
+  return {...summary,replayedOperatorEvidence:true,rawReceiptSourceAuthenticated:false};
+ });
+}
+// The pin is over the exact serialized transcript object, not evidence of its
+// provenance. Obtain it outside the source and destination stores.
+export function pairedTranscriptDigest(bundle){
+ const body=JSON.stringify(bundle);check(typeof body==='string'&&Buffer.byteLength(body)<=MAX_BYTES,'Invalid bounded paired transcript');return createHash('sha256').update(body).digest('hex');
+}
+function pinTranscript(proposal,bundle,expectedTranscriptDigest){
+ check(typeof expectedTranscriptDigest==='string'&&/^[a-f0-9]{64}$/.test(expectedTranscriptDigest)&&pairedTranscriptDigest(bundle)===expectedTranscriptDigest,'Independent paired transcript digest mismatch');
+ return {proposal:structuredClone(proposal),bundle:structuredClone(bundle)};
+}
+function indexScope(proposal){
+ return {network:proposal.mixed.network,mode:proposal.mixed.mode,campaign:proposal.mixed.campaign,mint:proposal.holder.mint,pools:proposal.mixed.claimScopes.map(q=>q.pool)};
+}
+const indexSafety={replayedOperatorEvidence:true,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,publicFeedEligible:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+// Phase 1: separately replay to compute a proposed generation commitment.
+// No destination index exists or is read by this computation.
+export async function derivePairedTranscriptCheckpoint(proposal,bundle,expectedTranscriptDigest){
+ const fixed=pinTranscript(proposal,bundle,expectedTranscriptDigest),scope=indexScope(fixed.proposal);
+ return replayPair(fixed.proposal,fixed.bundle,async(_summary,pair)=>({
+  transcriptDigest:expectedTranscriptDigest,checkpoint:await deriveIndexedDevnetExpectedCheckpoint(scope,pair),...indexSafety
+ }));
+}
+// Phase 2: require a separately retained prior and reviewed next commitment.
+// The existing atomic writer verifies the complete prior and next generation.
+// A one-window transcript cannot certify extension of a different journal
+// lineage. That requires a compatible retained source journal, not re-stamping.
+export async function advancePairedTranscriptIndex(file,proposal,bundle,transition){
+ check(transition&&Object.hasOwn(transition,'prior')&&Object.hasOwn(transition,'next')&&(transition.prior===null||transition.prior&&typeof transition.prior==='object')&&transition.next&&typeof transition.next==='object','Explicit independent transcript checkpoints required');
+ const guard=structuredClone(transition),fixed=pinTranscript(proposal,bundle,guard.expectedTranscriptDigest),scope=indexScope(fixed.proposal);
+ return replayPair(fixed.proposal,fixed.bundle,async(_summary,pair)=>{
+  const result=await advanceCheckpointBoundDevnetModel(file,scope,pair,{prior:guard.prior,next:guard.next});
+  return {...result,transcriptDigest:guard.expectedTranscriptDigest,...indexSafety};
+ });
 }
 async function load(path){const s=await lstat(path);check(s.isFile()&&s.size<=MAX_BYTES,'Bounded regular evidence file required');return JSON.parse(await readFile(path,'utf8'))}
 async function main(){

@@ -507,7 +507,7 @@ test('paired cursor shares one finalized snapshot, reconciles inventory and over
  assert.equal(stored.includes('preTokenBalances'),false);
 });
 
-test('historical endpoint proposal corroborates exact finalized anchors and captures/replays a fresh paired claim window without payments',async()=>{
+test('historical endpoint proposal corroborates exact finalized anchors and captures/replays a fresh paired claim window without payments',async t=>{
  const {proposePairedOpening,anchorFactsDigest}=await import('./paired-opening-evidence.mjs');
  const {recordPairedValidation,replayPairedValidation}=await import('./validate-live-pair.mjs');
  const {all,sr}=mixedFixture(),source=dbc.baseReceiver,recipient=a('V'),dest=a('W');
@@ -565,11 +565,36 @@ test('historical endpoint proposal corroborates exact finalized anchors and capt
  assert.equal(r.status,'aligned-observations-not-eligibility');assert.equal(r.anchorReceiptsCorroborated,p.anchorProofs.length);assert.equal(r.mixedReceipts,1);assert.equal(r.holderReceipts,1);assert.equal(r.observedTotals.grossClaimLamports,'100000');assert.equal(r.observedInventoryAtomic,'30000000');assert.equal(r.observedSelfFundedAtomic,'0');assert.equal(r.transactionsSent,0);assert.equal(r.completeHistoryVerified,false);
  assert.equal(f.calls.filter(x=>x==='getMultipleAccounts').length,1);
  const replay=await replayPairedValidation(p,evidence);assert.equal(replay.replayedOperatorEvidence,true);assert.equal(replay.observedTotals.grossClaimLamports,'100000');
+ const {derivePairedTranscriptCheckpoint,advancePairedTranscriptIndex,pairedTranscriptDigest}=await import('./validate-live-pair.mjs');
+ const {initializeIndexedDevnetModel,checkpointBoundDevnetReaders,auditIndexedDevnetGeneration}=await import('./indexed-devnet-read-model.mjs');
+ const {mkdtempSync,rmSync,readFileSync}=await import('node:fs'),{tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const dir=mkdtempSync(join(tmpdir(),'herd-transcript-index-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const file=join(dir,'index.sqlite'),scope={network:'devnet',mode:'read-only',campaign:p.mixed.campaign,mint:p.holder.mint,pools:p.mixed.claimScopes.map(x=>x.pool)};
+ const pin=pairedTranscriptDigest(evidence),proposed=await derivePairedTranscriptCheckpoint(p,evidence,pin),nextCheckpoint=proposed.checkpoint;
+ assert.equal(proposed.rawReceiptSourceAuthenticated,false);assert.equal(proposed.publicFeedEligible,false);
+ assert.equal(nextCheckpoint.slot,14);assert.equal(nextCheckpoint.transactionsSent,0);assert.equal(proposed.transcriptDigest,pin);
+ initializeIndexedDevnetModel(file,scope);const original=readFileSync(file),guard={expectedTranscriptDigest:pin,prior:null,next:nextCheckpoint};
+ await assert.rejects(advancePairedTranscriptIndex(file,p,evidence,{...guard,expectedTranscriptDigest:'0'.repeat(64)}),/transcript digest mismatch/);
+ await assert.rejects(advancePairedTranscriptIndex(file,p,evidence,{...guard,next:{...nextCheckpoint,contentDigest:'0'.repeat(64)}}),/next checkpoint/);
+ for(const change of [x=>x.reads.push(x.reads[0]),x=>x.summary.transactionsSent=1,x=>x.ticks.pop()]){
+  const changed=structuredClone(evidence);change(changed);await assert.rejects(advancePairedTranscriptIndex(file,p,changed,{...guard,expectedTranscriptDigest:pairedTranscriptDigest(changed)}));
+ }
+ assert.deepEqual(readFileSync(file),original);
+ const written=await advancePairedTranscriptIndex(file,p,evidence,guard);assert.equal(written.checkpointTransitionVerified,true);assert.equal(written.eligibleRecipients,0);
+ const after=readFileSync(file),read=checkpointBoundDevnetReaders(file,scope,nextCheckpoint);
+ try{assert.equal(read.readAnalytics().treasury.observedClaimedLamports,'100000');assert.equal(read.readHistory('receipts').rows[0].signature,next.signature);assert.equal(read.readAnalytics().publicFeedEligible,false);assert.equal(read.readWallet(recipient).records.balance,null)}finally{read.close()}
+ assert.equal(auditIndexedDevnetGeneration(file,scope,nextCheckpoint).contentDigest,nextCheckpoint.contentDigest);
+ await assert.rejects(advancePairedTranscriptIndex(file,p,evidence,guard),/empty indexed generation/);
+ const again=await advancePairedTranscriptIndex(file,p,evidence,{...guard,prior:nextCheckpoint});assert.equal(again.status,'replay');assert.deepEqual(readFileSync(file),after);
+
  for(const options of [{alterAnchor:true},{wrongGenesis:true},{missingBlock:true}]){
   const f=mock(options);await assert.rejects(recordPairedValidation(p,{call:f.call,clock:()=>14001}));assert.equal(f.calls.includes('getMultipleAccounts'),false);
  }
  const blocked=await recordPairedValidation(p,{call:mock({badSnapshot:true}).call,clock:()=>14001});
  assert.equal(blocked.summary.status,'blocked-paired-observation');assert.equal(blocked.summary.transactionsSent,0);
+ const blockedPin=pairedTranscriptDigest(blocked);await assert.rejects(derivePairedTranscriptCheckpoint(p,blocked,blockedPin),/Blocked paired evidence/);
+ await assert.rejects(advancePairedTranscriptIndex(file,p,blocked,{...guard,prior:nextCheckpoint,expectedTranscriptDigest:blockedPin}),/Blocked paired evidence/);assert.deepEqual(readFileSync(file),after);
+
  // The actual fixed-campaign path requires the reviewed digest and signature
  // verification before accepting anchor evidence. Synthetic receipts may not
  // bypass it merely by changing the campaign name.

@@ -120,3 +120,46 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(reader.readHistory('airdrops').rows[0].signature,drop.signature);assert.equal(reader.readHistory('payouts').rows[0].signature,reward.signature);
  assert.equal(reader.readAnalytics().publicFeedEligible,false);
 });
+
+// Actual historical signed anchor messages, synthetic closing RPC window:
+// neither block membership nor completeness/current balances are authenticated.
+test('fixed signed anchor transcript rehearses a no-new-receipt indexed generation',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
+ const {deriveFixedPairedOpening}=await import('./paired-opening-evidence.mjs');
+ const {recordPairedValidation,pairedTranscriptDigest,derivePairedTranscriptCheckpoint,advancePairedTranscriptIndex}=await import('./validate-live-pair.mjs');
+ const bundle=JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8')), {txs}=inspectFixedBundle(bundle),p=deriveFixedPairedOpening(bundle);
+ const slot=p.mixed.opening.slot+1,time=p.holder.opening.asOf+1000;
+ const anchors=new Map([...p.mixed.anchors,...p.holder.anchors].map(a=>[a.address,a]));
+ const accounts=new Map(p.holder.opening.accounts.map(a=>[a.account,a]));
+ const call=async(method,params)=>{
+  if(method==='getGenesisHash')return TESTNET.genesis;
+  if(method==='getSlot')return slot;
+  if(method==='getTransaction'){const tx=txs.get(params[0]);assert(tx);return structuredClone(tx)}
+  if(method==='getBlock'){
+   if(params[0]===slot)return {blockTime:time/1000,signatures:[]};
+   const proofs=p.anchorProofs.filter(a=>a.slot===params[0]);assert(proofs.length);return {blockTime:proofs[0].time/1000,signatures:proofs.map(a=>a.signature)};
+  }
+  if(method==='getSignaturesForAddress'){const a=anchors.get(params[0]);assert(a);return [{signature:a.signature,slot:a.slot,err:null,confirmationStatus:'finalized'}]}
+  if(method==='getMultipleAccounts')return {context:{slot},value:params[0].map(k=>{
+   if(k===p.holder.treasury)return {owner:SYSTEM,executable:false,lamports:p.mixed.opening.treasuryLamports,data:['','base64'],space:0};
+   if(k===p.holder.mint)return {owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{isInitialized:true,mintAuthority:null,freezeAuthority:null,supply:p.holder.supplyAtomic,decimals:6}}}};
+   const a=accounts.get(k);assert(a);return {owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{mint:p.holder.mint,owner:a.owner,state:'initialized',tokenAmount:{amount:a.atomicAmount,decimals:6}}}}};
+  })};
+  throw Error('Unexpected fixture RPC method');
+ };
+ const evidence=await recordPairedValidation(p,{call,clock:()=>time+1});
+ assert.equal(evidence.summary.status,'aligned-no-shared-receipts');
+ assert.equal(evidence.summary.signedMessageVerifiedReceipts,p.anchorProofs.length);
+ assert.equal(evidence.summary.finalityIndependentlyVerified,false);
+ const pin=pairedTranscriptDigest(evidence),{checkpoint}=await derivePairedTranscriptCheckpoint(p,evidence,pin);
+ const root=mkdtempSync(join(tmpdir(),'herd-fixed-transcript-index-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const file=join(root,'index.sqlite'),scope={network:'devnet',mode:'read-only',campaign:p.mixed.campaign,mint:p.holder.mint,pools:p.mixed.claimScopes.map(x=>x.pool)};
+ initializeIndexedDevnetModel(file,scope);
+ const transition={expectedTranscriptDigest:pin,prior:null,next:checkpoint};
+ const committed=await advancePairedTranscriptIndex(file,p,evidence,transition);
+ assert.equal(committed.eligibleRecipients,0);assert.equal(committed.spendableLamports,'0');
+ const reader=checkpointBoundDevnetReaders(file,scope,checkpoint);
+ try{assert.equal(reader.readAnalytics().treasury.observedClaimedLamports,'0');assert.equal(reader.readAnalytics().publicFeedEligible,false);assert.equal(reader.readHistory('receipts').rows.length,0)}finally{reader.close()}
+ const changed=structuredClone(evidence);changed.reads.find(x=>x.method==='getTransaction').result.meta.fee++;
+ const bytes=readFileSync(file);await assert.rejects(advancePairedTranscriptIndex(file,p,changed,{...transition,prior:checkpoint,expectedTranscriptDigest:pairedTranscriptDigest(changed)}));
+ assert.deepEqual(readFileSync(file),bytes);
+});

@@ -161,3 +161,40 @@ the new signed-message summary fields will fail strict replay; obtain a new
 read-only evidence recording if necessary. The positive live fresh-history
 path is still unavailable in the restricted workspace; no new request to a
 known blocked endpoint was made for this audit.
+
+## Offline transcript-to-index rehearsal
+
+The read-only transcript can now supply a private indexed devnet generation
+without keeping the disposable paired journals or copying raw evidence into
+the repository. Use the fixed private export to derive the opening proposal;
+retain the transcript commitment and expected generation checkpoints outside
+both the transcript and index stores. The transcript digest is SHA-256 over
+the exact UTF-8 JSON.stringify serialization of its parsed object (property
+order matters; outer file formatting does not). It is an integrity pin, not
+proof of RPC provenance or completeness.
+
+The programmatic two-phase API in `validate-live-pair.mjs` is:
+
+1. `derivePairedTranscriptCheckpoint(proposal, transcript, expectedTranscriptDigest)`
+   replays the exact read sequence, clocks, anchors and summary to propose
+   an index checkpoint without reading or modifying the destination.
+2. After review, initialize a private devnet index explicitly with
+   `initializeIndexedDevnetModel` from `indexed-devnet-read-model.mjs` if
+   it is new. Call `advancePairedTranscriptIndex(file, proposal, transcript,
+   {expectedTranscriptDigest, prior, next})` with the externally retained
+   prior (null only for an empty index) and reviewed next checkpoint.
+   It replays again, rejects blocked or contradictory transcripts, and
+   uses the audited atomic checkpoint-bound writer. Exact replay is
+   idempotent; unrelated journal lineage is not an authorized advance.
+   Use `checkpointBoundDevnetReaders` with the retained next commitment.
+
+The callers must keep the private inputs and database outside the repository;
+do not derive an expected checkpoint from the destination being audited.
+This offline API does not contact RPC, authorize eligibility, create payout
+intents, sign, send, publish a public feed or claim an independent review.
+Historical archive tests exercise genuine signed anchor inputs in a synthetic
+no-new-receipt closing window, alongside a fully synthetic new claim window.
+Neither test window establishes fresh devnet finality, current balances or
+complete holder history. A compatible independently corroborated continuing
+source journal and separate checkpoint custody are still necessary for a
+continuous trusted finalized feed.
