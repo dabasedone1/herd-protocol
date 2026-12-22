@@ -281,3 +281,41 @@ reservation join checks their exact payment receipts and existing signed
 message bytes, rejects an empty reservation commitment and missing delivery
 exclusion, and audits a two-row private test candidate snapshot. The fake
 opening and index membership remain fixtures, not authenticated history.
+
+### Private funded-observation capture and restart rehearsal
+
+A read-only funding review can now continue from the same pinned sequence
+without referencing exported journal directories.
+
+- `deriveStagedCandidateSelectionDigest(input, transfer)` proposes a digest
+  over the staged candidate revision, discovery checkpoints, exact selected
+  wallets/page and delivery exclusions. Review and retain the digest separately;
+  it is not proof of discovery completeness or recipient eligibility.
+- `recordStagedFundedPairedSequence(proposal, windows, sequenceDigest, input,
+  transfer, {call, clock})` reconstructs both journals, checks reservations
+  and the staged bytes, and requires the retained `input.expectedSelectionDigest`.
+  The selection used for recipient RPC must match before any wallet reads,
+  and remain unchanged through the result. A funded comparison queries only
+  the bounded finalized devnet wallet, mint, treasury, inventory and rent read
+  methods. Use the existing bounded devnet RPC adapter for collection; do
+  not pass a signer or credentials to the review. Zero coverage or a pending
+  reservation returns zero without querying wallets (selection not evaluated).
+- Keep the resulting funded transcript **private**, separately from the
+  ledger transcript; it includes wallet addresses and RPC response data.
+  Retain its exact `pairedTranscriptDigest(bundle)` independently.
+  `replayStagedFundedPairedSequence(proposal, windows, sequenceDigest, input,
+  transfer, bundle, expectedDigest)` re-audits the original private inputs,
+  replays the exact clock and query sequence (no live RPC), and rejects
+  changed inputs, missing/extra reads and contradictory results. The input
+  fingerprint binds the original paths, scopes, pins, and fee assumptions;
+  changing paths requires a fresh reviewed capture. Bounds: 5,100 reads,
+  32 MiB per funded transcript, five-minute observation window.
+
+The positive test replays the actual archived claim and buyback receipts,
+with synthetic opening, index membership, candidate trade, wallet accounts,
+rent and clock. It demonstrates a one-wallet *illustrative* 10-token
+coverage ceiling and count-only 387-byte packet estimate, not an actual
+serialized message, fee quote, verified eligibility, authenticated custody
+or a send. Timeouts, balance drift, stale selection pins, tampered evidence,
+and unresolved reservations return no authorized action. No stored candidate
+or payment state is promoted, and neither transcript is publishable.

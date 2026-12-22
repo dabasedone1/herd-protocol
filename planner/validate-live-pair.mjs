@@ -11,7 +11,7 @@ import {initializeMixedCursor} from './mixed-cursor-journal.mjs';
 import {initializeHolderCursor} from './holder-cursor-journal.mjs';
 import {refreshAlignedObservations,readAlignedObservationEvidence} from './aligned-observation-review.mjs';
 import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
-import {reviewStagedReservedAlignedFunding} from '../ops/staged-candidate-bridge.mjs';
+import {reviewStagedReservedAlignedFunding,reviewStagedReservedFundedObservation} from '../ops/staged-candidate-bridge.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
 import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel} from './indexed-devnet-read-model.mjs';
@@ -254,6 +254,54 @@ export async function reviewStagedReservedPairedSequence(proposal,windows,expect
  return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({
   ...await reviewStagedReservedAlignedFunding({...guard,...pair},stage),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,...indexSafety
  }));
+}
+// Keep the second, potentially private candidate RPC transcript separate
+// from the paired ledger transcript. Neither transcript is a public feed or
+// a proof of RPC provenance. No caller-supplied paths for replayed journals.
+const FUNDED_METHODS=new Set(['getGenesisHash','getSlot','getBlock','getAccountInfo','getMultipleAccounts','getTokenAccountsByOwner','getMinimumBalanceForRentExemption']);
+const MAX_FUNDED_CALLS=5100,MAX_FUNDED_TICKS=MAX_FUNDED_CALLS*2+32;
+function fundedReviewInput(proposal,input,transfer){
+ check(input?.network==='devnet'&&input.mode==='read-only'&&input.campaign===proposal?.mixed?.campaign&&input.reservationReview&&typeof input.expectedSelectionDigest==='string'&&/^[a-f0-9]{64}$/.test(input.expectedSelectionDigest)&&
+  ['mixedDir','holderDir','cursor','call','clock'].every(k=>!Object.hasOwn(input,k)),'Explicit pinned unsigned funded sequence review required');
+ return {input:structuredClone(input),transfer:structuredClone(transfer)};
+}
+function fundedFingerprint(fixed){
+ // Bind the exact input, including paths and typed minimum balance. The
+ // digest does not expose paths or candidate identities; neither is logged.
+ return createHash('sha256').update(JSON.stringify(fixed,(_k,v)=>typeof v==='bigint'?{bigint:v.toString()}:v)).digest('hex');
+}
+async function fundedSequence(proposal,windows,sequenceDigest,fixed,options){
+ const pinned=pinSequence(proposal,windows,sequenceDigest);
+ return replaySequence(pinned.proposal,pinned.windows,async(_summary,pair)=>({
+  ...await reviewStagedReservedFundedObservation({...fixed.input,...pair,...options},fixed.transfer),sequenceDigest,windows:pinned.windows.length,...indexSafety
+ }));
+}
+export async function recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,input,transfer,{call,clock=Date.now}={}){
+ check(typeof call==='function'&&typeof clock==='function','Explicit read-only funded observation adapter required');
+ const fixed=fundedReviewInput(proposal,input,transfer),reads=[],ticks=[];let bytes=0;
+ const summary=await fundedSequence(proposal,windows,sequenceDigest,fixed,{clock:()=>{
+  check(ticks.length<MAX_FUNDED_TICKS,'Funded observation clock bound');const now=clock();check(nat(now),'Invalid funded observation clock');ticks.push(now);return now;
+ },call:async(method,params)=>{
+  check(FUNDED_METHODS.has(method)&&Array.isArray(params)&&reads.length<MAX_FUNDED_CALLS,'Bounded read-only funded observation method required');
+  const request=structuredClone(params),result=await call(method,params),row={method,params:request,result:structuredClone(result)};
+  check(result!==undefined,'Missing funded observation result');
+  bytes+=Buffer.byteLength(JSON.stringify(row));check(bytes<=MAX_BYTES-1048576,'Funded observation evidence size limit');reads.push(row);return result;
+ }});
+ check(summary.transactionsSent===0&&summary.readCalls===reads.length&&summary.eligibleRecipients===0&&summary.paymentAuthorized===false,'Unexpected funded observation result');
+ const bundle={schema:1,network:'devnet',sequenceDigest,inputFingerprint:fundedFingerprint(fixed),reads,ticks,summary,transactionsSent:0};
+ pairedTranscriptDigest(bundle);return bundle;
+}
+export async function replayStagedFundedPairedSequence(proposal,windows,sequenceDigest,input,transfer,bundle,expectedDigest){
+ const fixed=fundedReviewInput(proposal,input,transfer);
+ check(typeof expectedDigest==='string'&&/^[a-f0-9]{64}$/.test(expectedDigest)&&pairedTranscriptDigest(bundle)===expectedDigest,'Independent funded observation digest mismatch');
+ const b=structuredClone(bundle);
+ check(b&&Object.keys(b).length===8&&['schema','network','sequenceDigest','inputFingerprint','reads','ticks','summary','transactionsSent'].every(k=>Object.hasOwn(b,k))&&b.schema===1&&b.network==='devnet'&&b.sequenceDigest===sequenceDigest&&b.inputFingerprint===fundedFingerprint(fixed)&&b.transactionsSent===0&&Array.isArray(b.reads)&&b.reads.length<=MAX_FUNDED_CALLS&&Array.isArray(b.ticks)&&b.ticks.length<=MAX_FUNDED_TICKS,'Invalid funded observation transcript or scope');
+ let r=0,t=0;
+ const summary=await fundedSequence(proposal,windows,sequenceDigest,fixed,{clock:()=>{check(t<b.ticks.length&&nat(b.ticks[t]),'Missing funded observation clock');return b.ticks[t++]},call:async(method,params)=>{
+  const row=b.reads[r++];check(FUNDED_METHODS.has(method)&&row?.method===method&&JSON.stringify(row.params)===JSON.stringify(params)&&Object.hasOwn(row,'result'),'Funded observation query mismatch');return structuredClone(row.result);
+ }});
+ check(r===b.reads.length&&t===b.ticks.length&&summary.readCalls===r&&JSON.stringify(summary)===JSON.stringify(b.summary),'Unconsumed or contradictory funded observation evidence');
+ return {...summary,fundedObservationDigest:expectedDigest,replayedFundedObservation:true,rawReceiptSourceAuthenticated:false};
 }
 async function load(path){const s=await lstat(path);check(s.isFile()&&s.size<=MAX_BYTES,'Bounded regular evidence file required');return JSON.parse(await readFile(path,'utf8'))}
 async function main(){

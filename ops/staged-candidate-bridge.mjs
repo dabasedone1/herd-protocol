@@ -2,7 +2,7 @@
 import {openSync,closeSync,fstatSync,readSync,lstatSync,realpathSync,constants,mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {dirname,resolve,join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {CANDIDATE_LIMITS,readAuditedCandidateQueue} from '../planner/candidate-inventory.mjs';
+import {CANDIDATE_LIMITS,readAuditedCandidateQueue,readImportedCandidateSelectionDigest} from '../planner/candidate-inventory.mjs';
 import {reviewAlignedCandidateFunding,reviewFixedImportedFunding,reviewReservedAlignedCandidateFunding} from '../planner/candidate-funding-review.mjs';
 import {reviewFundedCandidateObservation,reviewReservedFundedCandidateObservation} from '../planner/candidate-delivery-review.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -84,4 +84,14 @@ export function reviewStagedReservedAlignedFunding(input,transfer){
 }
 export function reviewStagedReservedFundedObservation(input,transfer){
  return reviewStage(input,transfer,reviewReservedFundedCandidateObservation);
+}
+
+
+// Propose a count-only selection pin from the same verified staged bytes.
+// Retain separately from subsequent RPC observations; no wallet is exported.
+export function deriveStagedCandidateSelectionDigest(input,transfer){
+ return reviewStage(input,transfer,opts=>{
+  const {status}=readAuditedCandidateQueue(opts.inventoryPath,opts.inventoryScope,opts.candidateCheckpoint);
+  return {candidateCheckpointVerified:true,importedCandidates:status.candidates,candidateRevision:status.revision,selectionDigest:readImportedCandidateSelectionDigest(opts.inventoryPath,opts.inventoryScope,opts),eligibleRecipients:0,transactionsSent:0,spendableLamports:'0',spendableTokenAmount:'0'};
+ });
 }

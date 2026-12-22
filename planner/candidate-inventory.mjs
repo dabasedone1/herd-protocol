@@ -478,6 +478,8 @@ export function readImportedCandidateObservationPage(path,input,opts){
 export async function observeImportedCandidates(path,input,opts){
  opts={...opts,candidateCheckpoint:structuredClone(opts.candidateCheckpoint)};
  const start=select(path,input,opts,'read-only'),{asOf,minimumBalanceLamports,call,clock=Date.now}=opts;
+ // Bind the exact selection used for RPC, not a separate preflight read.
+ if(opts.expectedSelectionDigest!==undefined)check(typeof opts.expectedSelectionDigest==='string'&&/^[a-f0-9]{64}$/.test(opts.expectedSelectionDigest)&&hash(selectionStamp(start))===opts.expectedSelectionDigest,'Independent selection checkpoint mismatch');
  check(start.discovery.checkpoints.length>0&&start.discovery.checkpoints.every(x=>nat(x.observed_at)&&x.observed_at<=asOf&&asOf-x.observed_at<=300000),'Stale finalized discovery checkpoint');
  const out=await observeDevnetWalletBalances({network:'devnet',mode:'read-only',asOf,priorWatermark:Math.max(...start.discovery.checkpoints.map(x=>x.watermark)),wallets:start.inventory.matched,minimumBalanceLamports,call,clock});
  check(selectionStamp(start)===selectionStamp(select(path,input,opts,'read-only')),'Candidate, discovery or delivery state changed during observation');

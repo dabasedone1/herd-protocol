@@ -588,6 +588,45 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  assert.equal(bounded.reservationCheckpointVerified,true);assert.equal(bounded.illustrativeWalletCeiling,1);assert.equal(bounded.transactionsSent,0);
  assert.equal(bounded.packetCoverage.packetCount,1);assert.equal(bounded.packetCoverage.maxPacketBytes,387);assert.equal(bounded.packetCoverage.deliveryReserveLamports,'760875');assert.equal(bounded.packetCoverage.actualMessageSizeVerified,false);assert.equal(bounded.packetCoverage.recipientMappingCreated,false);
  assert.deepEqual(await reviewStagedReservedFundedObservation({...guarded,call:observation()},transfer),bounded);
+ // Close the receipt -> independently retained selection pin -> bounded wallet/rent
+ // observations -> packet sizing chain using the replayed disposable journals.
+ // The historical anchor and wallet RPC are fixtures, not live evidence.
+ const {anchorFactsDigest}=await import('./paired-opening-evidence.mjs');
+ const {recordPairedValidation,pairedTranscriptSequenceDigest,derivePairedSequenceObservationPin,recordStagedFundedPairedSequence,replayStagedFundedPairedSequence,pairedTranscriptDigest}=await import('./validate-live-pair.mjs');
+ const {deriveStagedCandidateSelectionDigest}=await import('../ops/staged-candidate-bridge.mjs');
+ const holderAddresses=[TESTNET.mint,...openAccounts.map(a=>a.account)],anchorAddresses=[...new Set([...addresses,...holderAddresses])],openAt=claim.blockTime*1000-1000;
+ const anchorTx={slot:openingSlot,blockTime:openAt/1000,transaction:{signatures:[oldSig],message:{accountKeys:anchorAddresses.map(pubkey=>({pubkey,signer:false,writable:false})),instructions:[]}},meta:{err:null,fee:0,innerInstructions:[],preBalances:anchorAddresses.map(()=>0),postBalances:anchorAddresses.map(()=>0),preTokenBalances:[],postTokenBalances:[]}};
+ const proposal={mixed:{...config,claimScopes:scopes,opening:{slot:openingSlot,treasuryLamports:String(claim.meta.preBalances[nativeIndex]),inventoryRaw:openAccounts[0].atomicAmount},anchors:addresses.map(anchor),supplyAtomic,limits},
+ holder:{...config,mint:TESTNET.mint,treasury:TESTNET.treasury,trackedOwners:[DAMM_AUTH],buyScopes:scopes.map(q=>({...q,decimals:6})),opening:{slot:openingSlot,asOf:openAt,accounts:openAccounts},anchors:holderAddresses.map(anchor),supplyAtomic,limits},anchorProofs:[{signature:oldSig,slot:openingSlot,time:openAt,digest:anchorFactsDigest(anchorTx),addresses:anchorAddresses}]};
+ const firstTranscript=await recordPairedValidation(proposal,{clock:()=>asOf+1000,call:async(m,p)=>{
+  if(m==='getTransaction'&&p[0]===oldSig)return structuredClone(anchorTx);
+  if(m==='getBlock'&&p[0]===openingSlot)return {blockTime:openAt/1000,signatures:[oldSig]};
+  if(m==='getMultipleAccounts')return {context:{slot:pairSlot},value:p[0].map(k=>k===TESTNET.treasury?native(nativeAfter):k===TESTNET.mint?mint():account(closed.find(a=>a.account===k)))};
+  return pairHistory(m,p);
+ }});
+ const windows=[firstTranscript],sequenceDigest=pairedTranscriptSequenceDigest(windows);
+ const replayPin=(await derivePairedSequenceObservationPin(proposal,windows,sequenceDigest)).expectedPair;
+ const {mixedDir:unusedMixed,holderDir:unusedHolder,clock:unusedClock,...fundedInput}=guarded;
+ const selectionPin=await deriveStagedCandidateSelectionDigest(fundedInput,transfer);
+ assert.equal(selectionPin.transferVerified,true);assert.equal(selectionPin.importedCandidates,1);
+ const pinnedInput={...fundedInput,expectedSelectionDigest:selectionPin.selectionDigest,reservationReview:{...fundedInput.reservationReview,expectedPair:replayPin}};
+ const record=opts=>recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,pinnedInput,transfer,opts);
+ const evidence=await record({clock:()=>asOf+1000,call:observation()});
+ assert.equal(evidence.summary.selectionCheckpointVerified,true);assert.equal(evidence.summary.illustrativeWalletCeiling,1);assert.equal(evidence.summary.packetCoverage.maxPacketBytes,387);
+ assert.equal(evidence.summary.illustrativeDeliveryReserveLamports,'760875');assert.equal(evidence.summary.paymentAuthorized,false);assert.equal(evidence.summary.eligibleRecipients,0);assert.equal(evidence.summary.transactionsSent,0);
+ assert(!JSON.stringify(evidence.summary).includes(walletId));assert(!JSON.stringify(evidence).includes(inventoryPath));
+ const evidenceDigest=pairedTranscriptDigest(evidence),replay=(b=evidence,d=evidenceDigest,i=pinnedInput)=>replayStagedFundedPairedSequence(proposal,windows,sequenceDigest,i,transfer,b,d);
+ const restored=await replay();assert.equal(restored.replayedFundedObservation,true);assert.equal(restored.illustrativeWalletCeiling,1);assert.equal(restored.rawReceiptSourceAuthenticated,false);
+ assert.deepEqual(await replay(),restored);
+ await assert.rejects(replay(evidence,'0'.repeat(64)),/digest mismatch/);
+ for(const mutate of [x=>x.reads.push(x.reads[0]),x=>x.reads[0].method='sendTransaction',x=>x.ticks.pop(),x=>x.summary.illustrativeWalletCeiling++]){const b=structuredClone(evidence);mutate(b);await assert.rejects(replay(b,pairedTranscriptDigest(b)))}
+ let rejectedReads=0;
+ await assert.rejects(recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,{...pinnedInput,expectedSelectionDigest:'0'.repeat(64)},transfer,{clock:()=>asOf+1000,call:()=>{rejectedReads++;throw Error('Unexpected RPC')}}),/Independent selection checkpoint mismatch/);assert.equal(rejectedReads,0);
+ await assert.rejects(record({clock:()=>asOf+1000,call:()=>{throw Error('fixture timeout')}}),/fixture timeout/);
+ await assert.rejects(record({clock:()=>asOf+1000,call:observation({mutate:v=>v[0].lamports++})}),/drift/);
+ await assert.rejects(replay(evidence,evidenceDigest,{...pinnedInput,assumedFeePerWalletLamports:'6401'}),/transcript or scope/);
+ assert.deepEqual(readFileSync(inventoryPath),stagedBytes);
+
  const narrow={...descriptor,opening:{...descriptor.opening,airdropDeliveryLamports:'700000'}};
  const less=await reviewStagedReservedFundedObservation({...baseInput,reservationReview:guard(narrow),call:observation()},transfer);assert.equal(less.illustrativeWalletCeiling,0);
  await assert.rejects(reviewStagedReservedAlignedFunding({...baseInput,reservationReview:undefined},transfer),/Independent reservation/);
@@ -604,6 +643,11 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  let pendingCalls=0;
  const blocked=await reviewStagedReservedFundedObservation({...baseInput,reservationReview:{...guard(pending),reservation:{descriptor:pending,expectedDigest:reservedCampaignDigest(pending),roundDirectories:[pendingDir]}},call:()=>{pendingCalls++;throw Error('No RPC expected')}},transfer);
  assert.equal(blocked.unresolvedReservationCount,1);assert.equal(blocked.illustrativeWalletCeiling,0);assert.equal(blocked.reservationCoverageStatus,'unresolved-reservations-retained');assert.equal(pendingCalls,0);
+ const blockedInput={...pinnedInput,reservationReview:{...pinnedInput.reservationReview,reservation:{descriptor:pending,expectedDigest:reservedCampaignDigest(pending),roundDirectories:[pendingDir]}}};
+ const blockedEvidence=await recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,blockedInput,transfer,{clock:()=>asOf+1000,call:()=>{pendingCalls++;throw Error('No RPC expected')}});
+ assert.equal(blockedEvidence.reads.length,0);assert.equal(blockedEvidence.summary.unresolvedReservationCount,1);assert.equal(blockedEvidence.summary.illustrativeWalletCeiling,0);assert.equal(pendingCalls,0);
+ assert.equal((await replayStagedFundedPairedSequence(proposal,windows,sequenceDigest,blockedInput,transfer,blockedEvidence,pairedTranscriptDigest(blockedEvidence))).illustrativeWalletCeiling,0);
+
  assert.deepEqual(readFileSync(inventoryPath),stagedBytes);
  // Concurrent opt-out changes the original stage, not the immutable copy;
  // the wrapper must withhold the result even if downstream reads succeed.

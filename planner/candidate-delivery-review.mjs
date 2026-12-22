@@ -33,6 +33,8 @@ export async function reviewFundedCandidateObservation(input){
  const {call,clock=Date.now,maxReadCalls=120}=input;
  check(input?.network==='devnet'&&input.mode==='read-only'&&typeof call==='function'&&typeof clock==='function'&&nat(input.asOf)&&nat(input.limit)&&input.limit>0&&input.limit<=5000&&input.cursor==null&&nat(maxReadCalls)&&maxReadCalls>0&&maxReadCalls<=5100&&(input.limit<=100||Object.hasOwn(input,'maxReadCalls')),'Bounded devnet delivery review required');
  check(exact(input.assumedFeePerWalletLamports)>0n,'Positive assumed fee ceiling required');
+ const selectionPin=input.expectedSelectionDigest;
+ check(selectionPin===undefined||typeof selectionPin==='string'&&/^[a-f0-9]{64}$/.test(selectionPin),'Invalid independently retained selection checkpoint');
  const begin=clock();check(nat(begin)&&input.asOf<=begin&&begin-input.asOf<=maxAge,'Stale delivery review');
  let reads=0,lastClock=begin;
  const opts={...input,reservationReview:structuredClone(input.reservationReview),candidateCheckpoint:structuredClone(input.candidateCheckpoint),excludedWallets:structuredClone(input.excludedWallets),reviewedAcquisitionSignatures:structuredClone(input.reviewedAcquisitionSignatures),call:async(method,params)=>{
@@ -45,7 +47,10 @@ export async function reviewFundedCandidateObservation(input){
  check(validFunding(funding)&&funding.candidateCheckpointVerified===true,'Invalid aligned funding observation');
  const base={...safe,candidateRevision:funding.candidateRevision,candidateCheckpointVerified:funding.candidateCheckpointVerified,importedCandidates:funding.importedCandidates,fundingWatermark:funding.watermark,...(funding.reservationCheckpointVerified?{reservationCheckpointVerified:true,reservationCampaignDigest:funding.reservationCampaignDigest,reservationCoverageStatus:funding.reservationCoverageStatus,unresolvedReservationCount:funding.unresolvedReservationCount}:{})};
  if(!funding.observationTokenCeiling||exact(funding.remainingAccountingLamports)===0n||exact(funding.remainingObservedAcquiredRaw)===0n)return {...base,status:'no-observed-acquisition-coverage',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:false,readCalls:reads};
+ // observeImportedCandidates verifies the separately retained pin against
+ // the very selection used for RPC, before any recipient read.
  const snapshot=await observeImportedCandidates(opts.inventoryPath,opts.inventoryScope,opts);
+ if(selectionPin!==undefined){check(snapshot.selectionDigest===selectionPin,'Independent selection checkpoint changed');base.selectionCheckpointVerified=true;}
  const count=snapshot.observations.filter(x=>x.status==='no-herdtest-account-observed').length;
  if(!count){const after=await reviewAlignedCandidateFunding(opts);check(JSON.stringify(after)===JSON.stringify(funding)&&readImportedCandidateSelectionDigest(opts.inventoryPath,opts.inventoryScope,opts)===snapshot.selectionDigest,'Funding or candidate selection changed during review');return {...base,status:'no-matching-new-account-observation',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:snapshot.status!=='no-observations',readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation};}
  check(nat(snapshot.startSlot)&&snapshot.startSlot>=funding.watermark,'Recipient observations precede funding watermark');
