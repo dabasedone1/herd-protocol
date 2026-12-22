@@ -242,3 +242,42 @@ signed-anchor inputs are tested through two synthetic quiet closing windows.
 The harness has no production feed or signing path. At the explicit window
 or byte bound, a separately reviewed continuation/archive strategy is required;
 do not cut a new opening or discard evidence merely to resume processing.
+
+## Reservation and staged candidate review from the same replay
+
+The development-only API now reconstructs the pinned sequence for independent
+reservation and candidate checks, without retaining or exporting either
+temporary observation journal:
+
+1. `derivePairedSequenceObservationPin(proposal, windows, sequenceDigest)`
+   proposes the four-field pair commitment. Retain it separately, with the
+   sequence digest; this is a replay witness, not authenticated RPC evidence.
+2. `reviewReservedPairedSequence(proposal, windows, sequenceDigest,
+   {reservation, expectedPair})` matches every reserved payment exactly against
+   the reconstructed mixed and holder observations, using the separately
+   pinned campaign descriptor and round checkpoints. Earlier observed
+   payment/wallet exclusions and unresolved reservations remain binding.
+3. `reviewStagedReservedPairedSequence(proposal, windows, sequenceDigest,
+   input, transfer)` additionally invokes the staged candidate accounting
+   review with the independently pinned transfer bytes, original CSV revision
+   and exclusions, delivery exclusion revision and reviewed acquisition
+   signatures. Supply the existing aligned funding input without journal
+   paths or a callable RPC adapter. The replay creates and removes those
+   paths internally. The review's freshness reference is the explicit
+   `input.asOf`; it does not establish current live custody.
+
+All outputs are private count/accounting reviews, with zero eligible recipients,
+spendable amounts and sends, even when opening budgets are positive. The
+reservation ceilings cannot manufacture claim or buyback credits. The staged
+candidate database is never activated or modified, and the archive index
+is not rewritten. A changed/stale checkpoint, transfer, missing receipt,
+history exclusion, or interrupted transcript fails closed. The existing fixed
+signed anchor test uses synthetic quiet closing snapshots, a synthetic candidate
+and synthetic reservation budgets, including a retained pending delivery;
+this is not evidence of a new finalized delivery or of a live hosted import.
+Separately, a synthetic pre-migration opening and closing adapter replay the
+actual historical claim, buyback, 10-token delivery and reward receipts. The
+reservation join checks their exact payment receipts and existing signed
+message bytes, rejects an empty reservation commitment and missing delivery
+exclusion, and audits a two-row private test candidate snapshot. The fake
+opening and index membership remain fixtures, not authenticated history.

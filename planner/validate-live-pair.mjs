@@ -9,7 +9,9 @@ import {TESTNET} from '../analytics.mjs';
 import {anchorFactsDigest,deriveFixedPairedOpening} from './paired-opening-evidence.mjs';
 import {initializeMixedCursor} from './mixed-cursor-journal.mjs';
 import {initializeHolderCursor} from './holder-cursor-journal.mjs';
-import {refreshAlignedObservations} from './aligned-observation-review.mjs';
+import {refreshAlignedObservations,readAlignedObservationEvidence} from './aligned-observation-review.mjs';
+import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
+import {reviewStagedReservedAlignedFunding} from '../ops/staged-candidate-bridge.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
 import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel} from './indexed-devnet-read-model.mjs';
@@ -221,6 +223,37 @@ export async function advancePairedSequenceIndex(file,proposal,windows,transitio
  check(transition&&Object.hasOwn(transition,'prior')&&Object.hasOwn(transition,'next')&&(transition.prior===null||transition.prior&&typeof transition.prior==='object')&&transition.next&&typeof transition.next==='object','Explicit independent sequence checkpoints required');
  const guard=structuredClone(transition),fixed=pinSequence(proposal,windows,guard.expectedSequenceDigest),scope=indexScope(fixed.proposal);
  return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({...await advanceCheckpointBoundDevnetModel(file,scope,pair,{prior:guard.prior,next:guard.next}),sequenceDigest:guard.expectedSequenceDigest,windows:fixed.windows.length,...indexSafety}));
+}
+// Derive a proposed pair pin without inspecting candidate or reservation
+// storage. Retain it separately before reviewing those sources. The pin
+// proves replay consistency, not independent finalized RPC provenance.
+export async function derivePairedSequenceObservationPin(proposal,windows,expectedSequenceDigest){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest);
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>{
+  const {mixed,holder,report}=await readAlignedObservationEvidence(pair);
+  return {sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,expectedPair:{mixedChecksum:mixed.checksum,holderChecksum:holder.checksum,watermark:report.watermark,asOf:report.asOf},...indexSafety};
+ });
+}
+// Do not accept externally supplied journal paths or use the just-derived
+// pair pin as an expected pin. The downstream review validates its separate
+// reservation commitment and every exact observed payment against the pair.
+export async function reviewReservedPairedSequence(proposal,windows,expectedSequenceDigest,input){
+ check(input&&Object.keys(input).length===2&&input.reservation&&input.expectedPair,'Explicit independent reservation and paired pins required');
+ const guard=structuredClone(input),fixed=pinSequence(proposal,windows,expectedSequenceDigest);
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({
+  ...await reviewReservedPairedObservations({...guard,paired:pair}),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,...indexSafety
+ }));
+}
+// Candidate accounting only, no live RPC, signer, recipient selection or
+// payment. Exact transfer and CSV pins, the reservation campaign, the delivery
+// exclusion revision and the pair must all survive the same replay/review.
+export async function reviewStagedReservedPairedSequence(proposal,windows,expectedSequenceDigest,input,transfer){
+ check(input?.network==='devnet'&&input.mode==='read-only'&&input.campaign===proposal?.mixed?.campaign&&input.reservationReview&&
+  !Object.hasOwn(input,'mixedDir')&&!Object.hasOwn(input,'holderDir')&&!Object.hasOwn(input,'cursor')&&!Object.hasOwn(input,'call'),'Explicit unsigned sequence funding review required');
+ const guard=structuredClone(input),stage=structuredClone(transfer),fixed=pinSequence(proposal,windows,expectedSequenceDigest);
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({
+  ...await reviewStagedReservedAlignedFunding({...guard,...pair},stage),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,...indexSafety
+ }));
 }
 async function load(path){const s=await lstat(path);check(s.isFile()&&s.size<=MAX_BYTES,'Bounded regular evidence file required');return JSON.parse(await readFile(path,'utf8'))}
 async function main(){

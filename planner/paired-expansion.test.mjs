@@ -2,7 +2,7 @@
 // placeholder DAMM account, anchor rows and closing snapshots are fixtures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TESTNET,TEST_RECEIPTS} from '../analytics.mjs';
@@ -169,6 +169,80 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert(lookups.every(r=>r.status===200));const bodies=await Promise.all(lookups.map(r=>r.json()));
  assert(bodies.every(x=>x.archive.viewDigest===expected.viewDigest&&x.data.records.observedPaidLamports==='4200000'));
  await updated.close();await archive.close();
+
+ // Reconstruct the same historical claim/buy/drop/reward sequence in the
+ // disposable transcript harness. The opening/index membership here is an
+ // explicit synthetic anchor (the pre-migration placeholder has no real
+ // anchor). Only the historical settlement receipts have real signed bytes.
+ const {anchorFactsDigest}=await import('./paired-opening-evidence.mjs');
+ const {recordPairedValidation,recordPairedContinuation,pairedTranscriptSequenceDigest,derivePairedSequenceObservationPin,reviewReservedPairedSequence}=await import('./validate-live-pair.mjs');
+ const holderAddresses=[mint,...opening.map(a=>a.account)],anchorAddresses=[...new Set([...addresses,...holderAddresses])],openingAt=claim.time-1000;
+ const anchorTx={slot,blockTime:openingAt/1000,transaction:{signatures:[old],message:{accountKeys:anchorAddresses.map(pubkey=>({pubkey,signer:false,writable:false})),instructions:[]}},meta:{err:null,fee:0,innerInstructions:[],preBalances:anchorAddresses.map(()=>0),postBalances:anchorAddresses.map(()=>0),preTokenBalances:[],postTokenBalances:[]}};
+ const proposal={mixed:{...s,claimScopes:routes,opening:{slot,treasuryLamports:String(native(claim,'preBalances')),inventoryRaw:opening.find(a=>a.account===source).atomicAmount},anchors:addresses.map(anchor),supplyAtomic,limits},
+  holder:{...s,mint,treasury,supplyAtomic,trackedOwners:[recipient],buyScopes:routes.map(q=>({...q,decimals:6})),opening:{slot,asOf:openingAt,accounts:opening},anchors:holderAddresses.map(anchor),limits},
+  anchorProofs:[{signature:old,slot,time:openingAt,digest:anchorFactsDigest(anchorTx),addresses:anchorAddresses}]};
+ function replayAdapter(last){
+  const adapter=rpc(last).call;
+  return async(method,params)=>{
+   if(method==='getTransaction'&&params[0]===old)return structuredClone(anchorTx);
+   if(method==='getBlock'&&params[0]===slot)return {blockTime:openingAt/1000,signatures:[old]};
+   return adapter(method,params);
+  };
+ }
+ const firstTranscript=await recordPairedValidation(proposal,{call:replayAdapter(buyback),clock:()=>buyback.time+1});
+ const chain=[firstTranscript];
+ const nextTranscript=await recordPairedContinuation(proposal,chain,pairedTranscriptSequenceDigest(chain),{call:replayAdapter(drop),clock:()=>drop.time+1,expectedSettlements:[delivery],expandedAccounts:expansion});
+ chain.push(nextTranscript);
+ const lastTranscript=await recordPairedContinuation(proposal,chain,pairedTranscriptSequenceDigest(chain),{call:replayAdapter(reward),clock:()=>reward.time+1,expectedSettlements:[payment]});
+ chain.push(lastTranscript);
+ const sequenceDigest=pairedTranscriptSequenceDigest(chain),{expectedPair}=await derivePairedSequenceObservationPin(proposal,chain,sequenceDigest);
+ assert.equal(expectedPair.watermark,reward.slot);assert.equal(lastTranscript.summary.observedTotals.deliveredAtomic,'10000000');assert.equal(lastTranscript.summary.observedTotals.rewardPaidLamports,'4200000');
+ const {reservedCampaignDigest}=await import('./reserved-campaign-review.mjs');
+ const {reservedSettlementManifestDigest}=await import('./reserved-settlement-review.mjs');
+ const {calculateReservedReviewCheckpoint,initializeReservedReviewJournal,appendReservedReviewObservations}=await import('./reserved-settlement-checkpoint.mjs');
+ const scope={network:'devnet',mode:'read-only',mint,treasury,source},budget={rewardPrincipalLamports:'4200000',rewardFeeLamports:'6400',airdropDeliveryLamports:'760875',inventoryRaw:'10000000'};
+ const manifest={scope,windowId:'archive-fixture-round',opening:budget,priorReceiptSignatures:[],priorDeliveredWallets:[],reservations:[{id:'delivery',maxPacketBytes:439,expectation:delivery},{id:'reward',maxPacketBytes:269,expectation:payment}]};
+ const manifestDigest=reservedSettlementManifestDigest(manifest),roundDir=mkdtempSync(join(root,'archive-reservation-'));
+ const empty=calculateReservedReviewCheckpoint({manifest,expectedDigest:manifestDigest,observations:[],observedAt:drop.time,previousCheckpoint:null});
+ initializeReservedReviewJournal(roundDir,{manifest,expectedDigest:manifestDigest,observedAt:drop.time,expectedOpeningCheckpoint:empty});
+ const observations=[drop,reward].map(o=>({signature:o.signature,slot:o.slot,order:0,status:{slot:o.slot,confirmationStatus:'finalized',err:null},tx:o.tx}));
+ const checkpoint=calculateReservedReviewCheckpoint({manifest,expectedDigest:manifestDigest,observations,observedAt:reward.time,previousCheckpoint:empty});
+ appendReservedReviewObservations(roundDir,{manifest,expectedDigest:manifestDigest,expectedCurrentCheckpoint:empty,expectedNextCheckpoint:checkpoint,observedAt:reward.time,addedObservations:observations});
+ const descriptor={scope,campaignId:s.campaign,openingAt,opening:budget,priorReceiptSignatures:[],priorDeliveredWallets:[],rounds:[{manifest,checkpoint}]};
+ const reservation={descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[roundDir]};
+ const reviewed=await reviewReservedPairedSequence(proposal,chain,sequenceDigest,{reservation,expectedPair});
+ assert.equal(reviewed.pairedMatchedPaymentReceipts,2);assert.equal(reviewed.unresolvedReservationCount,0);assert.equal(reviewed.observed.inventoryRaw,'10000000');
+ assert.equal(reviewed.observed.rewardPrincipalLamports,'4200000');assert.equal(reviewed.maxObservedPacketBytes,439);assert.equal(reviewed.reservationReleaseAuthorized,false);assert.equal(reviewed.transactionsSent,0);
+ assert.deepEqual(await reviewReservedPairedSequence(proposal,chain,sequenceDigest,{reservation,expectedPair}),reviewed);
+ // A valid but unrelated/empty reservation commitment does not admit these
+ // real payments, even though the transcript itself remains unchanged.
+ const omitted={...descriptor,rounds:[]};
+ await assert.rejects(reviewReservedPairedSequence(proposal,chain,sequenceDigest,{reservation:{descriptor:omitted,expectedDigest:reservedCampaignDigest(omitted),roundDirectories:[]},expectedPair}),/Missing or unexpected paired payment/);
+ // Join those same real historical receipt shapes to a private candidate
+ // snapshot. One historical delivered wallet and one synthetic candidate
+ // must stay separate from eligibility; no new delivery is proposed.
+ const {reviewStagedReservedPairedSequence}=await import('./validate-live-pair.mjs');
+ const {initializeCandidateInventory,importCandidateInventory}=await import('./candidate-inventory.mjs');
+ const {initializeDeliveryExclusions,readDeliveryExclusions,appendObservedDeliveryReceipts}=await import('./delivery-exclusion-index.mjs');
+ const {createHash}=await import('node:crypto');
+ const inventoryPath=join(root,'candidate.sqlite'),deliveryPath=join(root,'delivery.sqlite'),csvPath=join(root,'candidates.csv');
+ const inventoryScope={network:'devnet',mode:'candidate-only',campaign:'archive-fixture-private-candidates'},deliveryScope={...scope,campaign:s.campaign,payer:treasury};
+ const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json';
+ const candidateRows=[recipient,'1'.repeat(31)+'2'].map((wallet,i)=>[String(i+1),wallet,'new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo',String(i+1),'realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21',String(2-i),'candidate only; onchain payout eligibility, optout and delivery checks pending','[]']);
+ writeFileSync(csvPath,header+'\n'+candidateRows.map(row=>row.map(x=>'"'+x+'"').join(',')).join('\n')+'\n',{mode:0o600});
+ initializeCandidateInventory(inventoryPath,inventoryScope);
+ const imported=importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});
+ initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ const stagedBytes=readFileSync(inventoryPath),transfer={manifest:{sha256:createHash('sha256').update(stagedBytes).digest('hex'),bytes:stagedBytes.length,candidates:2},checkpoint:{csvPath,revision:1,expectedDigest:imported.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]}};
+ const candidateInput=()=>({...s,asOf:reward.time+1,inventoryPath,inventoryScope,deliveryPath,deliveryScope,reviewedAcquisitionSignatures:[buyback.signature],reservationReview:{reservation,expectedPair,expectedDeliveryRevision:readDeliveryExclusions(deliveryPath,deliveryScope).revision}});
+ await assert.rejects(reviewStagedReservedPairedSequence(proposal,chain,sequenceDigest,candidateInput(),transfer),/Paired delivery receipt missing/);
+ appendObservedDeliveryReceipts(deliveryPath,deliveryScope,[{...observations[0],time:drop.time,finalized:true}]);
+ const funded=await reviewStagedReservedPairedSequence(proposal,chain,sequenceDigest,candidateInput(),transfer);
+ assert.equal(funded.observedClaimLamports,'7920000');assert.equal(funded.observedBuybackCount,1);assert.equal(funded.observedDeliveredRaw,'10000000');assert.equal(funded.importedCandidates,2);
+ assert.equal(funded.locallyExcludedCandidates+funded.alreadyObservedDeliveredCandidates,1);assert.equal(funded.remainingResearchCandidates,1);assert.equal(funded.missingDeliveryExclusions,0);assert.equal(funded.observationTokenCeiling,0);
+ assert.equal(funded.eligibleRecipients,0);assert.equal(funded.spendableLamports,'0');assert.equal(funded.transactionsSent,0);assert.equal(funded.transferVerified,true);assert(!JSON.stringify(funded).includes(recipient));
+ assert.deepEqual(readFileSync(inventoryPath),stagedBytes);
+
 });
 
 // Actual historical signed anchor messages, synthetic closing RPC window:
@@ -227,4 +301,61 @@ test('fixed signed anchor transcript rehearses a no-new-receipt indexed generati
  try{assert.equal(view.readAnalytics().slot,slot);assert.equal(view.readAnalytics().historyCounts.receipts,0);assert.equal(view.readAnalytics().completeHistoryVerified,false);assert.equal(view.readAnalytics().publicFeedEligible,false)}finally{view.close()}
  const after=readFileSync(file);
  assert.equal((await advancePairedSequenceIndex(file,p,windows,{...guard,prior:nextCheckpoint})).status,'replay');assert.deepEqual(readFileSync(file),after);
+ // The same bounded chain can now feed the private reservation and staged
+ // candidate reviewers without exporting the disposable mixed/holder paths.
+ const {derivePairedSequenceObservationPin,reviewReservedPairedSequence,reviewStagedReservedPairedSequence}=await import('./validate-live-pair.mjs');
+ const {reservedCampaignDigest}=await import('./reserved-campaign-review.mjs');
+ const {initializeCandidateInventory,importCandidateInventory}=await import('./candidate-inventory.mjs');
+ const {initializeDeliveryExclusions,readDeliveryExclusions}=await import('./delivery-exclusion-index.mjs');
+ const {createHash}=await import('node:crypto');
+ const {expectedPair}=await derivePairedSequenceObservationPin(p,windows,sequencePin);
+ const {expectedPair:priorPair}=await derivePairedSequenceObservationPin(p,[evidence],prefix);
+ assert.equal(expectedPair.watermark,slot);assert.notEqual(priorPair.mixedChecksum,expectedPair.mixedChecksum);
+ const source=p.mixed.claimScopes[0].baseReceiver,scopeBase={network:'devnet',mode:'read-only',treasury:p.holder.treasury,mint:p.holder.mint,source};
+ const descriptor={scope:scopeBase,campaignId:p.mixed.campaign,openingAt:p.holder.opening.asOf,opening:{rewardPrincipalLamports:'500000',rewardFeeLamports:'10000',airdropDeliveryLamports:'1000000',inventoryRaw:'10000000'},priorReceiptSignatures:[],priorDeliveredWallets:[],rounds:[]};
+ const reservation={descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[]};
+ const paired=await reviewReservedPairedSequence(p,windows,sequencePin,{reservation,expectedPair});
+ assert.equal(paired.pairedMatchedPaymentReceipts,0);assert.equal(paired.pairedWatermark,slot);assert.equal(paired.spendableLamports,'0');
+ await assert.rejects(reviewReservedPairedSequence(p,windows,sequencePin,{reservation,expectedPair:priorPair}),/Independent paired checkpoint mismatch/);
+ await assert.rejects(reviewReservedPairedSequence(p,windows,sequencePin,{reservation:{...reservation,expectedDigest:'0'.repeat(64)},expectedPair}),/descriptor pin mismatch/);
+ const inventoryPath=join(root,'candidate.sqlite'),deliveryPath=join(root,'delivered.sqlite'),csvPath=join(root,'candidates.csv');
+ const inventoryScope={network:'devnet',mode:'candidate-only',campaign:'private-fixture'};
+ const deliveryScope={...scopeBase,campaign:p.mixed.campaign,payer:p.holder.treasury};
+ const wallet='1'.repeat(31)+'2';
+ const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json';
+ const row=['1',wallet,'new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo','1','realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21','1','candidate only; onchain payout eligibility, optout and delivery checks pending','[]'];
+ writeFileSync(csvPath,header+'\n'+row.map(x=>'"'+x+'"').join(',')+'\n',{mode:0o600});
+ initializeCandidateInventory(inventoryPath,inventoryScope);
+ const imported=importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:1});
+ initializeDeliveryExclusions(deliveryPath,deliveryScope);
+ const stagedBytes=readFileSync(inventoryPath),transfer={manifest:{sha256:createHash('sha256').update(stagedBytes).digest('hex'),bytes:stagedBytes.length,candidates:1},checkpoint:{csvPath,revision:1,expectedDigest:imported.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]}};
+ const expectedDeliveryRevision=readDeliveryExclusions(deliveryPath,deliveryScope).revision;
+ const input={network:'devnet',mode:'read-only',campaign:p.mixed.campaign,asOf:time+1,inventoryPath,inventoryScope,deliveryPath,deliveryScope,reviewedAcquisitionSignatures:[],reservationReview:{reservation,expectedPair,expectedDeliveryRevision}};
+ const result=await reviewStagedReservedPairedSequence(p,windows,sequencePin,input,transfer);
+ assert.equal(result.transferVerified,true);assert.equal(result.reservationCheckpointVerified,true);assert.equal(result.candidateCheckpointVerified,true);assert.equal(result.importedCandidates,1);assert.equal(result.remoteImported,false);
+ assert.equal(result.observationTokenCeiling,0);assert.equal(result.remainingObservedAcquiredRaw,'0');assert.equal(result.remainingAccountingLamports,'0');assert.equal(result.retainedRewardBudgetLamports,'510000');
+ assert.equal(result.eligibleRecipients,0);assert.equal(result.transactionsSent,0);assert.equal(result.rawReceiptSourceAuthenticated,false);
+ assert(!JSON.stringify(result).includes(wallet));assert.deepEqual(await reviewStagedReservedPairedSequence(p,windows,sequencePin,input,transfer),result);
+ await assert.rejects(reviewStagedReservedPairedSequence(p,windows,sequencePin,{...input,mixedDir:'/not-the-replayed-journal'},transfer),/Explicit unsigned/);
+ await assert.rejects(reviewStagedReservedPairedSequence(p,windows,sequencePin,{...input,asOf:time+300001},transfer),/Stale aligned/);
+ await assert.rejects(reviewStagedReservedPairedSequence(p,windows,sequencePin,{...input,reservationReview:{...input.reservationReview,expectedDeliveryRevision:'0'.repeat(64)}},transfer),/Delivery exclusion checkpoint mismatch/);
+ await assert.rejects(reviewStagedReservedPairedSequence(p,windows,sequencePin,input,{...transfer,manifest:{...transfer.manifest,sha256:'0'.repeat(64)}}),/transfer receipt|snapshot/);
+ const badChain=structuredClone(windows);badChain[1].summary.watermark++;
+ await assert.rejects(reviewStagedReservedPairedSequence(p,badChain,pairedTranscriptSequenceDigest(badChain),input,transfer),/contradictory continuation evidence/);
+ // An unresolved reservation must survive reconstruction and restart;
+ // no delivery budget or inventory may become available from opening funds.
+ const {reservedSettlementManifestDigest}=await import('./reserved-settlement-review.mjs');
+ const {calculateReservedReviewCheckpoint,initializeReservedReviewJournal}=await import('./reserved-settlement-checkpoint.mjs');
+ const manifest={scope:scopeBase,windowId:'pending-fixture',opening:descriptor.opening,priorReceiptSignatures:[],priorDeliveredWallets:[],reservations:[{id:'delivery',maxPacketBytes:439,expectation:{kind:'delivery',signature:TEST_RECEIPTS.find(x=>x[0]==='airdrop')[1],notBefore:expectedPair.asOf,expiresAt:expectedPair.asOf+15000,maxFeeLamports:'7000',maxRentLamports:'755000',recipients:[{wallet:TESTNET.holders[0],destination:'E1jSU6bDYRBmJ9XnyG8rjjXsHKNGWJJDqfVnba8sLfUF'}]}}]};
+ const pendingDir=mkdtempSync(join(root,'pending-')),manifestDigest=reservedSettlementManifestDigest(manifest);
+ const pendingCheckpoint=calculateReservedReviewCheckpoint({manifest,expectedDigest:manifestDigest,observations:[],observedAt:expectedPair.asOf,previousCheckpoint:null});
+ initializeReservedReviewJournal(pendingDir,{manifest,expectedDigest:manifestDigest,observedAt:expectedPair.asOf,expectedOpeningCheckpoint:pendingCheckpoint});
+ const pending={...descriptor,rounds:[{manifest,checkpoint:pendingCheckpoint}]},pendingReservation={descriptor:pending,expectedDigest:reservedCampaignDigest(pending),roundDirectories:[pendingDir]};
+ const blocked=await reviewStagedReservedPairedSequence(p,windows,sequencePin,{...input,reservationReview:{...input.reservationReview,reservation:pendingReservation}},transfer);
+ assert.equal(blocked.unresolvedReservationCount,1);assert.equal(blocked.reservationCoverageStatus,'unresolved-reservations-retained');
+ assert.equal(blocked.retainedDeliveryCeilingLamports,'762000');assert.equal(blocked.retainedInventoryCeilingRaw,'10000000');assert.equal(blocked.observationTokenCeiling,0);
+ assert.equal(blocked.spendableTokenAmount,'0');assert.equal(blocked.transactionsSent,0);
+ assert.deepEqual(readFileSync(inventoryPath),stagedBytes);
+ assert.deepEqual(readFileSync(file),after);
+
 });
