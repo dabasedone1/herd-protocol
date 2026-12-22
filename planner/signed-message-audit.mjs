@@ -78,6 +78,13 @@ export function verifyParsedSignedMessage(tx){
  check(signers.every((k,i)=>verifyExistingEd25519(bytes,k,signatureBytes[i])),'Signed message verification failed');
  return {messageDigest:createHash('sha256').update(bytes).digest('hex'),signatureCount:signers.length,version,packetBytes,signedMessageVerified:true,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,transactionsSent:0};
 }
+// Review a zero-signature message in memory, returning only size and digest.
+// Never return executable bytes or accept a partially signed message.
+export function measureParsedUnsignedMessage(tx){
+ const {bytes,signers,signatureBytes,version,packetBytes}=reconstruct(tx);
+ check(signatureBytes.every(s=>s.every(b=>b===0)), 'Unsigned message requires zero signature placeholders');
+ return {messageDigest:createHash('sha256').update(bytes).digest('hex'),signatureCount:signers.length,version,packetBytes,signedMessageVerified:false,transactionsSent:0};
+}
 export function auditFixedSignedMessages(bundle){
  const {digest,txs}=inspectFixedBundle(bundle);check(digest===FIXED_SIGNED_EXPORT_DIGEST,'Unexpected fixed export digest');
  let signaturesVerified=0,legacy=0,v0=0;

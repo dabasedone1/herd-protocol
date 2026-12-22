@@ -39,3 +39,14 @@ test('bounded wire reconstruction rejects lookup tables, malformed header, unkno
  ]){const f=fixture();mutation(f);assert.throws(()=>verifyParsedSignedMessage(f),pattern)}
  assert.throws(()=>auditFixedSignedMessages({schema:1,network:'mainnet-beta'}),/Unexpected bundle scope/);
 });
+
+test('offline unsigned measurement agrees with legacy/v0 overhead and rejects nonzero placeholders',async()=>{
+ const {measureParsedUnsignedMessage}=await import('./signed-message-audit.mjs');
+ const f=fixture();assert.throws(()=>measureParsedUnsignedMessage(f),/zero signature placeholders/);
+ f.transaction.signatures=['1'.repeat(64)];
+ const v0=measureParsedUnsignedMessage(f);assert.equal(v0.packetBytes,217);assert.equal(v0.signatureCount,1);assert.equal(v0.transactionsSent,0);
+ assert.equal(v0.signedMessageVerified,false);assert.equal(v0.messageDigest.length,64);
+ f.version='legacy';delete f.transaction.message.addressTableLookups;
+ const legacy=measureParsedUnsignedMessage(f);assert.equal(legacy.packetBytes,v0.packetBytes-2);assert.notEqual(legacy.messageDigest,v0.messageDigest);
+ assert.throws(()=>verifyParsedSignedMessage(f),/Signed message verification failed/);
+});

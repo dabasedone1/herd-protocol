@@ -10,7 +10,7 @@ test('reservation-backed aggregate packet sizing checks full original costs for 
   const c=coverage(n),r=reviewReservedPacketCoverage({funding:f,coverage:c,asOf:1});
   assert.equal(r.wallets,n);assert.equal(r.packetCount,Math.ceil(n/10));assert.equal(r.maxPacketBytes,n===0?0:296+91*Math.min(10,n));
   assert.equal(r.tokenRaw,String(BigInt(n)*10000000n));assert.equal(r.deliveryReserveLamports,String(BigInt(n)*760875n));
-  assert.equal(r.recipientMappingCreated,false);assert.equal(r.actualMessageSizeVerified,false);assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
+  assert.equal(r.recipientMappingCreated,false);assert.equal(r.actualMessageSizeVerified,false);assert.equal(r.fixtureMessageSizeVerified,n>0);assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
  }
 });
 test('packet coverage rejects altered amounts, unresolved reservation, missing pin, nonzero authorization or mainnet scope',()=>{

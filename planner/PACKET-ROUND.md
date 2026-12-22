@@ -136,3 +136,18 @@ anchors, holder snapshot and block extent. It passes both durable cursors,
 the pinned reservation journal and the paired audit across repeated reads,
 and rejects a paired observed payment whose reservation remains pending.
 No network call or additional transaction is made by this test.
+
+### Reservation-backed fixture wire measurement
+
+The aggregate reserved packet coverage now reconstructs an in-memory, unsigned
+v0 message for each distinct packet size (one through ten anonymous synthetic
+destinations). It includes one zero signature placeholder, six shared static
+keys, two distinct keys per destination, idempotent ATA creation and an exact
+10 HERD checked transfer per destination. The independently calculated
+296 + 91n bound must equal the reconstructed wire length before the packet
+journal can reserve the full fee/rent ceilings. No real candidate addresses,
+SDK transaction submission bytes, signer, or network are used. Ten fixture
+destinations measure 1,206 bytes. This verifies only the fixture layout, not
+the actual future packet, ATA derivation, fees, account existence, blockhash
+freshness, finality, eligibility or authorization. Different layouts require
+fresh measurement and independent review.
