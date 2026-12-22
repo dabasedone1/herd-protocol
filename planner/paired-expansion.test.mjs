@@ -133,6 +133,16 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  // The archive's conversion purchase is sponsored, not genuine conversion.
  assert.equal(analytics.metrics.observedSelfFundedConversions,0);assert.equal(analytics.metrics.convertedBuyers,null);
  assert.equal(view.readWallet(recipient).records.observedPaidLamports,'4200000');
+ // Check the receipt-time view against the retained token account snapshots
+ // and the raw sponsored conversion delta, not the end-of-window rank.
+ const beforePayment=holdings(reward.slot-1).filter(a=>a.owner===recipient).reduce((n,a)=>n+BigInt(a.atomicAmount),0n);
+ const sponsoredDelta=holdings(conversion.slot).filter(a=>a.owner===recipient).reduce((n,a)=>n+BigInt(a.atomicAmount),0n)-holdings(conversion.slot-1).filter(a=>a.owner===recipient).reduce((n,a)=>n+BigInt(a.atomicAmount),0n);
+ const paidView=view.readWallet(recipient).records.payouts[0].observedHolderAtPayment;
+ assert.equal(paidView.observedBalanceAtomic,String(beforePayment));
+ assert.equal(paidView.observedSponsoredAtomic,String(sponsoredDelta));
+ assert.equal(paidView.observedSelfFundedAtomic,'0');
+ assert.equal(paidView.observedSelfFundedWeightTimes100,'0');assert.equal(paidView.holdingAgeVerified,false);assert.equal(paidView.eligibleWeight,'0');
+
  const expected=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pair);
  await advanceCheckpointBoundDevnetModel(indexed,indexScope,pair,{prior:priorExpected,next:expected});
  assert.equal(auditIndexedDevnetGeneration(indexed,indexScope,expected).contentDigest,expected.contentDigest);

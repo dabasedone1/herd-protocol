@@ -14,3 +14,33 @@ The holder lot reviewer can now retain observed purchases across multiple finali
 The new integration fixture exercises buy, no-trade age progression, restart, a direct gift consuming oldest observed purchase lots, missing cross-index entries, unsupported receipt shapes, RPC timeout, unfinalized or missing time evidence, stale lock, interrupted write, same-slot replay and checksum corruption. An additional test uses the exact retained historical airdrop receipt and prefix replay with a synthetic finalized snapshot/history adapter, including absent-anchor and wrong-owner failures and durable restart. Another synthetic test checks activity following creation. These are not independently authenticated live history or new transactions. Existing fixed-export evidence remains separately scoped to the operator-supplied historical receipts; neither that bundle nor this journal establishes complete live holder history. The checksum chain detects inconsistency but does not authenticate the source or prevent an authorized filesystem writer from replacing the full journal.
 
 The resulting `cursorCommitted` flag means a local **observation** checkpoint only. `holdingAgeVerified`, `completeHistoryVerified`, and `rawReceiptSourceAuthenticated` remain false; all eligible weights, eligible recipients, spendable inventory/lamports, and transactions sent remain zero. Sale decoding, automatic discovery and complete account coverage, source authentication, and independent security review remain explicit gates. No production integration or deployment is included.
+
+## Receipt-time reward observation (private read model)
+
+The paired Devnet projection now annotates each observed reward payment with
+`observedHolderAtPayment`, replaying the exact reviewed holder journal once in
+slot/transaction order. It records the recipient's immediately preceding
+observed atomic balance, self-funded and sponsored purchase lots, unaged
+inventory, and self-funded observed weight at the receipt's block time. Gifts,
+opening stock, sponsored purchases and later transactions do not inflate that
+self-funded weight. An owner absent from the reviewed cohort has a **null**
+observation, not an inferred zero balance. A tracked owner can have a zero
+observed balance. Conflicting shared receipt position, timestamp, signature,
+duplicate payment checkpoints or recipients, and excessive audit work are
+rejected. The observation is bounded to 10,000 payment checkpoints and one
+million recipient/active-lot visits; no silent partial attribution.
+
+These values are deliberately not earned rewards, payment authorization,
+complete holding history, or authenticated RPC evidence. Eligible weight
+remains zero and holding age remains unverified. The private history and
+per-wallet payout rows carry the same observation through indexed generation
+audit and authenticated local archive reads. Existing pre-change private view
+digests are not compatible with recomputing a same-slot generation under the
+new projection; retain historical witnesses and review a new isolated index
+before migrating them. No production feed or active worker changes.
+
+Tests use both synthetic purchase/gift/sale/order mutations and the exact
+archived devnet reward and sponsored conversion receipts, with the existing
+synthetic finalized snapshot/history adapter. The latter compares the reward's
+pre-receipt holder balance and sponsored purchase delta to retained receipt
+replay, not to a fabricated eligibility outcome.

@@ -72,13 +72,41 @@ function classification({receipt,observation,scopes,treasury,mint,fixtureMode}){
 }
 // Internal arithmetic over already classified, reconciled observations. Synthetic
 // callers may exercise this function, but its output can never authorize rewards.
-export function replayClassifiedHolderLots({network,mode,opening,closing,observations,trackedOwners,asOf}){
+export function replayClassifiedHolderLots({network,mode,opening,closing,observations,trackedOwners,asOf,paymentChecks,openingSlot,openingAsOf,closingSlot}){
  check(network==='devnet'&&['read-only','fixture-only'].includes(mode)&&nat(asOf)&&Array.isArray(opening)&&Array.isArray(closing)&&Array.isArray(observations)&&Array.isArray(trackedOwners)&&trackedOwners.length>0&&trackedOwners.length<=200000&&trackedOwners.every(addr)&&new Set(trackedOwners).size===trackedOwners.length,'Invalid holder review scope');
  for(const rows of [opening,closing]){
   const accounts=new Set();for(const a of rows){check(addr(a.account)&&addr(a.owner)&&!accounts.has(a.account),'Invalid or duplicate holder account');accounts.add(a.account);amount(a.atomicAmount)}
  }
  const states=new Map(trackedOwners.map(w=>[w,{wallet:w,lots:[],head:0,unaged:0n,receivedUnaged:0n,outgoing:0n}]));
  for(const a of opening){const s=states.get(a.owner);if(s)s.unaged+=amount(a.atomicAmount)}
+ // Optional audit of holder state immediately BEFORE each observed payment.
+ // This does not validate the obligation, eligibility, or payout amount.
+ const checks=paymentChecks??[],paymentStates=[];
+ check(Array.isArray(checks)&&checks.length<=10000,'Payment checkpoint bound');
+ if(paymentChecks!==undefined)check(nat(openingSlot)&&nat(openingAsOf)&&nat(closingSlot)&&closingSlot>=openingSlot&&openingAsOf<=asOf,'Missing payment checkpoint interval');
+ let previous=null,checkIndex=0,work=0;
+ const compare=(a,b)=>a.slot-b.slot||a.order-b.order;
+ const paymentIds=new Set();
+ for(const p of checks){
+  check(sig(p.signature)&&nat(p.slot)&&nat(p.order)&&nat(p.time)&&p.slot>openingSlot&&p.slot<=closingSlot&&p.time>=openingAsOf&&p.time<=asOf&&(!previous||(compare(previous,p)<0&&previous.time<=p.time&&(previous.slot!==p.slot||previous.time===p.time)))&&!paymentIds.has(p.signature)&&Array.isArray(p.wallets)&&p.wallets.length>0&&p.wallets.length<=5000&&p.wallets.every(addr)&&new Set(p.wallets).size===p.wallets.length,'Invalid or unordered payment checkpoint');
+  paymentIds.add(p.signature);previous=p;
+ }
+ const capture=p=>{
+  const wallets=p.wallets.map(wallet=>{
+   check(++work<=1000000,'Payment holder audit work bound');
+   const s=states.get(wallet);if(!s)return {wallet,observedHolderAtPayment:null};
+   let self=0n,sponsored=0n,weight=0n;
+   for(let i=s.head;i<s.lots.length;i++){
+    check(++work<=1000000,'Payment holder audit work bound');
+    const l=s.lots[i];check(l.time<=p.time,'Payment predates observed purchase');
+    if(l.kind==='self-funded-buy'){
+     self+=l.amount;weight+=l.amount*BigInt(RANKS.filter(r=>p.time-l.time>=r[0]*60000).at(-1)?.[1]??0);
+    }else sponsored+=l.amount;
+   }
+   return {wallet,observedHolderAtPayment:{observedBalanceAtomic:String(self+sponsored+s.unaged),observedSelfFundedAtomic:String(self),observedSponsoredAtomic:String(sponsored),unagedAtomic:String(s.unaged),observedSelfFundedWeightTimes100:String(weight),holdingAgeVerified:false,eligibleWeight:'0'}};
+  });
+  paymentStates.push({signature:p.signature,wallets});
+ };
  let lastSlot=-1,lastOrder=-1,lastTime=-1;
  const seen=new Set();
  function remove(s,n){
@@ -93,6 +121,14 @@ export function replayClassifiedHolderLots({network,mode,opening,closing,observa
  }
  for(const o of observations){
   check(sig(o.signature)&&!seen.has(o.signature)&&nat(o.slot)&&nat(o.order)&&nat(o.time)&&o.time>=lastTime&&o.time<=asOf&&(o.slot>lastSlot||(o.slot===lastSlot&&o.order>lastOrder))&&Array.isArray(o.moves),'Duplicate or unordered holder observation');
+  while(checkIndex<checks.length&&compare(checks[checkIndex],o)<=0){
+   const p=checks[checkIndex++],same=compare(p,o)===0;
+   check(p.time>=lastTime&&p.time<=o.time&&(p.slot!==lastSlot||p.time===lastTime)&&(p.slot!==o.slot||p.time===o.time)&&(!same||(p.signature===o.signature&&o.moves.length===0)),'Conflicting payment/holder receipt ordering');
+   capture(p);
+  }
+  // If both journals contain a signature, they must agree on its position;
+  // a payment cannot also have a holder-affecting token movement.
+  if(paymentIds.has(o.signature))check(paymentStates.at(-1)?.signature===o.signature&&o.moves.length===0&&compare(checks[checkIndex-1],o)===0,'Conflicting payment holder receipt');
   seen.add(o.signature);lastSlot=o.slot;lastOrder=o.order;lastTime=o.time;
   const c=o.classification;
   check(c&&['self-funded-buy','sponsored-buy','treasury-buyback','sell-fixture','direct-transfer','treasury-delivery','non-holder'].includes(c.kind)&&(c.kind!=='sell-fixture'||mode==='fixture-only'),'Unclassified or unsupported holder event');
@@ -109,6 +145,9 @@ export function replayClassifiedHolderLots({network,mode,opening,closing,observa
    }
   }
  }
+ while(checkIndex<checks.length){
+  const p=checks[checkIndex++];check(p.time>=lastTime&&(p.slot!==lastSlot||p.time===lastTime),'Conflicting payment/holder receipt ordering');capture(p);
+ }
  // Every closing balance is compared to observed lot and non-purchase inventory.
  const totals=new Map();for(const a of closing)totals.set(a.owner,(totals.get(a.owner)??0n)+amount(a.atomicAmount));
  const holders=[...states.values()].map(s=>{
@@ -122,7 +161,7 @@ export function replayClassifiedHolderLots({network,mode,opening,closing,observa
   });
   return {wallet:s.wallet,observedClosingAtomic:String(closingAmount),observedSelfFundedAtomic:String(self),observedSponsoredAtomic:String(sponsored),unagedAtomic:String(s.unaged),receivedUnagedAtomic:String(s.receivedUnaged),outgoingAtomic:String(s.outgoing),observedWeightTimes100:String(power),observedSelfFundedWeightTimes100:String(selfPower),eligibleWeight:'0',holdingAgeVerified:false,eligibleTraderVerified:false,lots};
  });
- return {network,mode,status:'observed-lots-consistent-not-eligibility',asOf,observedReceiptCount:seen.size,holders,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,spendableTokenAmount:'0',cursorCommitted:false,transactionsSent:0};
+ return {network,mode,status:'observed-lots-consistent-not-eligibility',asOf,observedReceiptCount:seen.size,holders,...(paymentChecks!==undefined?{paymentStates}:{}),completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,spendableTokenAmount:'0',cursorCommitted:false,transactionsSent:0};
 }
 export function reviewHolderLotHistory({network,mode,mint,supplyAtomic,opening,openingSlot,receipts,genesis=false,trackedOwners,buyScopes,treasury,asOf,includeObservations=false}){
  check(network==='devnet'&&['read-only','fixture-only'].includes(mode)&&addr(treasury)&&Array.isArray(trackedOwners)&&!trackedOwners.includes(treasury)&&Array.isArray(buyScopes)&&buyScopes.length>0&&buyScopes.length<=2&&buyScopes.every(s=>['dbc','damm'].includes(s.route)&&s.network===network&&s.mode==='read-only'&&s.mint===mint&&s.treasury===treasury&&s.decimals===6)&&new Set(buyScopes.map(s=>s.route)).size===buyScopes.length,'Invalid pinned holder review scope');

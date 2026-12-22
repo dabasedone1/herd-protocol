@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {mkdir,lstat,open,readFile,rename,unlink,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {readAlignedObservationEvidence} from './aligned-observation-review.mjs';
+import {replayClassifiedHolderLots} from './holder-lot-review.mjs';
 import {devnetTransactionLink,readFixedDevnetPage} from './devnet-read-model.mjs';
 
 const check=(v,m)=>{if(!v)throw Error(m)};
@@ -27,6 +28,11 @@ export async function derivePairedDevnetProjection(input){
  const walletRows=new Map(h.summary.holders.map(x=>[x.wallet,{holder:x,payouts:[],airdrops:[],observedBuys:[]}]));
  const wallet=w=>{if(!walletRows.has(w)){check(walletRows.size<HISTORY_LIMIT,'Read-model wallet bound');walletRows.set(w,{holder:null,payouts:[],airdrops:[],observedBuys:[]})}return walletRows.get(w)};
  const drops=new Map(),converted=new Set();
+ // Reconcile receipt-time holder observations in one chronological replay.
+ // An absent owner is not a zero balance; the holder cohort is bounded.
+ const paymentChecks=m.observations.filter(o=>o.kind==='expected-reward').map(o=>({signature:o.signature,slot:o.slot,order:o.order,time:o.time,wallets:o.payments.map(p=>p.wallet)}));
+ const paymentAudit=replayClassifiedHolderLots({network:'devnet',mode:'read-only',opening:h.config.opening.accounts,closing:h.checkpoint.accounts,observations:h.observations,trackedOwners:h.config.trackedOwners,asOf:h.checkpoint.asOf,openingSlot:h.config.opening.slot,openingAsOf:h.config.opening.asOf,closingSlot:h.checkpoint.slot,paymentChecks});
+ const paymentStates=new Map(paymentAudit.paymentStates.map(p=>[p.signature,new Map(p.wallets.map(w=>[w.wallet,w.observedHolderAtPayment]))]));
  let count=0;
  const add=(key,x)=>{check(++count<=HISTORY_LIMIT,'Read-model history bound');histories[key].push(x);return x};
  for(const o of m.observations){
@@ -42,7 +48,7 @@ export async function derivePairedDevnetProjection(input){
    activity('airdrop',null,decimal(o.deliveredTokenAtomic));
    activity('delivery fee',String(BigInt(o.transactionFeeLamports)+BigInt(o.rentLamports)),null);
   }else if(o.kind==='expected-reward'){
-   for(const p of o.payments){const row=add('payouts',{...base,round:null,wallet:p.wallet,lamports:p.lamports});wallet(p.wallet).payouts.push(row)}
+   for(const p of o.payments){const row=add('payouts',{...base,round:null,wallet:p.wallet,lamports:p.lamports,observedHolderAtPayment:paymentStates.get(o.signature).get(p.wallet)});wallet(p.wallet).payouts.push(row)}
    add('observedPaymentBatches',{...base,number:null,paidLamports:o.paidLamports,wallets:o.payments.length});
    activity('payout',o.paidLamports,null);
   }else if(o.kind==='fixed-external-custody-proof'){

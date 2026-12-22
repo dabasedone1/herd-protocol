@@ -43,3 +43,34 @@ test('narrow raw existing-account direct transfer is reconciled and never create
  const r=reviewHolderLotHistory(base);assert.equal(r.classifiedHolderReceipts,1);assert.equal(r.holders[0].observedClosingAtomic,'70000000');assert.equal(r.holders[1].unagedAtomic,'30000000');assert.equal(r.holders[1].observedWeightTimes100,'0');
  const bad=structuredClone(receipt);bad.tx.meta.postBalances[0]--;assert.throws(()=>reviewHolderLotHistory({...base,receipts:[bad]}),/Unclassified holder-affecting/);
 });
+
+test('payment observation uses only prior purchases, excludes gifts and sponsored weight, and distinguishes untracked owners',()=>{
+ const paymentChecks=[
+  {signature:'R'.repeat(64),slot:2,order:1,time:30*60000,wallets:[A,B,T]},
+  {signature:'S'.repeat(64),slot:5,order:1,time:32*60000,wallets:[A]},
+  {signature:'U'.repeat(64),slot:7,order:0,time:60*60000,wallets:[A]}
+ ];
+ const config={...input,paymentChecks,openingSlot:0,openingAsOf:0,closingSlot:7};
+ const r=replayClassifiedHolderLots(config);
+ const a=r.paymentStates[0].wallets;
+ assert.deepEqual(a[0].observedHolderAtPayment,{observedBalanceAtomic:'90',observedSelfFundedAtomic:'70',observedSponsoredAtomic:'0',unagedAtomic:'20',observedSelfFundedWeightTimes100:'3750',holdingAgeVerified:false,eligibleWeight:'0'});
+ assert.equal(a[1].observedHolderAtPayment.observedBalanceAtomic,'0');
+ assert.equal(a[2].observedHolderAtPayment,null);
+ assert.equal(r.paymentStates[1].wallets[0].observedHolderAtPayment.observedSelfFundedAtomic,'60');
+ assert.equal(r.paymentStates[1].wallets[0].observedHolderAtPayment.unagedAtomic,'30');
+ assert.equal(r.paymentStates[2].wallets[0].observedHolderAtPayment.observedSelfFundedWeightTimes100,'5750');
+ assert.equal(r.holders[0].eligibleWeight,'0');assert.equal(r.transactionsSent,0);
+ for(const mutate of [
+  f=>f.paymentChecks[1].signature=f.paymentChecks[0].signature,
+  f=>f.paymentChecks[0].wallets.push(A),
+  f=>f.paymentChecks.reverse(),
+  f=>f.paymentChecks[0].order=0,
+  f=>f.paymentChecks[0].signature=f.observations[0].signature,
+  f=>f.paymentChecks[1].time++,
+  f=>f.paymentChecks[2].slot=8,
+  f=>f.paymentChecks[0].slot=0
+ ]){const f=structuredClone(config);mutate(f);assert.throws(()=>replayClassifiedHolderLots(f))}
+ const sponsored=structuredClone(config);sponsored.observations[1].classification.kind='sponsored-buy';
+ const c=replayClassifiedHolderLots(sponsored).paymentStates[0].wallets[0].observedHolderAtPayment;
+ assert.equal(c.observedSponsoredAtomic,'40');assert.equal(c.observedSelfFundedAtomic,'30');assert.equal(c.observedSelfFundedWeightTimes100,'3750');
+});
