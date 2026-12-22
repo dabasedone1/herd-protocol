@@ -2,14 +2,14 @@
 import {openSync,closeSync,fstatSync,readSync,lstatSync,realpathSync,constants,mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {dirname,resolve,join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {readAuditedCandidateQueue} from '../planner/candidate-inventory.mjs';
+import {CANDIDATE_LIMITS,readAuditedCandidateQueue} from '../planner/candidate-inventory.mjs';
 import {reviewAlignedCandidateFunding,reviewFixedImportedFunding,reviewReservedAlignedCandidateFunding} from '../planner/candidate-funding-review.mjs';
 import {reviewFundedCandidateObservation,reviewReservedFundedCandidateObservation} from '../planner/candidate-delivery-review.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
-const MAX_BYTES=256*1024*1024;
+
 const hash=b=>createHash('sha256').update(b).digest('hex');
 function readSnapshot(path,manifest){
- check(manifest&&typeof manifest.sha256==='string'&&/^[a-f0-9]{64}$/.test(manifest.sha256)&&Number.isSafeInteger(manifest.bytes)&&manifest.bytes>0&&manifest.bytes<=MAX_BYTES&&Number.isSafeInteger(manifest.candidates)&&manifest.candidates>0&&manifest.candidates<=100000,'Independently verified transfer manifest required');
+ check(manifest&&typeof manifest.sha256==='string'&&/^[a-f0-9]{64}$/.test(manifest.sha256)&&Number.isSafeInteger(manifest.bytes)&&manifest.bytes>0&&manifest.bytes<=CANDIDATE_LIMITS.snapshotBytes&&Number.isSafeInteger(manifest.candidates)&&manifest.candidates>0&&manifest.candidates<=CANDIDATE_LIMITS.activeRows,'Independently verified transfer manifest required');
  const p=resolve(path),dir=dirname(p),d=lstatSync(dir);
  check(d.isDirectory()&&realpathSync(dir)===dir&&(d.mode&0o077)===0,'Private staging directory required');
  // A transfer receipt pins a standalone SQLite file, not a live WAL database.

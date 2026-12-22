@@ -15,19 +15,22 @@ const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const ordered=x=>Array.isArray(x)?x.map(ordered):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,ordered(x[k])])):x;
 const B58='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-export function canonicalWallet(x){
- if(typeof x!=='string'||x.length<32||x.length>44)return false;
+function canonicalBase58(x,size,min,max){
+ if(typeof x!=='string'||x.length<min||x.length>max)return false;
  let n=0n;for(const c of x){const i=B58.indexOf(c);if(i<0)return false;n=n*58n+BigInt(i)}
  let leading=0;while(x[leading]==='1')leading++;
  const bytes=n===0n?0:Math.ceil(n.toString(2).length/8);
- return leading+bytes===32;
+ return leading+bytes===size;
 }
+export function canonicalWallet(x){return canonicalBase58(x,32,32,44)}
+
 const custody=[TESTNET.treasury,TESTNET.mint,TESTNET.dbc,TESTNET.damm,TESTNET.quote,...TESTNET.holders,SIGNER_SCOPE.address,SIGNER_SCOPE.treasury,SIGNER_SCOPE.mint,SIGNER_SCOPE.pool,
  '11111111111111111111111111111111'];
 const fixedExcluded=[...new Set(custody)];
 const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json'.split(',');
 const candidateOnly='candidate only; onchain payout eligibility, optout and delivery checks pending';
-const MAX_BYTES=96*1024*1024,MAX_ROWS=100000,MAX_PERSISTED=200000;
+export const CANDIDATE_LIMITS=Object.freeze({csvBytes:192*1024*1024,activeRows:160000,persistedRows:200000,snapshotBytes:256*1024*1024});
+const {csvBytes:MAX_BYTES,activeRows:MAX_ROWS,persistedRows:MAX_PERSISTED}=CANDIDATE_LIMITS;
 const trackerSource=x=>typeof x==='string'&&/^https:\/\/www\.solanatracker\.io\/leaderboard\/(pnl|axiom|fomo|pumpfun|gmgn|photon|terminal|bloom)$/.test(x);
 const thriveVenue=x=>typeof x==='string'?(/^https:\/\/thrive\.fi\/leaderboards\/(photon|bloom)$/.exec(x)?.[1]??null):null;
 const dedgeSource=x=>x==='https://app.dedge.pro/wallets';
@@ -184,35 +187,73 @@ function activityOnlyAge({cohort,asOf,platforms,activity,hours,priority,profit,w
  return Number(hours);
 }
 
-// Strict RFC-style quotes, CRLF/LF, escaped quotes. Do not interpret formulas,
-// source URLs, addresses or embedded evidence as executable input.
-function* csvRows(text){
- let row=[],field='',quoted=false,ended=false;
- function add(){check(field.length<=32768&&row.length<header.length,'Invalid CSV field extent');row.push(field);field='';ended=false}
- for(let i=0;i<text.length;i++){
-  const c=text[i];
-  if(quoted){if(c==='"'){if(text[i+1]==='"'){field+='"';i++}else{quoted=false;ended=true}}else field+=c;continue}
-  if(c===','||c==='\n'||c==='\r'){add();if(c!==','){if(c==='\r'){check(text[i+1]==='\n','Invalid CSV line ending');i++}yield row;row=[]}continue}
-  if(c==='"'){check(field===''&&!ended,'Unexpected CSV quote');quoted=true;continue}
-  check(!ended&&c!=='\0','Unexpected CSV characters');field+=c;
+// Reported archive observations are research metadata only. No provider
+// signature or asset claim is promoted to finalized devnet evidence.
+const archiveCohort=x=>/^new candidate \d{4}-\d{2}-\d{2}; (Shrine decoded swap|SolNook reported creator sale)$/.exec(x)?.[1]??null;
+const archiveOnly='candidate only; payout eligibility, optout, delivery, onchain account and behavior checks pending';
+const shrineProtocols=new Set(['PUMPSWAP','METEORA','PUMPFUN','METEORA_DBC','PUMPFUN_MAYHEM','BONK','STONKFUN']);
+const shrineEvidence='fee payer agrees with tradersInvolved and breakdown.trader; provider decoded swap; not independently verified on-chain';
+const solNookUrl='https://huggingface.co/datasets/fengwbd/solana-pumpfun-unbiased-ticks';
+const solNookCaveat='provider recorded creator sale, not independently confirmed on-chain; pool total_swaps is not wallet trade count; curated nonrepresentative sample; rapid creator exits may be bots or serial launchers; PnL and recipient eligibility unknown';
+const u64Positive=x=>typeof x==='string'&&/^[1-9]\d{0,19}$/.test(x)&&BigInt(x)<2n**64n;
+const isoTime=x=>typeof x==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(x)&&date(x.slice(0,10))&&Number.isFinite(Date.parse(x));
+function archiveAge({cohort,asOf,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,score,status},e){
+ const kind=archiveCohort(cohort),age=Number(hours);
+ check(kind&&date(asOf)&&cohort===`new candidate ${asOf}; ${kind}`&&numeric(hours)&&age<=720&&profit==='unknown; no PnL or cost basis'&&[window,volume,pnl,profitPlatform,sourceRank,trades,score].every(x=>x==='')&&status===archiveOnly,'Invalid provider archive candidate research row');
+ const day=Date.parse(asOf)-8*3600000;
+ const expectedPriority=age<=24?'within 24h at observation':age<=168?'within 7d at observation':age<=336?'within 14d at observation':'within 30d at observation';
+ check(priority===expectedPriority,'Provider archive age priority mismatch');
+ if(kind==='Shrine decoded swap'){
+  const match=/^https:\/\/replay\.shrine\.trade\/pump\/(\d{4})\/(\d{2})\/(\d{2})\/(\d{2})\.jsonl\.zst$/.exec(url);
+  const datePart=match?match.slice(1,4).join('-'):'',hour=match?Number(match[4]):-1;
+  const start=Date.parse(datePart)+hour*3600000;
+  check(match&&date(datePart)&&hour>=0&&hour<24&&exactKeys(e,['source','signature','slot','timestamp','action','protocol','mint','pool','quoteMint','tokenAmountRaw','quoteAmountRaw','evidence'])&&e.source===url&&canonicalBase58(e.signature,64,64,88)&&nat(e.slot)&&e.slot>0&&nat(e.timestamp)&&e.timestamp*1000>=start&&e.timestamp*1000<start+3600000&&['buy','sell'].includes(e.action)&&shrineProtocols.has(e.protocol)&&platforms===e.protocol+'; Shrine provider reported'&&sort==='latest matched signer/trader swap first'&&canonicalWallet(e.pool)&&canonicalWallet(e.quoteMint)&&u64Positive(e.tokenAmountRaw)&&u64Positive(e.quoteAmountRaw)&&e.evidence===shrineEvidence,'Invalid Shrine archive evidence');
+  // BONK rows may explicitly omit the provider asset identifier. Empty
+  // means unknown, not a valid mint; only independent devnet screening can
+  // supply real chain evidence. Reject every nonempty malformed identifier.
+  check(canonicalWallet(e.mint)||(e.protocol==='BONK'&&e.mint===''),'Invalid Shrine reported mint');
+  check(isoTime(activity)&&Date.parse(activity)===e.timestamp*1000&&start+7200000>=day&&start+7200000<day+86400000&&Math.abs(age-(start+7200000-e.timestamp*1000)/3600000)<=0.000050001,'Inconsistent Shrine reported time/age');
+ }else{
+  check(url===solNookUrl&&platforms==='Pump.fun; SolNook provider reported'&&sort==='latest reported creator sale first'&&exactKeys(e,['source','source_dataset','source_revision','archive_date_utc','creator_sale_within_60s','creator_first_sell_ms','token_mint','curve','launch_at_utc','pool_total_swaps','coverage_caveat'])&&e.source===url&&e.source_dataset==='SolNook curated 500-row daily Pump.fun launch samples'&&/^[a-f0-9]{40}$/.test(e.source_revision)&&date(e.archive_date_utc)&&isoTime(e.launch_at_utc)&&[0,86400000].includes(Date.parse(e.archive_date_utc)-Date.parse(e.launch_at_utc.slice(0,10)))&&e.creator_sale_within_60s===true&&nat(e.creator_first_sell_ms)&&e.creator_first_sell_ms<=60000&&canonicalWallet(e.token_mint)&&canonicalWallet(e.curve)&&nat(e.pool_total_swaps)&&e.pool_total_swaps>0&&e.coverage_caveat===solNookCaveat,'Invalid SolNook archive evidence');
+  const suffix=' (estimated from launch time + first sell ms)',time=activity.endsWith(suffix)?activity.slice(0,-suffix.length):'';
+  const sale=Date.parse(e.launch_at_utc)+e.creator_first_sell_ms,reference=day+12*3600000;
+  check(isoTime(time)&&Math.abs(Date.parse(time)-sale)<=1&&reference>=sale&&Math.abs(age-(reference-sale)/3600000)<=0.000500001,'Inconsistent SolNook estimated sale time/age');
  }
- check(!quoted,'Unterminated CSV quote');if(row.length||field.length||ended){add();yield row}
+ return age;
 }
-export function parseCandidateInventory(bytes){
- check(Buffer.isBuffer(bytes)&&bytes.length>0&&bytes.length<=MAX_BYTES,'Invalid candidate CSV size');
- const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes),lines=csvRows(text),first=lines.next().value;
+// Strict streaming CSV, with quote and CRLF state carried across decoded
+// chunks. Bound fields while building them, not after attacker-sized text.
+function* csvRows(chunks){
+ let row=[],field='',quoted=false,ended=false,cr=false;
+ function add(){check(row.length<header.length,'Invalid CSV field extent');row.push(field);field='';ended=false}
+ function append(c){check(c!=='\0'&&field.length<32768,'Invalid CSV field extent');field+=c}
+ for(const text of chunks)for(const c of text){
+  if(cr){check(c==='\n','Invalid CSV line ending');cr=false;continue}
+  if(quoted){if(c==='"'){quoted=false;ended=true}else append(c);continue}
+  if(ended&&c==='"'){append(c);quoted=true;ended=false;continue}
+  if(c===','||c==='\n'||c==='\r'){add();if(c!==','){cr=c==='\r';yield row;row=[]}continue}
+  if(c==='"'){check(field===''&&!ended,'Unexpected CSV quote');quoted=true;continue}
+  check(!ended,'Unexpected CSV characters');append(c);
+ }
+ check(!quoted&&!cr,'Unterminated CSV quote or line ending');if(row.length||field.length||ended){add();yield row}
+}
+const CHUNK_BYTES=256*1024;
+function* decodedBytes(chunks){const decoder=new TextDecoder('utf-8',{fatal:true});for(const bytes of chunks)yield decoder.decode(bytes,{stream:true});yield decoder.decode()}
+function parseCandidateRows(chunks){
+ const lines=csvRows(decodedBytes(chunks)),first=lines.next().value;
  check(JSON.stringify(first)===JSON.stringify(header),'Unexpected research inventory schema');
- const rows=[],wallets=new Set(),ranks=new Set();
+ const rows=[],wallets=new Set(),ranks=new Set();let maxRank=0;
  for(const a of lines){
   check(a.length===header.length&&rows.length<MAX_ROWS,'Invalid candidate row count');
   const [rank,w,cohort,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,asOf,score,status,evidence]=a;
   check(positiveInt(rank)&&Number(rank)<=MAX_ROWS&&!ranks.has(Number(rank))&&canonicalWallet(w)&&!wallets.has(w),'Noncanonical wallet or duplicate wallet/rank');
-  const broad=broadCohort(cohort),recent=recentCohort(cohort),radar=radarCohort(cohort),activityOnly=activityCohort(cohort);
-  check(activityOnly||radar||recent||broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
+  const broad=broadCohort(cohort),recent=recentCohort(cohort),radar=radarCohort(cohort),activityOnly=activityCohort(cohort),archive=archiveCohort(cohort);
+  check(archive||activityOnly||radar||recent||broad||['new candidate this collection','previously saved prelaunch candidate'].includes(cohort)&&safeText(platforms)&&(trackerSource(url)?/^\d+[mhd]$/.test(activity):safeText(activity))&&numeric(hours)&&Number(hours)<=2160&&(['within 24h','within 7d','within 30d'].includes(priority)||thriveVenue(url)&&priority==='7d board; conservative age within 30d'||dedgeSource(url)&&priority===dedgePriority)&&safeText(profit)&&(!window||positiveInt(window)&&Number(window)<=90)&&(dedgeSource(url)?volume===''&&pnl==='':numeric(volume)&&numeric(pnl))&&safeText(profitPlatform)&&positiveInt(sourceRank)&&(dedgeSource(url)?sort==='net_sol_15d':['realized','win','roi','volume','trades','tokens'].includes(sort))&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&source(url)&&date(asOf)&&numeric(score)&&status===candidateOnly,'Invalid or non-candidate research row');
   if(broad)check(positiveInt(sourceRank)&&['win','tokens','trades'].includes(sort)&&/^\d+(?:\.\d+)?[KMB]?$/.test(trades)&&status===candidateOnly,'Invalid broad candidate-only research row');
-  const extra=JSON.parse(evidence);
+  let extra;try{extra=JSON.parse(evidence)}catch{throw Error("Invalid candidate supplemental JSON")}
   let activityHours=Number(hours);
-  if(activityOnly)activityHours=activityOnlyAge({cohort,asOf,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,score,status},extra);
+  if(archive)activityHours=archiveAge({cohort,asOf,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,score,status},extra);
+  else if(activityOnly)activityHours=activityOnlyAge({cohort,asOf,platforms,activity,hours,priority,profit,window,volume,pnl,profitPlatform,sourceRank,sort,trades,url,score,status},extra);
   else if(radar)check(validRadarRow({w,cohort,url,asOf,platforms,profitPlatform,activity,hours,priority,profit,window,volume,pnl,sourceRank,sort,trades,score,status},extra),'Invalid SolRadar candidate research evidence');
   else {
   check(Array.isArray(extra)&&extra.length<=100&&extra.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&(Object.hasOwn(x,'board_or_report_updated_utc')?recentProviderEvidence(x,w):source(x.source)&&date(x.observed_date_Bali)&&(!thriveVenue(x.source)||validThriveEvidence(x))&&(!dedgeSource(x.source)||validDedgeEvidence(x)))),'Invalid candidate supplemental evidence');
@@ -222,10 +263,15 @@ export function parseCandidateInventory(bytes){
   if(!recent&&dedgeSource(url))check(extra.some(e=>matchingDedgePrimary(e,{url,asOf,activity,hours,priority,profit,window,volume,pnl,sort,trades,sourceRank,platforms,profitPlatform})),'Missing matching cached SOL research evidence');
   }
   rows.push({wallet:w,rank:Number(rank),score:Number(score),source:url,observedDate:asOf,activityHours,rowDigest:hash(JSON.stringify(a))});
-  ranks.add(Number(rank));wallets.add(w);
+  ranks.add(Number(rank));wallets.add(w);maxRank=Math.max(maxRank,Number(rank));
  }
- check(rows.length>0&&Math.max(...ranks)===rows.length,'Ranks must form a complete contiguous checkpoint');
- return {digest:hash(bytes),rows};
+ check(rows.length>0&&maxRank===rows.length,'Ranks must form a complete contiguous checkpoint');
+ return rows;
+}
+export function parseCandidateInventory(bytes){
+ check(Buffer.isBuffer(bytes)&&bytes.length>0&&bytes.length<=MAX_BYTES,'Invalid candidate CSV size');
+ function* chunks(){for(let at=0;at<bytes.length;at+=CHUNK_BYTES)yield bytes.subarray(at,at+CHUNK_BYTES)}
+ return {digest:hash(bytes),rows:parseCandidateRows(chunks())};
 }
 function privateParent(path){const parent=dirname(resolve(path)),s=lstatSync(parent);check(s.isDirectory()&&(s.mode&0o077)===0&&realpathSync(parent)===parent,'Private candidate database directory required')}
 function open(path){
@@ -272,10 +318,11 @@ export function readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSo
  let parsed;
  try{
   const f=fstatSync(fd);check(f.isFile()&&f.size>0&&f.size<=MAX_BYTES&&(!requirePrivateSource||((f.mode&0o077)===0&&f.nlink===1)),'Bounded private regular CSV required');
-  const bytes=Buffer.alloc(f.size);let at=0;while(at<bytes.length){const n=readSync(fd,bytes,at,bytes.length-at,at);check(n>0,'Candidate source shortened during read');at+=n}
-  const end=fstatSync(fd);check(end.size===f.size&&end.mtimeMs===f.mtimeMs&&end.ctimeMs===f.ctimeMs,'Candidate source changed during read');
-  if(expectedDigest!==undefined)check(hash(bytes)===expectedDigest,'Candidate checkpoint digest mismatch');
-  parsed=parseCandidateInventory(bytes);
+  const digest=createHash('sha256'),buffer=Buffer.alloc(CHUNK_BYTES);
+  function* chunks(){let at=0;while(at<f.size){const n=readSync(fd,buffer,0,Math.min(buffer.length,f.size-at),at);check(n>0,'Candidate source shortened during read');at+=n;const part=buffer.subarray(0,n);digest.update(part);yield part}}
+  const rows=parseCandidateRows(chunks()),end=fstatSync(fd);check(end.size===f.size&&end.mtimeMs===f.mtimeMs&&end.ctimeMs===f.ctimeMs,'Candidate source changed during read');
+  const actual=digest.digest('hex');if(expectedDigest!==undefined)check(actual===expectedDigest,'Candidate checkpoint digest mismatch');
+  parsed={digest:actual,rows};
  }finally{closeSync(fd)}
  return parsed;
 }
@@ -312,7 +359,7 @@ function auditCandidateSnapshot(path,input,{csvPath,revision,expectedDigest,expe
  const parsed=readCandidateCheckpoint(csvPath,{expectedDigest,requirePrivateSource:true});
  const expected=expectedExclusions(expectedExclusionRevision,expectedInitialCustodyWallets,expectedAdditionalExclusions);
  privateParent(path);const f=lstatSync(path);
- check(f.isFile()&&f.nlink===1&&(f.mode&0o077)===0&&f.size>0&&f.size<=256*1024*1024,'Private bounded unlinked candidate database required');
+ check(f.isFile()&&f.nlink===1&&(f.mode&0o077)===0&&f.size>0&&f.size<=CANDIDATE_LIMITS.snapshotBytes,'Private bounded unlinked candidate database required');
  const db=new DatabaseSync(path,{readOnly:true});
  try{
   db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');

@@ -2,7 +2,7 @@
 import {lstatSync,realpathSync,existsSync} from 'node:fs';
 import {dirname,resolve,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {initializeCandidateInventory,importCandidateInventory,readCandidateInventory,readCandidateCheckpoint} from '../planner/candidate-inventory.mjs';
+import {CANDIDATE_LIMITS,initializeCandidateInventory,importCandidateInventory,readCandidateInventory,readCandidateCheckpoint} from '../planner/candidate-inventory.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const repo=realpathSync(fileURLToPath(new URL('..',import.meta.url)));
 function privatePath(raw){
@@ -27,7 +27,7 @@ function run(args){
  check(/^[A-Za-z0-9_-]{1,100}$/.test(scope.campaign)&&/^[1-9][0-9]*$/.test(revisionText)&&Number.isSafeInteger(revision)&&/^[a-f0-9]{64}$/.test(expectedDigest),'Invalid transfer manifest');
  const db=privatePath(flags.get('--db')),csvPath=privatePath(flags.get('--csv'));
  check(db!==csvPath,'Separate database and checkpoint required');
- const f=lstatSync(csvPath);check(f.isFile()&&f.nlink===1&&(f.mode&0o077)===0&&f.size>0&&f.size<=96*1024*1024,'Private bounded checkpoint required');
+ const f=lstatSync(csvPath);check(f.isFile()&&f.nlink===1&&(f.mode&0o077)===0&&f.size>0&&f.size<=CANDIDATE_LIMITS.csvBytes,'Private bounded checkpoint required');
  if(existsSync(db)){const d=lstatSync(db);check(d.isFile()&&d.nlink===1&&(d.mode&0o077)===0,'Private unlinked database required')}
  if(initialize){
   check(!existsSync(db),'Initialization never overwrites an existing database');

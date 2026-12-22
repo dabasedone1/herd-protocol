@@ -283,3 +283,17 @@ and simulation before authorization; no actual message size or live fee
 quote is asserted by this arithmetic. The actual archived claim/purchase
 positive integration checks the resulting one-wallet reserve; the 5,000
 recipient capacity and packet bounds are synthetic.
+
+Provider archive imports accept explicitly attributed Shrine decoded swaps and
+SolNook reported creator-sale estimates as candidate-only observations. The
+source-hour and reported time/age must agree; dataset partitions can be the launch UTC date
+or its following day. Empty BONK asset identifiers remain unknown,
+never verified mints. No inferred PnL, volume, individual pool-wide trade count
+or eligibility is admitted. The bounded streaming UTF-8 parser accepts up to
+192 MiB and 160,000 distinct contiguous ranks (200,000 persisted historical
+rows; 256 MiB standalone SQLite staging limit), hashes the same open descriptor
+and preserves the independently pinned checkpoint digest. These are research
+records, not devnet history or a permission to deliver tokens.
+The offline import CLI and staged snapshot bridge share these bounds.
+A 125,724-row synthetic test exercises the full verified staged-queue bridge,
+reopen, replay and pagination. This does not activate a recipient queue.

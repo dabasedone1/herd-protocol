@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TESTNET} from '../analytics.mjs';
 import {canonicalWallet,parseCandidateInventory,initializeCandidateInventory,importCandidateInventory,auditCandidateInventory,readAuditedCandidateQueue,readCandidateInventory,appendCandidateExclusions,readCandidatePage,readImportedCandidateObservationPage,previewImportedCandidateFixtures} from './candidate-inventory.mjs';
+import {readStagedCandidateQueue} from '../ops/staged-candidate-bridge.mjs';
 import {initializeDiscoveryIndex,ingestDiscoveryFixture} from './discovery-index.mjs';
 import {initializeDeliveryExclusions,appendDeliveryFixtures,readDeliveryExclusions} from './delivery-exclusion-index.mjs';
 const scope={network:'devnet',mode:'candidate-only',campaign:'fixture'};
@@ -158,15 +159,19 @@ test('operator-pinned private initial custody exclusions are verified independen
  assert.throws(()=>auditCandidateInventory(path,scope,{...opts,expectedInitialCustodyWallets:[...initial,TESTNET.treasury]}),/Invalid private initial custody/);
  assert.equal(readCandidatePage(path,scope).rows[0].wallet,wallet(499));
 });
-test('40,497 distinct synthetic research wallets, bounded pagination, bulk replay and restart',t=>{
- const {dir,path,put}=setup(t),wallets=Array.from({length:40497},(_,i)=>wallet(i));
- const x=put(wallets,1);assert.equal(x.candidates,40497);assert.equal(x.eligibleRecipients,0);
- const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);const audited=auditCandidateInventory(path,scope,{csvPath,revision:1,expectedDigest:x.digest});assert.equal(audited.activeRowsVerified,40497);assert.equal(audited.eligibleRecipients,0);
- const queue=readAuditedCandidateQueue(path,scope,{csvPath,revision:1,expectedDigest:x.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]});assert.equal(queue.rows.length,40497);assert.equal(new Set(queue.rows.map(r=>r.wallet)).size,40497);
+test('125,724 distinct synthetic research wallets, bounded pagination, bulk replay and restart',t=>{
+ const {dir,path,put}=setup(t),wallets=Array.from({length:125724},(_,i)=>wallet(i));
+ const x=put(wallets,1);assert.equal(x.candidates,125724);assert.equal(x.eligibleRecipients,0);
+ const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);const audited=auditCandidateInventory(path,scope,{csvPath,revision:1,expectedDigest:x.digest});assert.equal(audited.activeRowsVerified,125724);assert.equal(audited.eligibleRecipients,0);
+ const queue=readAuditedCandidateQueue(path,scope,{csvPath,revision:1,expectedDigest:x.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]});assert.equal(queue.rows.length,125724);assert.equal(new Set(queue.rows.map(r=>r.wallet)).size,125724);
+ const manifest={sha256:createHash('sha256').update(readFileSync(path)).digest('hex'),bytes:statSync(path).size,candidates:125724};
+ const checkpoint={csvPath,revision:1,expectedDigest:x.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]};
+ const staged=readStagedCandidateQueue(path,scope,{manifest,checkpoint});assert.equal(staged.status.activeRowsVerified,125724);assert.equal(staged.status.eligibleRecipients,0);assert.equal(staged.status.transactionsSent,0);assert.deepEqual(staged.rows,queue.rows);
+ assert.throws(()=>readStagedCandidateQueue(path,scope,{manifest:{...manifest,candidates:160001},checkpoint}),/manifest/);
  assert.equal(put(wallets,1).inserted,0);
  let afterRank=0,seen=new Set(),next;
  do{const p=readCandidatePage(path,scope,{limit:5000,afterRank,revision:x.revision,exclusionRevision:x.exclusionRevision});assert(p.rows.length<=5000);for(const r of p.rows){assert(!seen.has(r.wallet));seen.add(r.wallet)}next=p.nextRank;afterRank=next??0}while(next!==null);
- assert.equal(seen.size,40497);assert.equal(readCandidateInventory(path,scope).transactionsSent,0);
+ assert.equal(seen.size,125724);assert.equal(readCandidateInventory(path,scope).transactionsSent,0);
 });
 const TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 function delivered(w){
@@ -355,4 +360,46 @@ test('explicit ascending and descending 14D activity-only sort companion binds t
  const r=put(ws,2,edit);assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);assert.equal(put(ws,2,edit).inserted,0);
  const csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
  assert.equal(auditCandidateInventory(path,scope,{csvPath,revision:2,expectedDigest:r.digest}).activeRowsVerified,3);
+});
+
+test('provider archive candidates stay research-only and reject overclaims',()=>{
+ const url='https://replay.shrine.trade/pump/2026/12/22/03.jsonl.zst',ts=Date.parse('2026-12-22T03:59:59Z')/1000;
+ const e={source:url,signature:'1'.repeat(64),slot:5,timestamp:ts,action:'buy',protocol:'PUMPSWAP',mint:wallet(2),pool:wallet(3),quoteMint:wallet(4),tokenAmountRaw:'100',quoteAmountRaw:'10',evidence:'fee payer agrees with tradersInvolved and breakdown.trader; provider decoded swap; not independently verified on-chain'};
+ const edit=(r,over={},primary={})=>Object.assign(r,{2:'new candidate 2026-12-22; Shrine decoded swap',3:'PUMPSWAP; Shrine provider reported',4:'2026-12-22T03:59:59+00:00',5:'1.0003',6:'within 24h at observation',7:'unknown; no PnL or cost basis',8:'',9:'',10:'',11:'',12:'',13:'latest matched signer/trader swap first',14:'',15:url,16:'2026-12-22',17:'',18:'candidate only; payout eligibility, optout, delivery, onchain account and behavior checks pending',19:JSON.stringify({...e,...over})},primary);
+ const parse=(over={},primary={})=>parseCandidateInventory(csv([wallet(1)],r=>edit(r,over,primary)));
+ assert.equal(parse().rows.length,1);
+ for(const over of [{signature:'1'},{timestamp:ts+1},{mint:''},{mint:'bad'},{pool:'bad'},{quoteAmountRaw:'18446744073709551616'},{evidence:'verified'}])assert.throws(()=>parse(over));
+ for(const p of [{5:'2'},{10:'10'},{14:'100'},{18:'eligible'}])assert.throws(()=>parse({},p));
+ assert.equal(parse({protocol:'BONK',mint:''},{3:'BONK; Shrine provider reported'}).rows.length,1);
+ const source='https://huggingface.co/datasets/fengwbd/solana-pumpfun-unbiased-ticks';
+ const sale={source,source_dataset:'SolNook curated 500-row daily Pump.fun launch samples',source_revision:'a'.repeat(40),archive_date_utc:'2026-12-21',creator_sale_within_60s:true,creator_first_sell_ms:987,token_mint:wallet(2),curve:wallet(3),launch_at_utc:'2026-12-21T23:53:10.550455126Z',pool_total_swaps:23,coverage_caveat:'provider recorded creator sale, not independently confirmed on-chain; pool total_swaps is not wallet trade count; curated nonrepresentative sample; rapid creator exits may be bots or serial launchers; PnL and recipient eligibility unknown'};
+ const sol=(over={},p={})=>parseCandidateInventory(csv([wallet(1)],r=>edit(r,{}, {2:'new candidate 2026-12-22; SolNook reported creator sale',3:'Pump.fun; SolNook provider reported',4:'2026-12-21T23:53:11.537455+00:00 (estimated from launch time + first sell ms)',5:'4.113',13:'latest reported creator sale first',15:source,19:JSON.stringify({...sale,...over}),...p})));
+ assert.equal(sol().rows.length,1);
+ assert.equal(sol({archive_date_utc:'2026-12-22'}).rows.length,1);
+ assert.throws(()=>sol({archive_date_utc:'2026-12-20'}));
+ for(const over of [{source_revision:'bad'},{creator_first_sell_ms:60001},{creator_sale_within_60s:false},{token_mint:'bad'},{archive_date_utc:'2026-12-10'}])assert.throws(()=>sol(over));
+ for(const p of [{5:'1'},{14:'23'},{18:'eligible'}])assert.throws(()=>sol({},p));
+});
+
+test('streaming CSV preserves escaped quotes, CRLF and multibyte text across exact chunk boundaries',()=>{
+ const boundary=256*1024,ws=Array.from({length:10},(_,i)=>wallet(99000+i));
+ function generate(marker,field,adjust=0){
+  const fixture=csv(ws,(r,i)=>{if(i<8)r[19]=' '.repeat(30000)+'[]';if(i===8)r[19]=' '.repeat(adjust)+'[]';if(i===9&&field!==null)r[field]=marker});
+  return fixture;
+ }
+ // The same input is valid regardless of where a delimiter or UTF-8 sequence
+ // crosses the fixed-size reader boundary. Tune only harmless JSON whitespace.
+ for(const [marker,field,needle] of [['x"y',3,Buffer.from('""')],['xéy',3,Buffer.from('é')],['',null,Buffer.from('\r\n')]]){
+  const start=generate(marker,field);
+  const location=start.lastIndexOf(needle);
+  const padding=boundary-1-location;assert(padding>=0&&padding<32760);
+  const bytes=generate(marker,field,padding);
+  assert(bytes.subarray(boundary-1,boundary-1+needle.length).equals(needle));
+  const result=parseCandidateInventory(bytes);assert.equal(result.rows.length,10);
+  assert.equal(result.digest,createHash('sha256').update(bytes).digest('hex'));
+  if(field===null){const bad=Buffer.from(bytes);bad[boundary]=0x20;assert.throws(()=>parseCandidateInventory(bad),/line ending/)}
+  if(marker.includes('é')){const bad=Buffer.from(bytes);bad[boundary]=0xff;assert.throws(()=>parseCandidateInventory(bad))}
+ }
+ assert.throws(()=>parseCandidateInventory(csv([wallet(1)],r=>r[19]=' '.repeat(32768)+'[]')),/field extent/);
+ assert.throws(()=>parseCandidateInventory(csv([wallet(1)],r=>r[19]='[not-json]')),/Invalid candidate supplemental JSON/);
 });
