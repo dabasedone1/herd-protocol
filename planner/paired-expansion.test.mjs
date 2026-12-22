@@ -76,6 +76,27 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const prior=await initializeDevnetReadModel(privateModel,pair),priorExpected=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pair);
  initializeIndexedDevnetModel(indexed,indexScope);
  await advanceCheckpointBoundDevnetModel(indexed,indexScope,pair,{prior:null,next:priorExpected});
+ const {startPrivateDevnetArchive}=await import('../ops/private-devnet-archive.mjs');
+ const token='fixture-only-private-archive-token-v1';
+ await assert.rejects(startPrivateDevnetArchive({file:indexed,scope:{...indexScope,network:'mainnet-beta'},expected:priorExpected,token}),/Private devnet/);
+ await assert.rejects(startPrivateDevnetArchive({file:indexed,scope:{...indexScope,mint:treasury},expected:priorExpected,token}),/scope mismatch/i);
+ await assert.rejects(startPrivateDevnetArchive({file:indexed,scope:indexScope,expected:{...priorExpected,contentDigest:'0'.repeat(64)},token}),/content mismatch/);
+ const archive=await startPrivateDevnetArchive({file:indexed,scope:indexScope,expected:priorExpected,token});t.after(()=>archive.close());
+ const request=(server,path,options={})=>fetch(server.url+path,{headers:{authorization:'Bearer '+token},...options});
+ const path=(kind,pin,extra='')=>'/private/devnet/v1/archive/'+kind+'?viewDigest='+pin.viewDigest+extra;
+ const priorPath=path('analytics',priorExpected);
+ assert.equal((await request(archive,priorPath,{headers:{}})).status,401);
+ assert.equal((await request(archive,priorPath,{headers:{authorization:'Bearer wrong'}})).status,401);
+ assert.equal((await request(archive,priorPath,{method:'POST'})).status,405);
+ assert.equal((await request(archive,priorPath,{headers:{authorization:'Bearer '+token,origin:'https://example.test'}})).status,403);
+ assert.equal((await request(archive,priorPath,{headers:{authorization:'Bearer '+token,'x-forwarded-for':'127.0.0.1'}})).status,403);
+ assert.equal((await request(archive,'/public/v1/analytics')).status,404);
+ assert.equal((await request(archive,'/private/devnet/v1/archive/analytics')).status,409);
+ assert.equal((await request(archive,priorPath+'&viewDigest='+priorExpected.viewDigest)).status,400);
+ const priorResponse=await request(archive,priorPath);assert.equal(priorResponse.status,200);
+ assert.equal(priorResponse.headers.get('cache-control'),'no-store');
+ const priorData=await priorResponse.json();assert.equal(priorData.archive.live,false);assert.equal(priorData.archive.updatedAt,null);
+ assert.equal(priorData.data.treasury.observedClaimedLamports,'7920000');
  const priorH=await readHolderCursorEvidence(pair.holderDir,s),priorM=await readMixedCursorEvidence(pair.mixedDir,s);
  // Invalid descriptors fail even before any RPC, leaving both cursors unchanged.
  const invalid=rpc(drop);await assert.rejects(run(invalid,[delivery],[{...expansion[0],account:treasury}]),/aliases a mixed index/);assert.deepEqual(invalid.calls,[]);
@@ -119,6 +140,35 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.deepEqual(reader.readAnalytics(),analytics);assert.deepEqual(reader.readWallet(recipient),view.readWallet(recipient));
  assert.equal(reader.readHistory('airdrops').rows[0].signature,drop.signature);assert.equal(reader.readHistory('payouts').rows[0].signature,reward.signature);
  assert.equal(reader.readAnalytics().publicFeedEligible,false);
+ // The retained previous witness cannot silently adopt the newer generation.
+ assert.equal((await request(archive,priorPath)).status,503);
+ assert.equal((await request(archive,path('analytics',expected))).status,409);
+ await assert.rejects(startPrivateDevnetArchive({file:indexed,scope:indexScope,expected:priorExpected,token}),/checkpoint mismatch/);
+ const updated=await startPrivateDevnetArchive({file:indexed,scope:indexScope,expected,token});t.after(()=>updated.close());
+ const analyticsPath=path('analytics',expected),data=await (await request(updated,analyticsPath)).json();
+ assert.deepEqual(data.data,analytics);assert.equal(data.archive.contentDigest,expected.contentDigest);
+ assert.equal(data.archive.publicFeedEligible,false);assert.equal(data.archive.transactionsSent,0);
+ assert.equal((await request(updated,priorPath)).status,409);
+ const walletPath=path('wallet',expected,'&address='+recipient);
+ const fetchedWallet=await (await request(updated,walletPath)).json();assert.deepEqual(fetchedWallet.data,view.readWallet(recipient));
+ assert.equal((await request(updated,path('wallet',expected,'&address='+('A'.repeat(32))))).status,400);
+ assert.equal((await request(updated,path('wallet',expected,'&address='+SYSTEM))).status,404);
+ for(const args of ['&kind=ledger&limit=101','&kind=ledger&offset=-1','&kind=ledger&limit=01','&kind=unknown','&kind=ledger&extra=1'])
+  assert.equal((await request(updated,path('history',expected,args))).status,400);
+ const rows=[];let offset=0;
+ do{
+  const res=await request(updated,path('history',expected,'&kind=ledger&limit=1&offset='+offset));assert.equal(res.status,200);
+  const page=(await res.json()).data;assert.equal(page.viewDigest,expected.viewDigest);
+  assert.equal(page.rows.length,1);assert.equal(page.rows[0].transactionUrl,'https://explorer.solana.com/tx/'+page.rows[0].signature+'?cluster=devnet');
+  rows.push(...page.rows);offset=page.nextOffset;
+ }while(offset!==null);
+ assert.deepEqual(rows,analytics.history.ledger);
+ const payoutPage=(await (await request(updated,path('wallet-history',expected,'&address='+recipient+'&kind=payouts&limit=1'))).json()).data;
+ assert.equal(payoutPage.rows[0].signature,reward.signature);assert.equal(payoutPage.rows[0].lamports,'4200000');
+ const lookups=await Promise.all(Array.from({length:64},()=>request(updated,walletPath)));
+ assert(lookups.every(r=>r.status===200));const bodies=await Promise.all(lookups.map(r=>r.json()));
+ assert(bodies.every(x=>x.archive.viewDigest===expected.viewDigest&&x.data.records.observedPaidLamports==='4200000'));
+ await updated.close();await archive.close();
 });
 
 // Actual historical signed anchor messages, synthetic closing RPC window:

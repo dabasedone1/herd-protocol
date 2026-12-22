@@ -188,3 +188,46 @@ integrity after opening. The archive integration uses actual historical
 claim and purchase payloads with synthetic opening and account history.
 An authenticated latest production checkpoint and approval are required
 before connecting any public feed.
+
+### Private loopback devnet archive transport
+
+`ops/private-devnet-archive.mjs` is an isolated rehearsal of authenticated
+tracker reads, **not** a production publisher or a live devnet service.
+`startPrivateDevnetArchive({file, scope, expected, token, port: 0})` opens the
+private indexed DB read-only, audits it against the separately retained
+checkpoint and binds only to IPv4 loopback. It has no command-line startup,
+environment-variable configuration, Railway integration, signing, or RPC.
+The caller explicitly supplies a separate local bearer token (32–256 printable
+non-space characters); it is never returned in the URL or logged. Close the
+returned handle after the local rehearsal. Do not forward/proxy this port,
+use the production public-feed token, or connect it to the public Site.
+
+Only four GET paths exist under `/private/devnet/v1/archive/`:
+`analytics`, `wallet`, `history`, and `wallet-history`.
+Every request requires the reviewed `viewDigest` query value and bearer auth.
+Wallet addresses must be canonical 32-byte keys; history pages additionally
+require `kind` and accept a canonical `offset` and `limit` (1–100).
+Unknown/duplicate query fields, cross-origin/proxy requests, non-loopback
+hosts and production routes are rejected. No raw receipt export or candidate
+inventory is loaded by the adapter. Responses are capped at 512,000 bytes
+and marked no-store. The envelope repeats the exact checkpoint, scope and
+observation time with `updatedAt: null`, `live: false`, false history/source
+authentication and public-feed/transaction flags. Existing explorer links
+are checked for canonical signed-receipt identifiers and the explicit
+devnet cluster; unverified lots have no transaction link.
+
+An old pinned server refuses a replacement generation rather than silently
+updating its checkpoint. Reopen only after independent review of the new
+generation. Historic observation time is never refreshed, so this cannot
+satisfy a current public tracker freshness gate.
+
+The integration test compares actual archived claim, buyback, delivery and
+reward receipt payloads with the paired indexed read-model and local
+authenticated tracker responses using synthetic account/snapshot/index
+observations. It also checks scope, auth, pagination, transaction links,
+old-generation rejection and 64 concurrent local lookups. The separate
+40,497-wallet test constructs an entirely synthetic independent fixture
+commitment, exercises bounded 100+5 row pagination, 64 distinct concurrent
+lookups and rejection of rewritten rows and wrong-cluster links. This is
+load/contract evidence, not 40,497 actual holders or an independently
+authenticated settlement ledger. Production feed remains strictly separate.
