@@ -1,7 +1,7 @@
 // Private receipt-backed acquisition accounting, never a spend authorization.
 // All positive quantities are accounting observations, not spendable assets.
 import {readCandidateInventory,readCandidatePage,readAuditedCandidateQueue} from './candidate-inventory.mjs';
-import {readDeliveryExclusions} from './delivery-exclusion-index.mjs';
+import {readDeliveryExclusions,auditDeliveryExclusionCoverage} from './delivery-exclusion-index.mjs';
 import {readAlignedObservationEvidence} from './aligned-observation-review.mjs';
 import {auditFixedAnalyticsBuys} from './fixed-analytics-buy-audit.mjs';
 import {auditFixedSelfPaidClaims} from './fixed-self-paid-claims.mjs';
@@ -9,6 +9,7 @@ import {auditFixedPacketCosts,auditFixedDeliveryPairs,readFixedDeliveryObservati
 import {baselineFeePolicy,splitPolicyFee} from './fee-policy.mjs';
 import {MAX_RECIPIENTS,planAirdrop} from '../airdrop-plan.mjs';
 import {TESTNET} from '../analytics.mjs';
+import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
 
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
@@ -61,9 +62,10 @@ export function compareObservedAcquisition({network,mode,observations,closingInv
 // Read the same private candidate revision through bounded pages. Require every
 // observed finalized recipient to appear in the existing exclusion index.
 // Never return the candidate addresses in this aggregate review.
-function compareQueue({inventoryPath,inventoryScope,deliveryPath,deliveryScope,candidateCheckpoint},review,requireCheckpoint=false){
+function compareQueue({inventoryPath,inventoryScope,deliveryPath,deliveryScope,candidateCheckpoint},review,requireCheckpoint=false,deliveryAudit=null){
  const audited=requireCheckpoint?readAuditedCandidateQueue(inventoryPath,inventoryScope,candidateCheckpoint):null;
- const before=audited?.status??readCandidateInventory(inventoryPath,inventoryScope),d=readDeliveryExclusions(deliveryPath,deliveryScope),blocked=new Set(d.excludedWallets);
+ const readDelivery=()=>deliveryAudit?auditDeliveryExclusionCoverage(deliveryPath,deliveryScope,deliveryAudit):readDeliveryExclusions(deliveryPath,deliveryScope);
+ const before=audited?.status??readCandidateInventory(inventoryPath,inventoryScope),d=readDelivery(),blocked=new Set(d.excludedWallets);
  check(before.revision!==null,'Missing private candidate revision');
  const missing=review.observedDeliveryWallets.filter(w=>!blocked.has(w)).length;
  let count=0,excluded=0,afterRank=0;
@@ -71,7 +73,7 @@ function compareQueue({inventoryPath,inventoryScope,deliveryPath,deliveryScope,c
   const page=readCandidatePage(inventoryPath,inventoryScope,{limit:5000,afterRank,revision:before.revision,exclusionRevision:before.exclusionRevision});
   count+=page.rows.length;excluded+=page.rows.filter(x=>blocked.has(x.wallet)).length;afterRank=page.nextRank;
  }while(afterRank!==null);
- const end=readDeliveryExclusions(deliveryPath,deliveryScope);
+ const end=readDelivery();
  check(count===before.pendingCandidates&&(audited||JSON.stringify(before)===JSON.stringify(readCandidateInventory(inventoryPath,inventoryScope)))&&JSON.stringify(d)===JSON.stringify(end),'Candidate or delivery review changed');
  const {observedDeliveryWallets,...facts}=review;
  const maxByTokens=amount(review.remainingObservedAcquiredRaw)/tokenPerWallet;
@@ -80,9 +82,46 @@ function compareQueue({inventoryPath,inventoryScope,deliveryPath,deliveryScope,c
   observationTokenCeiling:missing||d.repeatDeliveryCount||review.observedRepeatDeliveries?0:Number(min(min(maxByTokens,BigInt(count-excluded)),BigInt(MAX_RECIPIENTS))),observedDeliveryIndexRepeats:d.repeatDeliveryCount,...safety};
 }
 
+// Conservative count-only arithmetic over already reviewed pair evidence.
+// Never add credits from campaign opening balances. The acquisition review
+// already subtracts actually observed charges: retain only the *difference*
+// to the original reservation in that ledger, avoiding double subtraction.
+// Additionally protect the full remaining reward allocation in native custody.
+export function capReservationCoverage(funding,reservation){
+ check(funding?.status==='aligned-acquisition-observations-not-authorization'&&funding.network==='devnet'&&funding.mode==='read-only'&&funding.eligibleRecipients===0&&funding.transactionsSent===0&&funding.spendableLamports==='0'&&funding.spendableTokenAmount==='0'&&reservation?.network==='devnet'&&reservation.mode==='read-only'&&['paired-unresolved-reservations-retained','paired-reservation-observations-matched-not-authorization'].includes(reservation.status)&&reservation.reservationReleaseAuthorized===false&&reservation.retryAuthorized===false&&reservation.transactionsSent===0&&reservation.eligibleRecipients===0&&reservation.spendableLamports==='0'&&reservation.spendableTokenAmount==='0','Reviewed paired reservation coverage required');
+ check(funding.watermark===reservation.pairedWatermark&&funding.asOf===reservation.pairedAsOf&&funding.mixedChecksum===reservation.mixedChecksum&&funding.holderChecksum===reservation.holderChecksum,'Funding and reservation pair checkpoint mismatch');
+ const fields=['rewardPrincipalLamports','rewardFeeLamports','airdropDeliveryLamports','inventoryRaw'],balances={};
+ for(const k of fields){
+  const opening=amount(reservation.opening[k]),original=amount(reservation.reserved[k]),spent=amount(reservation.observed[k]),unreserved=amount(reservation.unreservedAccounting[k]);
+  check(spent<=original&&original+unreserved===opening,'Reservation accounting mismatch');
+  balances[k]={opening,original,spent,unreserved,held:original-spent};
+ }
+ const d=balances.airdropDeliveryLamports,i=balances.inventoryRaw;
+ const rewardHold=balances.rewardPrincipalLamports.opening-balances.rewardPrincipalLamports.spent+balances.rewardFeeLamports.opening-balances.rewardFeeLamports.spent;
+ const budget=min(min(max0(amount(funding.remainingAccountingLamports)-d.held),d.unreserved),max0(amount(funding.observedTreasuryLamports)-rewardHold-d.held));
+ const acquired=min(min(max0(amount(funding.remainingObservedAcquiredRaw)-i.held),i.unreserved),max0(amount(funding.closingInventoryRaw)-i.held));
+ check(nat(reservation.unresolvedReservationCount)&&nat(reservation.nextWindowNotBefore)&&nat(funding.observationTokenCeiling)&&funding.observationTokenCeiling<=MAX_RECIPIENTS&&((reservation.unresolvedReservationCount>0)===(reservation.status==='paired-unresolved-reservations-retained')),'Invalid reservation coverage extent');
+ const blocked=reservation.unresolvedReservationCount>0||reservation.nextWindowNotBefore>reservation.pairedAsOf;
+ return {...funding,reservationCheckpointVerified:true,reservationCampaignDigest:reservation.campaignDigest,reservationCoverageStatus:reservation.unresolvedReservationCount?'unresolved-reservations-retained':blocked?'previous-reservation-window-not-closed':'bounded-by-original-reservations',unresolvedReservationCount:reservation.unresolvedReservationCount,
+  retainedDeliveryCeilingLamports:String(d.held),retainedInventoryCeilingRaw:String(i.held),retainedRewardBudgetLamports:String(rewardHold),
+  remainingAccountingLamports:String(blocked?0n:budget),remainingObservedAcquiredRaw:String(blocked?0n:acquired),
+  observationTokenCeiling:blocked||budget===0n?0:Number(min(BigInt(funding.observationTokenCeiling),acquired/tokenPerWallet)),...safety};
+}
+function reservationInput(input){
+ const guard=structuredClone(input.reservationReview);
+ check(guard&&Object.keys(guard).length===3&&guard.reservation&&guard.expectedPair&&typeof guard.expectedDeliveryRevision==='string'&&/^[a-f0-9]{64}$/.test(guard.expectedDeliveryRevision)&&input.deliveryScope?.campaign===input.campaign,'Independent reservation, paired and delivery exclusion pins required');
+ const paired={network:input.network,mode:input.mode,campaign:input.campaign,mixedDir:input.mixedDir,holderDir:input.holderDir};
+ return {guard,read:()=>reviewReservedPairedObservations({reservation:guard.reservation,paired,expectedPair:guard.expectedPair})};
+}
+export async function reviewReservedAlignedCandidateFunding(input){
+ check(input?.reservationReview!==undefined,'Independent reservation coverage required');
+ return reviewAlignedCandidateFunding(input);
+}
 export async function reviewAlignedCandidateFunding(input){
  check(input?.network==='devnet'&&input.mode==='read-only'&&nat(input.asOf),'Devnet aligned candidate review only');
- input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint)};
+ input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),reservationReview:structuredClone(input.reservationReview)};
+ const reserved=input.reservationReview===undefined?null:reservationInput(input);
+ const reservation=reserved?await reserved.read():null;
  const reviewedAcquisitionSignatures=structuredClone(input.reviewedAcquisitionSignatures);
  const {mixed,holder,report}=await readAlignedObservationEvidence(input);
  const source=mixed.config.claimScopes[0].baseReceiver,treasury=holder.config.treasury,mint=holder.config.mint,d=input.deliveryScope;
@@ -91,12 +130,16 @@ export async function reviewAlignedCandidateFunding(input){
  const acquisitions=mixed.observations.filter(x=>x.kind==='treasury-buyback');
  check(Array.isArray(reviewedAcquisitionSignatures)&&reviewedAcquisitionSignatures.length===acquisitions.length&&new Set(reviewedAcquisitionSignatures).size===acquisitions.length&&acquisitions.every(o=>reviewedAcquisitionSignatures.includes(o.signature)&&o.baseAccount===source&&o.wallet===treasury),'Unreviewed treasury purchase or unpinned buyback inventory');
  const reviewed=compareObservedAcquisition({...safety,observations:mixed.observations,closingInventoryRaw:report.observedInventoryAtomic});
- const result=compareQueue(input,reviewed,true);
+ const deliveryAudit=reserved?{expectedRevision:reserved.guard.expectedDeliveryRevision,observations:mixed.observations.filter(x=>x.kind==='expected-delivery'),priorDeliveredWallets:reserved.guard.reservation.descriptor.priorDeliveredWallets}:null;
+ if(reservation)check(mixed.checksum===reservation.mixedChecksum&&holder.checksum===reservation.holderChecksum&&report.watermark===reservation.pairedWatermark&&report.asOf===reservation.pairedAsOf,'Reservation and acquisition observation checkpoint mismatch');
+ const result=compareQueue(input,reviewed,true,deliveryAudit);
  const end=await readAlignedObservationEvidence(input);
  check(end.mixed.checksum===mixed.checksum&&end.holder.checksum===holder.checksum,'Aligned acquisition history advanced during review');
  // Candidate/receipt snapshots may change while the async journal reads run.
- const final=compareQueue(input,reviewed,true);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
- return {...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum};
+ if(reserved)check(JSON.stringify(await reserved.read())===JSON.stringify(reservation),'Reservation coverage changed during funding review');
+ const final=compareQueue(input,reviewed,true,deliveryAudit);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
+ const funding={...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum};
+ return reservation?capReservationCoverage(funding,reservation):funding;
 }
 
 // Exact historical operator export; opt-in local receipt exclusion import.

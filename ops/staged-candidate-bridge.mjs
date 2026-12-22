@@ -3,8 +3,8 @@ import {openSync,closeSync,fstatSync,readSync,lstatSync,realpathSync,constants,m
 import {dirname,resolve,join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {readAuditedCandidateQueue} from '../planner/candidate-inventory.mjs';
-import {reviewAlignedCandidateFunding,reviewFixedImportedFunding} from '../planner/candidate-funding-review.mjs';
-import {reviewFundedCandidateObservation} from '../planner/candidate-delivery-review.mjs';
+import {reviewAlignedCandidateFunding,reviewFixedImportedFunding,reviewReservedAlignedCandidateFunding} from '../planner/candidate-funding-review.mjs';
+import {reviewFundedCandidateObservation,reviewReservedFundedCandidateObservation} from '../planner/candidate-delivery-review.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const MAX_BYTES=256*1024*1024;
 const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -77,4 +77,11 @@ export function reviewStagedFundedObservation(input,transfer){
 }
 export function reviewStagedFixedFunding(input,transfer,bundle){
  return reviewStage(input,transfer,opts=>reviewFixedImportedFunding(opts,bundle));
+}
+
+export function reviewStagedReservedAlignedFunding(input,transfer){
+ return reviewStage(input,transfer,reviewReservedAlignedCandidateFunding);
+}
+export function reviewStagedReservedFundedObservation(input,transfer){
+ return reviewStage(input,transfer,reviewReservedFundedCandidateObservation);
 }

@@ -92,8 +92,7 @@ export function importFixedDeliveryHistory(path,input,bundle,campaign){
  check(hash(scope(input))===hash(scope(fixed.scope)),'Fixed delivery campaign scope mismatch');
  return append(path,input,[fixed.receipt],'operator-fixed-export');
 }
-export function readDeliveryExclusions(path,input){
- return use(path,input,(db,s)=>tx(db,false,()=>{
+function summarizeDeliveryIndex(db,s){
   const receipts=db.prepare('SELECT signature,fingerprint,recipient_count FROM receipts ORDER BY signature LIMIT 200001').all();
   check(receipts.length<=200000,'Delivery history capacity exceeded');
   const count=db.prepare('SELECT COUNT(*) AS n FROM deliveries').get().n;
@@ -105,5 +104,30 @@ export function readDeliveryExclusions(path,input){
   const rows=db.prepare('SELECT wallet,COUNT(*) AS n FROM deliveries GROUP BY wallet ORDER BY wallet LIMIT 200001').all();
   check(rows.length<=200000,'Delivery exclusion capacity exceeded');
   return {network:'devnet',mode:s.mode,campaign:s.campaign,mint:s.mint,treasury:s.treasury,receiptCount:receipts.length,deliveryCount:count,repeatDeliveryCount:count-rows.length,excludedWallets:rows.map(r=>r.wallet),revision:revision.digest('hex'),rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
+}
+export function readDeliveryExclusions(path,input){
+ return use(path,input,(db,s)=>tx(db,false,()=>summarizeDeliveryIndex(db,s)));
+}
+// Independent exclusion pin and exact current paired delivery membership in
+// the same read transaction. Older pinned wallets need conservative exclusion;
+// newer deliveries need the exact signature, position and destination rows.
+export function auditDeliveryExclusionCoverage(path,input,{expectedRevision,observations,priorDeliveredWallets}={}){
+ check(input?.network==='devnet'&&input.mode==='read-only'&&typeof expectedRevision==='string'&&/^[a-f0-9]{64}$/.test(expectedRevision)&&Array.isArray(observations)&&observations.length<=10000&&Array.isArray(priorDeliveredWallets)&&priorDeliveredWallets.length<=200000&&new Set(priorDeliveredWallets).size===priorDeliveredWallets.length,'Independent delivery exclusion checkpoint required');
+ return use(path,input,(db,s)=>tx(db,false,()=>{
+  const summary=summarizeDeliveryIndex(db,s);
+  check(summary.revision===expectedRevision,'Delivery exclusion checkpoint mismatch or rollback');
+  const excluded=new Set(summary.excludedWallets);
+  check(priorDeliveredWallets.every(w=>excluded.has(w)),'Prior delivered wallet missing from exclusion index');
+  const get=db.prepare('SELECT slot,time,source_kind,recipient_count FROM receipts WHERE signature=?'),recipients=db.prepare('SELECT wallet,destination FROM deliveries WHERE signature=? ORDER BY wallet');
+  const seen=new Set();let total=0;
+  for(const o of observations){
+   check(o?.kind==='expected-delivery'&&base58(o.signature,64,88)&&!seen.has(o.signature)&&uint(o.slot)&&uint(o.time)&&Array.isArray(o.recipients)&&o.recipients.length>0&&o.recipients.length<=5000,'Invalid paired delivery exclusion observation');
+   seen.add(o.signature);total+=o.recipients.length;check(total<=100000,'Delivery exclusion audit work bound');
+   const saved=get.get(o.signature);
+   check(saved&&saved.slot===o.slot&&saved.time===o.time&&['observed-rpc','operator-fixed-export'].includes(saved.source_kind)&&saved.recipient_count===o.recipients.length,'Paired delivery receipt missing or mismatched in exclusion index');
+   const list=recipients.all(o.signature).map(r=>[r.wallet,r.destination]),expected=o.recipients.map(r=>[r.wallet,r.destination]).sort((a,b)=>sort(a[0],b[0]));
+   check(JSON.stringify(list)===JSON.stringify(expected),'Paired delivery recipient/destination exclusion mismatch');
+  }
+  return summary;
  }));
 }

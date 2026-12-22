@@ -10,6 +10,7 @@ import {TESTNET,TEST_RECEIPTS} from '../analytics.mjs';
 import {inspectFixedBundle} from './fixed-receipt-reconcile.mjs';
 import {reservedSettlementManifestDigest} from './reserved-settlement-review.mjs';
 import {calculateReservedReviewCheckpoint,initializeReservedReviewJournal,appendReservedReviewObservations} from './reserved-settlement-checkpoint.mjs';
+import {initializeDeliveryExclusions,appendObservedDeliveryReceipts,readDeliveryExclusions,auditDeliveryExclusionCoverage} from './delivery-exclusion-index.mjs';
 import {reservedCampaignDigest,reviewReservedCampaign,inspectReservedCampaign} from './reserved-campaign-review.mjs';
 
 const scope={network:'devnet',mode:'read-only',treasury:TESTNET.treasury,mint:TESTNET.mint,source:'544aigGfkYjeFqhdYY83bwfUNuTGjwxKCwQXFDtDYcw4'};
@@ -87,6 +88,15 @@ test('actual historical delivery then two reward windows cross-check independent
  const holder=[{signature:mixed[0].signature,slot:mixed[0].slot,order:mixed[0].order,time:mixed[0].time,receiptDigest:mixed[0].receiptDigest}];
  const input={reserved:details.receipts,mixed,holder,openingAt,openingSlot:obs[0].slot-1,watermark:obs[2].slot,asOf:ranked.expectation.expiresAt};
  assert.equal(compareReservedPaymentEvidence(input),3);
+ const dir=mkdtempSync(join(tmpdir(),'herd-exclusion-audit-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const index=join(dir,'delivery.sqlite'),deliveryScope={...scope,campaign:'historical-reservation-review',payer:scope.treasury};
+ initializeDeliveryExclusions(index,deliveryScope);
+ appendObservedDeliveryReceipts(index,deliveryScope,[{...obs[0],time:obs[0].tx.blockTime*1000,finalized:true}]);
+ const expectedRevision=readDeliveryExclusions(index,deliveryScope).revision;
+ const audit={expectedRevision,observations:[mixed[0]],priorDeliveredWallets:[TESTNET.holders[0]]};
+ const resultIndex=auditDeliveryExclusionCoverage(index,deliveryScope,audit);assert.equal(resultIndex.deliveryCount,1);assert.equal(resultIndex.transactionsSent,0);
+ for(const patch of [{expectedRevision:'0'.repeat(64)},{priorDeliveredWallets:[TESTNET.holders[1]]},{observations:[{...mixed[0],slot:mixed[0].slot+1}]},{observations:[{...mixed[0],time:mixed[0].time+1000}]},{observations:[{...mixed[0],recipients:[{wallet:TESTNET.holders[0],destination:TESTNET.treasury}]}]}])assert.throws(()=>auditDeliveryExclusionCoverage(index,deliveryScope,{...audit,...patch}));
+
  for(const mutate of [
   x=>x.mixed.pop(),x=>x.mixed.push({...x.mixed[2],signature:sig('buyback')}),
   x=>x.mixed.push(x.mixed[0]),x=>x.mixed[0].receiptDigest='0'.repeat(64),

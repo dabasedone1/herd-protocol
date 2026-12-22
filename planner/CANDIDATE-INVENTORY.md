@@ -241,3 +241,25 @@ All three schemas require blank PnL/volume/score and explicitly pending
 eligibility, and the exact original evidence remains in the private CSV.
 Unrecognized schemas and inconsistent or inflated evidence fail closed; old
 schemas, custody exclusions, revision checks and private audit are unchanged.
+
+### Reservation-bound staged coverage (read-only devnet rehearsal)
+
+Use `reviewStagedReservedAlignedFunding` or `reviewStagedReservedFundedObservation`
+in the staged bridge. Supply an independently retained `reservationReview`
+with the campaign descriptor, its expected digest and private round directories;
+the expected paired mixed/holder checksums, watermark and observational time;
+and the exact delivery exclusion index revision. The campaign, mint, treasury
+and inventory source must agree. All prior delivered wallets and exact paired
+delivery signature/slot/time/destination rows must appear in the exclusion index.
+Pins must come from retained external evidence rather than the stores under review.
+
+The preview holds unused original delivery and inventory ceilings and all unspent
+reward funding, caps observed acquisition coverage by the remaining original
+campaign budgets, and returns zero coverage before RPC if any reservation is
+unresolved or the previous window is not closed at the paired watermark. It
+cannot release or retry a reservation, spend, designate eligibility, or initiate
+a purchase or delivery. No private candidate rows are returned. Legacy unguarded
+reviews remain diagnostics only. Tests use the archived operator claim, purchase
+and delivery receipts with synthetic clocks, openings and account observations;
+these do not authenticate the RPC source, prove complete history or authorize
+production use.
