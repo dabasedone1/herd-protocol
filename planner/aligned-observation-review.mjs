@@ -68,9 +68,12 @@ export async function readAlignedObservationEvidence({mixedDir,holderDir,...inpu
 }
 // Pin both scans to one union getMultipleAccounts context. The wrapper
 // serves only the exact subset queries of the two existing read-only cursors.
-export async function refreshAlignedObservations({mixedDir,holderDir,expectedSettlements,expandedAccounts=[],call,...input}){
+export async function refreshAlignedObservations({mixedDir,holderDir,expectedSettlements,expandedAccounts=[],expectedPriorPair,call,...input}){
  const s=scope(input);check(typeof call==='function'&&Array.isArray(expectedSettlements),'Explicit read-only pair and settlement expectations required');
- const expected=structuredClone(expectedSettlements),requestedExpansion=structuredClone(expandedAccounts),[m,h]=await readPair(mixedDir,holderDir,s);inspectScope(m,h);
+ const expected=structuredClone(expectedSettlements),requestedExpansion=structuredClone(expandedAccounts),pin=structuredClone(expectedPriorPair),[m,h]=await readPair(mixedDir,holderDir,s);inspectScope(m,h);
+ if(pin!==undefined){
+  check(pin&&Object.keys(pin).length===2&&typeof pin.mixedChecksum==='string'&&typeof pin.holderChecksum==='string'&&/^[a-f0-9]{64}$/.test(pin.mixedChecksum)&&/^[a-f0-9]{64}$/.test(pin.holderChecksum)&&pin.mixedChecksum===m.checksum&&pin.holderChecksum===h.checksum,'Independent prior paired checkpoint mismatch or rollback');
+ }
  const mc=m.config,hc=h.config,source=mc.claimScopes[0].baseReceiver;
  const expansion=validateHolderExpansion(h.checkpoint,hc.mint,requestedExpansion);
  const mixedAddresses=new Set([hc.treasury,...m.anchors.map(a=>a.address)]);
@@ -93,9 +96,9 @@ export async function refreshAlignedObservations({mixedDir,holderDir,expectedSet
  };
  // The journals remain independent. A partial success is possible; never
  // advertise a joined checkpoint until both durable readbacks reconcile.
- const mr=await refreshMixedCursor(mixedDir,{...s,expectedSettlements:expected,call:reader});
+ const mr=await refreshMixedCursor(mixedDir,{...s,expectedSettlements:expected,expectedPriorChecksum:m.checksum,call:reader});
  if(!mr.cursorCommitted)return {...resultBase(s),status:'blocked-paired-observation',reason:'mixed-refresh-blocked',mixedWatermark:mr.watermark,holderWatermark:h.checkpoint.slot};
- const hr=await refreshHolderCursor(holderDir,{...s,expandedAccounts:expansion,call:reader});
+ const hr=await refreshHolderCursor(holderDir,{...s,expandedAccounts:expansion,expectedPriorChecksum:h.checksum,call:reader});
  if(!hr.cursorCommitted)return {...resultBase(s),status:'blocked-paired-observation',reason:'holder-refresh-blocked-after-mixed',mixedWatermark:mr.watermark,holderWatermark:hr.watermark};
  check(served===2&&mr.watermark===fixed.context.slot&&hr.watermark===fixed.context.slot,'Paired refresh watermark changed');
  const [afterM,afterH]=await readPair(mixedDir,holderDir,s);

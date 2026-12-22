@@ -1,7 +1,7 @@
 // Bounded persistent devnet holder observation review. No reward allocation or custody.
 import {createHash} from 'node:crypto';
-import {mkdir,open,readFile,rename,unlink,lstat} from 'node:fs/promises';
-import {join} from 'node:path';
+import {mkdir} from 'node:fs/promises';
+import {readPrivateCursorState,withPrivateCursorWriter} from './private-cursor-store.mjs';
 import {reviewTrackedMintWindow,validateHolderExpansion} from './mint-window-review.mjs';
 import {replayMintObservations} from './mint-observation-ledger.mjs';
 import {replayClassifiedHolderLots} from './holder-lot-review.mjs';
@@ -84,25 +84,13 @@ function verify(state,expected){
  const c=config(state.config);check(c.campaign===scope(expected).campaign&&state.openingChecksum===hash(c),'Holder journal opening mismatch');
  const v=initial(c);for(const r of state.records)apply(v,c,r);const result=view(v,c);return {v,c,result};
 }
-async function load(dir){const p=join(dir,file),f=await lstat(p);check(f.isFile()&&(f.mode&0o077)===0&&f.size<=32*1024*1024,'Private bounded holder journal required');return JSON.parse(await readFile(p,'utf8'))}
-async function persist(dir,state){
- const encoded=JSON.stringify(state);check(Buffer.byteLength(encoded)<=32*1024*1024,'Holder journal size limit');
- const tmp=join(dir,file+'.tmp'),fd=await open(tmp,'wx',0o600);
- try{await fd.writeFile(encoded);await fd.sync()}finally{await fd.close()}
- await rename(tmp,join(dir,file));const parent=await open(dir,'r');try{await parent.sync()}finally{await parent.close()}
-}
-async function locked(dir,fn){
- const p=join(dir,file+'.lock'),fd=await open(p,'wx',0o600);
- try{
-  try{await lstat(join(dir,file+'.tmp'));throw Error('Interrupted holder journal write requires review')}catch(e){if(e.code!=='ENOENT')throw e}
-  return await fn();
- }finally{await fd.close();await unlink(p)}
-}
+const load=dir=>readPrivateCursorState(dir,file);
+const locked=(dir,fn)=>withPrivateCursorWriter(dir,file,'holder',fn);
 export async function initializeHolderCursor(dir,input){
  const c=config(structuredClone(input));await mkdir(dir,{recursive:true,mode:0o700});
- return locked(dir,async()=>{
-  try{await load(dir);throw Error('Holder cursor already exists')}catch(e){if(e.code!=='ENOENT')throw e}
-  const state={version:1,config:c,openingChecksum:hash(c),records:[]};await persist(dir,state);return view(initial(c),c);
+ return locked(dir,async(read,write)=>{
+  try{await read();throw Error('Holder cursor already exists')}catch(e){if(e.code!=='ENOENT')throw e}
+  const state={version:1,config:c,openingChecksum:hash(c),records:[]};await write(state);return view(initial(c),c);
  });
 }
 export async function readHolderCursor(dir,input){return verify(await load(dir),scope(input)).result}
@@ -112,10 +100,11 @@ export async function readHolderCursorEvidence(dir,input){
  return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,lineage:[state.openingChecksum,...state.records.map(r=>r.checksum)],observations:v.observations,summary:result};
 }
 export async function refreshHolderCursor(dir,input){
- const s=scope(input);check(keys(input,['network','mode','campaign','call',...(Object.hasOwn(input,'expandedAccounts')?['expandedAccounts']:[])])&&typeof input.call==='function','Read-only holder RPC adapter required');
- const call=input.call,requestedExpansion=structuredClone(Object.hasOwn(input,'expandedAccounts')?input.expandedAccounts:[]);
- return locked(dir,async()=>{
-  const state=await load(dir),{v,c,result}=verify(state,s);
+ const s=scope(input);check(keys(input,['network','mode','campaign','call',...(Object.hasOwn(input,'expandedAccounts')?['expandedAccounts']:[]),...(Object.hasOwn(input,'expectedPriorChecksum')?['expectedPriorChecksum']:[])])&&typeof input.call==='function','Read-only holder RPC adapter required');
+ const call=input.call,priorPin=input.expectedPriorChecksum,requestedExpansion=structuredClone(Object.hasOwn(input,'expandedAccounts')?input.expandedAccounts:[]);
+ return locked(dir,async(read,write)=>{
+  const state=await read(),{v,c,result}=verify(state,s);
+  if(priorPin!==undefined)check(typeof priorPin==='string'&&/^[a-f0-9]{64}$/.test(priorPin)&&priorPin===v.checksum,'Prior cursor checkpoint mismatch or rollback');
   check(state.records.length<2000,'Holder review window limit; no automatic history pruning');
   const expansion=validateHolderExpansion(v.checkpoint,c.mint,requestedExpansion);
   const r=await reviewTrackedMintWindow({...s,mint:c.mint,supplyAtomic:c.supplyAtomic,checkpoint:{slot:v.checkpoint.slot,accounts:v.checkpoint.accounts},anchors:v.anchors,expandedAccounts:expansion,...c.limits,holderReview:{treasury:c.treasury,trackedOwners:c.trackedOwners,buyScopes:c.buyScopes},call});
@@ -125,6 +114,6 @@ export async function refreshHolderCursor(dir,input){
   if(cp.slot===v.checkpoint.slot){check(!r.observedReceipts&&eq(cp,v.checkpoint)&&eq(nextAnchors,v.anchors),'Conflicting same-slot holder snapshot');return {...result,status:'unchanged'}}
   const body={checkpoint:cp,anchors:nextAnchors,observations:r.holderEvidence.observations,previousChecksum:v.checksum,...(expansion.length?{expansion}:{})},record={...body,checksum:hash(body)};
   const next={...state,records:[...state.records,record]},reviewed=verify(next,s);
-  await persist(dir,next);return {...reviewed.result,newObservedReceipts:r.observedReceipts};
+  await write(next);return {...reviewed.result,newObservedReceipts:r.observedReceipts};
  });
 }

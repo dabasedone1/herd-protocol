@@ -1,7 +1,7 @@
 // Durable observation-only mixed settlement cursor. No custody, planner credit or RPC writes.
 import {createHash} from 'node:crypto';
-import {mkdir,open,readFile,rename,unlink,lstat} from 'node:fs/promises';
-import {join} from 'node:path';
+import {mkdir} from 'node:fs/promises';
+import {readPrivateCursorState,withPrivateCursorWriter} from './private-cursor-store.mjs';
 import {TESTNET} from '../analytics.mjs';
 import {checkFixedCustodyObservation} from './fixed-custody-proof.mjs';
 import {validateSelfPaidClaimScope} from './self-paid-claim.mjs';
@@ -130,25 +130,13 @@ function verify(state,expected){
  const v=fresh(c);for(const r of state.records){applyRecord(v,c,r);check(v.count<=10000,'Mixed receipt history bound')}return {v,c};
 }
 const summary=(v,c)=>({...scope(c),status:'read-only-mixed-reconciled',watermark:v.checkpoint.slot,windows:v.windows,observedReceipts:v.count,observedCheckpoint:v.checkpoint,observedTotals:Object.fromEntries(fields.filter(k=>k!=='externalCustodyCreditLamports'||v.totals[k]>0n).map(k=>[k,String(v.totals[k])])),cursorCommitted:true,rawReceiptSourceAuthenticated:false,checkpointsSourceAuthenticated:false,completeHistoryVerified:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0});
-async function load(dir){const p=join(dir,file),f=await lstat(p);check(f.isFile()&&(f.mode&0o077)===0&&f.size<=32*1024*1024,'Private bounded mixed journal required');return JSON.parse(await readFile(p,'utf8'))}
-async function persist(dir,state){
- const encoded=JSON.stringify(state);check(Buffer.byteLength(encoded)<=32*1024*1024,'Mixed journal size limit');
- const tmp=join(dir,file+'.tmp'),fd=await open(tmp,'wx',0o600);
- try{await fd.writeFile(encoded);await fd.sync()}finally{await fd.close()}
- await rename(tmp,join(dir,file));const parent=await open(dir,'r');try{await parent.sync()}finally{await parent.close()}
-}
-async function locked(dir,fn){
- const p=join(dir,file+'.lock'),fd=await open(p,'wx',0o600);
- try{
-  try{await lstat(join(dir,file+'.tmp'));throw Error('Interrupted mixed journal write requires review')}catch(e){if(e.code!=='ENOENT')throw e}
-  return await fn();
- }finally{await fd.close();await unlink(p)}
-}
+const load=dir=>readPrivateCursorState(dir,file);
+const locked=(dir,fn)=>withPrivateCursorWriter(dir,file,'mixed',fn);
 export async function initializeMixedCursor(dir,input){
  const c=config(structuredClone(input));await mkdir(dir,{recursive:true,mode:0o700});
- return locked(dir,async()=>{
-  try{await load(dir);throw Error('Mixed cursor already exists')}catch(e){if(e.code!=='ENOENT')throw e}
-  const state={version:1,config:c,openingChecksum:hash(c),records:[]};await persist(dir,state);
+ return locked(dir,async(read,write)=>{
+  try{await read();throw Error('Mixed cursor already exists')}catch(e){if(e.code!=='ENOENT')throw e}
+  const state={version:1,config:c,openingChecksum:hash(c),records:[]};await write(state);
   return summary(fresh(c),c);
  });
 }
@@ -162,11 +150,12 @@ export async function readMixedCursorEvidence(dir,input){
  return {config:c,checkpoint:v.checkpoint,anchors:v.anchors,checksum:v.checksum,lineage:[state.openingChecksum,...state.records.map(r=>r.checksum)],observations:state.records.flatMap(r=>r.observations),summary:summary(v,c)};
 }
 export async function refreshMixedCursor(dir,input){
- const s=scope(input);check(keys(input,['network','mode','campaign','expectedSettlements','call'])&&typeof input.call==='function','Read-only mixed RPC adapter required');
+ const s=scope(input);check(keys(input,['network','mode','campaign','expectedSettlements','call',...(Object.hasOwn(input,'expectedPriorChecksum')?['expectedPriorChecksum']:[])])&&typeof input.call==='function','Read-only mixed RPC adapter required');
  // Clone review input before await; no caller mutation can change expectations.
- const requested=structuredClone(input.expectedSettlements),call=input.call;
- return locked(dir,async()=>{
-  const state=await load(dir),{v,c}=verify(state,s);
+ const requested=structuredClone(input.expectedSettlements),call=input.call,priorPin=input.expectedPriorChecksum;
+ return locked(dir,async(read,write)=>{
+  const state=await read(),{v,c}=verify(state,s);
+  if(priorPin!==undefined)check(typeof priorPin==='string'&&/^[a-f0-9]{64}$/.test(priorPin)&&priorPin===v.checksum,'Prior cursor checkpoint mismatch or rollback');
   check(state.records.length<2000,'Mixed review window limit; no automatic history pruning');
   const expected=expectations(requested,c,v.seen),close=await readSnapshot(c,v.checkpoint,call);
   const r=await reviewDualPoolHistory({...s,claimScopes:c.claimScopes,anchors:v.anchors,priorWatermark:v.checkpoint.slot,...c.limits,throughSlot:close.slot,settlementReview:{source:settlementScope(c).source,opening:v.checkpoint,closing:close,expectedSettlements:expected},call});
@@ -175,6 +164,6 @@ export async function refreshMixedCursor(dir,input){
   if(close.slot===v.checkpoint.slot){check(!r.observations.length&&!expected.length&&eq(close,v.checkpoint)&&eq(anchorList(r.candidateAnchors,close.slot),v.anchors),'Conflicting same-slot observation');return {...summary(v,c),status:'unchanged',unclassified:[]}}
   const body={closing:close,anchors:r.candidateAnchors,expected,observations:r.observations,previousChecksum:v.checksum},record={...body,checksum:hash(body)};
   const next={...state,records:[...state.records,record]},reviewed=verify(next,s);
-  await persist(dir,next);return {...summary(reviewed.v,c),newObservedReceipts:r.observations.length,unclassified:[]};
+  await write(next);return {...summary(reviewed.v,c),newObservedReceipts:r.observations.length,unclassified:[]};
  });
 }

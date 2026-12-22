@@ -2,7 +2,7 @@
 // placeholder DAMM account, anchor rows and closing snapshots are fixtures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,writeFileSync,linkSync,unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TESTNET,TEST_RECEIPTS} from '../analytics.mjs';
@@ -71,6 +71,8 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
   }};
  }
  const run=(r,expectedSettlements=[],expandedAccounts=[])=>refreshAlignedObservations({...pair,expectedSettlements,expandedAccounts,call:r.call});
+ const mixedPath=join(pair.mixedDir,'mixed-settlement-readonly.json'),holderPath=join(pair.holderDir,'holder-cursor-readonly.json');
+ const openingMixed=readFileSync(mixedPath),openingHolder=readFileSync(holderPath);
  const first=await run(rpc(buyback));assert.equal(first.status,'aligned-observations-not-eligibility');assert.equal(first.matchedReceipts,2);
  assert.equal(first.observedTotals.grossClaimLamports,'7920000');
  const prior=await initializeDevnetReadModel(privateModel,pair),priorExpected=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pair);
@@ -98,6 +100,26 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const priorData=await priorResponse.json();assert.equal(priorData.archive.live,false);assert.equal(priorData.archive.updatedAt,null);
  assert.equal(priorData.data.treasury.observedClaimedLamports,'7920000');
  const priorH=await readHolderCursorEvidence(pair.holderDir,s),priorM=await readMixedCursorEvidence(pair.mixedDir,s);
+ const priorPair={mixedChecksum:priorM.checksum,holderChecksum:priorH.checksum};
+ // Independent stale pair fails before RPC; untrusted restored files or active
+ // writer markers cannot be used to initialize an aligned private view.
+ const stale=rpc(buyback);
+ await assert.rejects(refreshAlignedObservations({...pair,expectedSettlements:[],expectedPriorPair:{...priorPair,holderChecksum:'0'.repeat(64)},call:stale.call}),/Independent prior paired checkpoint/);
+ assert.deepEqual(stale.calls,[]);
+ for(const [path,opening] of [[mixedPath,openingMixed],[holderPath,openingHolder]]){
+  const good=readFileSync(path),alias=path+'.alias';
+  linkSync(path,alias);await assert.rejects(readAlignedObservations(pair),/unlinked/);unlinkSync(alias);
+  writeFileSync(path+'.lock','',{mode:0o600});await assert.rejects(readAlignedObservations(pair),/active cursor/);unlinkSync(path+'.lock');
+  writeFileSync(path+'.tmp','interrupted',{mode:0o600});await assert.rejects(readAlignedObservations(pair),/active cursor/);unlinkSync(path+'.tmp');
+  const r=rpc(buyback);let rolledBack=false;
+  await assert.rejects(refreshAlignedObservations({...pair,expectedPriorPair:priorPair,expectedSettlements:[],call:async(method,params)=>{
+   if(method==='getMultipleAccounts'&&!rolledBack){rolledBack=true;writeFileSync(path,opening)}
+   return r.call(method,params);
+  }}),/Prior cursor checkpoint mismatch/);
+  assert(rolledBack);assert.deepEqual(readFileSync(path),opening);writeFileSync(path,good);
+ }
+ assert.deepEqual(await refreshAlignedObservations({...pair,expectedPriorPair:priorPair,expectedSettlements:[],call:rpc(buyback).call}),first);
+
  // Invalid descriptors fail even before any RPC, leaving both cursors unchanged.
  const invalid=rpc(drop);await assert.rejects(run(invalid,[delivery],[{...expansion[0],account:treasury}]),/aliases a mixed index/);assert.deepEqual(invalid.calls,[]);
  const future=rpc(drop);await assert.rejects(run(future,[delivery],[{...expansion[0],creationSlot:drop.slot+1}]),/beyond paired snapshot/);

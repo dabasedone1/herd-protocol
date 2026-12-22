@@ -44,3 +44,18 @@ archived devnet reward and sponsored conversion receipts, with the existing
 synthetic finalized snapshot/history adapter. The latter compares the reward's
 pre-receipt holder balance and sponsored purchase delta to retained receipt
 replay, not to a fabricated eligibility outcome.
+
+### Private paired cursor prior-checkpoint guard
+
+Holder and mixed observation stores share bounded no-follow, single-link
+private file reads and an exclusive durable writer. External reads fail
+closed during active/interrupted writes. A failed write after persistence
+begins retains its lock; there is no automatic recovery or lock deletion.
+The paired refresh accepts an optional independently retained
+`expectedPriorPair` (mixed and holder checksums). It rejects mismatch before
+RPC and each cursor verifies the initially read checksum again under its
+own lock, preventing a restored or concurrently advanced cursor from
+quietly replacing the earlier reviewed state. This does not turn the two
+files into one atomic transaction; partial read-only observation advance
+still requires reconciliation, and a locally derived pin is not an
+independent authenticated checkpoint. No payment eligibility is granted.
