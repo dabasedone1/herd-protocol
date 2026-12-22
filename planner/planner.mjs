@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdir,open,readFile,rename,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {RANKS} from '../analytics.mjs';
-import {launchFeePolicy,baselineFeePolicy,normalizeFeePolicy,validateSchedule,feePolicyAt,scheduleFeePolicy,splitPolicyFee} from './fee-policy.mjs';
+import {launchFeePolicy,baselineFeePolicy,normalizeFeePolicy,auditFixtureFeeTimeline,feePolicyAt,scheduleFeePolicy,splitPolicyFee} from './fee-policy.mjs';
 export const INTERVAL=900000;
 const fail=(ok,msg)=>{if(!ok)throw Error(msg)};
 const amount=x=>{fail(typeof x==='string'&&/^(0|[1-9]\d{0,19})$/.test(x),'Invalid exact integer');const n=BigInt(x);fail(n<=18446744073709551615n,'Amount exceeds u64');return n};
@@ -39,7 +39,7 @@ function normalized(input){
 function batches(rows,size,round,kind){const result=[];for(let i=0;i<rows.length;i+=size){const entries=rows.slice(i,i+size);result.push({id:`${round}:${kind}:${i/size}`,status:'planned-not-sent',entries})}return result}
 export function planRound(previous,input){
  const x=normalized(input);fail(previous?.version===2&&previous.network==='devnet'&&previous.mode==='fixture-only'&&previous.campaign===x.campaign,'Scope mismatch');const fingerprint=hash(x);
- validateSchedule(previous.feePolicies);checkConservation(previous);
+ auditFixtureFeeTimeline(previous);checkConservation(previous);
  const old=previous.rounds.find(r=>r.boundary===x.boundary);if(old){fail(old.fingerprint===fingerprint,'Conflicting round replay');return {state:previous,round:old,replayed:true}}
  fail(x.boundary===previous.boundary+INTERVAL,'Nonconsecutive boundary');const s=structuredClone(previous);const activeFeePolicy=feePolicyAt(s.feePolicies,previous.boundary);if(x.nextFeePolicy)s.feePolicies=scheduleFeePolicy(s.feePolicies,x.nextFeePolicy,x.boundary);const policy=hash({excluded:x.excluded,rewardMin:x.rewardMin,maxRewardBatch:x.maxRewardBatch,maxAirdropBatch:x.maxAirdropBatch,airdropRoundCap:x.airdropRoundCap});fail(s.policy===null||s.policy===policy,'Policy changed; review required');s.policy=policy;const excluded=new Set(x.excluded);
  let lastTime=previous.boundary;

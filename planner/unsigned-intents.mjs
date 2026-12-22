@@ -2,6 +2,7 @@
 // blockhashes, serialized transactions, signer, RPC or broadcast capabilities.
 import {createHash} from 'node:crypto';
 import {INTERVAL} from './planner.mjs';
+import {auditFixtureFeeTimeline} from './fee-policy.mjs';
 const require=(ok,message)=>{if(!ok)throw Error(message)};
 const fixtureId=x=>typeof x==='string'&&/^fixture-[A-Za-z0-9_-]{1,100}$/.test(x);
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -26,6 +27,7 @@ function rows(list,amtKey){
 // This proves internal fixture accounting consistency, not on-chain ownership or eligibility.
 function reconcileRewards(state,campaign){
  require(state?.version===2&&state.network==='devnet'&&state.mode==='fixture-only'&&state.campaign===campaign&&Array.isArray(state.rounds)&&state.rounds.length>0,'Planner fixture scope mismatch');
+ auditFixtureFeeTimeline(state);
  const owed=new Map(),rounds=new Map();let reserved=0n,lastBoundary=null;
  for(const round of state.rounds){
   require(time(round.boundary)&&round.boundary%INTERVAL===0&&(lastBoundary===null||round.boundary===lastBoundary+INTERVAL)&&round.id===campaign+':'+round.boundary&&!rounds.has(round.id)&&hex(round.fingerprint)&&round.network==='devnet'&&round.status==='planned-not-sent'&&round.transactionsSent===0,'Invalid round history');

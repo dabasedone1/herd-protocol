@@ -1,6 +1,7 @@
 // Synthetic descriptive buyback/airdrop obligations only. No on-chain transaction data.
 import {createHash} from 'node:crypto';
 import {INTERVAL} from './planner.mjs';
+import {auditFixtureFeeTimeline} from './fee-policy.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const label=x=>typeof x==='string'&&/^fixture-[A-Za-z0-9_-]{1,100}$/.test(x);
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
@@ -13,6 +14,7 @@ function amount(x){
 }
 function reconcile(state,campaign){
  check(state?.version===2&&state.network==='devnet'&&state.mode==='fixture-only'&&state.campaign===campaign&&Array.isArray(state.rounds)&&state.rounds.length>0,'Invalid planner scope');
+ auditFixtureFeeTimeline(state);
  check(Array.isArray(state.dropReservations)&&state.dropReservations.every(label)&&new Set(state.dropReservations).size===state.dropReservations.length,'Invalid recipient reservation history');
  const reserved=new Set(state.dropReservations),seen=new Set(),rounds=new Map();
  let last=null,cost=0n;

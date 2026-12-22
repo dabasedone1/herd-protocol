@@ -10,7 +10,12 @@ for the current Railway analytics runner.
 - Start with `initialLaunchState`: 330 bp gross, 66 bp Meteora assumption,
   120 bp acquisition and delivery, 144 bp rewards. Fee events represent
   already-collected **net** fixture fees (264 bp). The historical policy and
-  original receipt replay remain untouched.
+  original receipt replay remain untouched. An optional, hypothetical fixture-only
+  nextFeePolicy can redistribute the existing 120 bp growth pot between
+  buyback/delivery and inert liquidity accounting, prospectively only. The
+  confirmed launch v1 remains the default; no real allocation is changed.
+  Liquidity is never available to buyback, delivery or reward settlement.
+  See [fee policy history](FEE-POLICY.md).
 - Each consecutive 15-minute boundary consumes complete ordered fixture events.
   The same-boundary 90-day activity snapshot excludes treasury, fee payer,
   known holders, prior recipients, reserved recipients and blocked wallets.

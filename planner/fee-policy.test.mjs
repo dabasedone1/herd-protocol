@@ -93,3 +93,43 @@ test('launch fees match website and do not change historical campaigns',()=>{
   assert.equal(f.reserve,'0');
  }
 });
+
+test('prospective launch-family revisions conserve the same reward percentage and rounding at every amount',()=>{
+ const base=launchFeePolicy(0),v2={version:2,effectiveAt:2*INTERVAL,airdrop:60,reward:144,liquidity:60,reserve:0};
+ const v3={...base,version:3,effectiveAt:4*INTERVAL};
+ const history=scheduleFeePolicy([base],v2,INTERVAL),full=scheduleFeePolicy(history,v3,3*INTERVAL);
+ assert.equal(feePolicyAt(full,INTERVAL).version,1);
+ assert.equal(feePolicyAt(full,2*INTERVAL).version,2);
+ assert.equal(feePolicyAt(full,3*INTERVAL).version,2);
+ assert.equal(feePolicyAt(full,4*INTERVAL).version,3);
+ for(const n of [...Array.from({length:528},(_,i)=>BigInt(i)),7920000n,18446744073709551615n]){
+  const original=splitPolicyFee(String(n),base),split=splitPolicyFee(String(n),v2);
+  assert.equal(split.reward,original.reward);assert.equal(split.reserve,'0');
+  assert.equal(BigInt(split.airdrop)+BigInt(split.liquidity),BigInt(original.airdrop));
+  assert.equal(BigInt(split.airdrop),n*60n/264n);
+  assert.equal(Object.values(split).reduce((a,b)=>a+BigInt(b),0n),n);
+ }
+ assert.deepEqual(splitPolicyFee('264',v2),{airdrop:'60',reward:'144',liquidity:'60',reserve:'0'});
+ assert.deepEqual(splitPolicyFee('264',v3),splitPolicyFee('264',base));
+ for(const bad of [{...v2,version:1},{...v2,effectiveAt:0},{...v2,reward:140,reserve:4},{...v2,airdrop:61},{...v2,liquidity:59,reward:145}]){
+  assert.throws(()=>scheduleFeePolicy([base],bad,INTERVAL));
+ }
+ assert.throws(()=>validateSchedule([{...v2,version:1,effectiveAt:0}]),/original/);
+ assert.throws(()=>scheduleFeePolicy([baselineFeePolicy(0)],v2,INTERVAL),/Cannot mix/);
+ assert.equal(history.length,2);assert.deepEqual(history[0],base);
+});
+
+test('planner rejects an internally plausible but unannounced or retroactive launch policy history before replay',()=>{
+ const base=initialLaunchState('fee-fixture',0),p={version:2,effectiveAt:INTERVAL,airdrop:60,reward:144,liquidity:60,reserve:0};
+ const i=request(INTERVAL,[fee(1,0)],{nextFeePolicy:p}),a=planRound(base,i);
+ for(const change of [
+  x=>x.rounds[0].scheduledFeePolicy=null,
+  x=>x.rounds[0].feePolicy=p,
+  x=>x.feePolicies.push({...p,version:3,effectiveAt:2*INTERVAL}),
+  x=>{x.feePolicies[1].effectiveAt=0;x.rounds[0].scheduledFeePolicy.effectiveAt=0}
+ ]){
+  const b=structuredClone(a.state);change(b);assert.throws(()=>planRound(b,i));
+ }
+ assert.equal(planRound(a.state,i).replayed,true);
+ assert.equal(planRound(a.state,request(2*INTERVAL)).round.feePolicy.version,2);
+});

@@ -17,7 +17,9 @@ export function normalizeFeePolicy(p){
  return {version:p.version,effectiveAt:p.effectiveAt,airdrop:p.airdrop,reward:p.reward,liquidity:p.liquidity,reserve:p.reserve};
 }
 export const LAUNCH_BPS=Object.freeze({gross:330,meteora:66,airdrop:120,reward:144});
-const isLaunch=p=>p.reward===LAUNCH_BPS.reward&&p.airdrop===LAUNCH_BPS.airdrop&&p.reserve===0&&p.liquidity===0;
+// Launch-family revisions may only split the existing 120 bp growth pot
+// between acquisition/delivery and an inert liquidity accounting bucket.
+const isLaunch=p=>p.reward===LAUNCH_BPS.reward&&p.reserve===0&&p.airdrop+p.liquidity===LAUNCH_BPS.airdrop;
 export function launchFeePolicy(effectiveAt){
  return normalizeFeePolicy({version:1,effectiveAt,airdrop:LAUNCH_BPS.airdrop,reward:LAUNCH_BPS.reward,liquidity:0,reserve:0});
 }
@@ -26,12 +28,10 @@ export function validateSchedule(schedule){
  checked(Array.isArray(schedule)&&schedule.length>0,'Missing fee policy history');
  const canonical=schedule.map(normalizeFeePolicy);
  const first=canonical[0];
- if(isLaunch(first)){
-  checked(first.version===1&&canonical.length===1,'Launch fee split is fixed');
-  return canonical;
- }
- checked(canonical.every(p=>!isLaunch(p)),'Keep historical campaign separate');
- checked(JSON.stringify(first)===JSON.stringify(baselineFeePolicy(first.effectiveAt)),'Missing original fee policy');
+ const launch=isLaunch(first);
+ checked(canonical.every(p=>isLaunch(p)===launch),'Keep historical and launch campaigns separate');
+ const original=launch?launchFeePolicy(first.effectiveAt):baselineFeePolicy(first.effectiveAt);
+ checked(JSON.stringify(first)===JSON.stringify(original),'Missing original fee policy');
  for(let i=1;i<canonical.length;i++)checked(canonical[i].version===canonical[i-1].version+1&&canonical[i].effectiveAt>canonical[i-1].effectiveAt,'Invalid fee policy history');
  return canonical;
 }
@@ -46,7 +46,7 @@ export function feePolicyAt(schedule,intervalStart){
 export function scheduleFeePolicy(schedule,proposal,commitBoundary){
  checked(aligned(commitBoundary),'Invalid policy commit boundary');
  const history=validateSchedule(schedule),p=normalizeFeePolicy(proposal),last=history.at(-1);
- checked(!isLaunch(last)&&!isLaunch(p),"Cannot mix launch and historical policies");
+ checked(isLaunch(last)===isLaunch(p),'Cannot mix launch and historical policies');
  checked(p.version===last.version+1,'Nonconsecutive fee policy version');
  checked(p.effectiveAt>=commitBoundary&&p.effectiveAt>last.effectiveAt,'Retroactive or conflicting fee policy activation');
  return [...history,p];
@@ -56,7 +56,32 @@ export function splitPolicyFee(fee,policy){
  checked(typeof fee==='string'&&/^(0|[1-9]\d{0,19})$/.test(fee),'Invalid fee lamports');
  const n=BigInt(fee);checked(n<=18446744073709551615n,'Fee exceeds u64');
  const air=n*BigInt(p.airdrop)/DENOM,reward=n*BigInt(p.reward)/DENOM,liquidity=n*BigInt(p.liquidity)/DENOM;
- // Assign any fractional lamport remainder to rewards, matching the website worker.
- if(isLaunch(p))return {airdrop:String(air),reward:String(n-air),liquidity:'0',reserve:'0'};
+ // Preserve launch reward rounding exactly, irrespective of the growth mix.
+ // The growth pot is rounded once; its suballocation residual stays in
+ // liquidity, never in the buyback/delivery budget. No live allocation changes.
+ if(isLaunch(p)){const growth=n*BigInt(LAUNCH_BPS.airdrop)/DENOM;return {airdrop:String(air),reward:String(n-growth),liquidity:String(growth-air),reserve:'0'}};
  return {airdrop:String(air),reward:String(reward),liquidity:String(liquidity),reserve:String(n-air-reward-liquidity)};
+}
+
+// Replay the announcement chronology independently of fixture ledger totals.
+// A structurally valid but unannounced future schedule, backdated revision or
+// mismatched active round must not be accepted by either unsigned intent path.
+// This is local consistency, not an authenticated policy history.
+export function auditFixtureFeeTimeline(state){
+ checked(state?.network==='devnet'&&state.mode==='fixture-only'&&aligned(state.boundary)&&Array.isArray(state.rounds),'Devnet fixture fee history required');
+ const schedule=validateSchedule(state.feePolicies);
+ const same=(a,b)=>JSON.stringify(normalizeFeePolicy(a))===JSON.stringify(b);
+ let boundary=schedule[0].effectiveAt,announced=1,active=0;
+ for(const r of state.rounds){
+  checked(aligned(r?.boundary)&&r.boundary===boundary+INTERVAL,'Nonconsecutive fee policy round history');
+  while(active+1<announced&&schedule[active+1].effectiveAt<=boundary)active++;
+  checked(same(r.feePolicy,schedule[active]),'Round fee policy differs from announced timeline');
+  if(r.scheduledFeePolicy!==null){
+   checked(announced<schedule.length&&same(r.scheduledFeePolicy,schedule[announced])&&schedule[announced].effectiveAt>=r.boundary,'Unannounced or retroactive fee policy revision');
+   announced++;
+  }
+  boundary=r.boundary;
+ }
+ checked(announced===schedule.length&&boundary===state.boundary,'Fee policy history or boundary mismatch');
+ return schedule;
 }

@@ -54,3 +54,11 @@ test('quote field order does not change fingerprints; blank later round yields n
  const empty=prepareAirdropIntentFixtures({...input,state:b.state,roundId:b.round.id,asOf:2*INTERVAL+1,quotes:[]});
  assert.equal(empty.intents.length,0);assert.equal(empty.maxCost,'0');assert.equal(empty.transactionsSent,0);
 });
+
+test('unsigned intent reconciliation rejects unannounced revisions and mutated historical fee policy',()=>{
+ for(const edit of [
+  x=>x.state.feePolicies.push({version:2,effectiveAt:INTERVAL,airdrop:60,reward:140,liquidity:60,reserve:4}),
+  x=>x.state.rounds[0].feePolicy={...x.state.rounds[0].feePolicy,airdrop:60,liquidity:60},
+  x=>x.state.rounds[0].scheduledFeePolicy={version:2,effectiveAt:0,airdrop:60,reward:140,liquidity:60,reserve:4}
+ ]){const {input}=setup();edit(input);assert.throws(()=>prepareAirdropIntentFixtures(input),/fee policy|Fee policy/)}
+});

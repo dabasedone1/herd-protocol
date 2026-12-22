@@ -134,3 +134,50 @@ test('failed finalized reward retains unpaid principal and charges only fee, no 
  assert.equal(s.status,'halted-review-required');assert.equal(s.rewardOutstandingLamports,'720');assert.equal(s.rewardFeeRemainingLamports,'990');assert.equal(s.rewardPaidLamports,'0');
  await assert.rejects(add(d,rBegin('retry',at+3,i)),/halted/);
 });
+
+test('review-only launch policy timeline survives payout settlement and restart without funding delivery from liquidity',async t=>{
+ const d=await dir(t),at=start+INTERVAL;
+ const c=cycle(1,[event('policy-holder','buy',100,start,1,'fixture-holder'),event('policy-claim1','fee',264,start,2)],['a']);
+ const proposal={version:2,effectiveAt:at,airdrop:60,reward:144,liquidity:60,reserve:0};
+ c.input.planner.nextFeePolicy=proposal;
+ let s=await add(d,c);
+ assert.equal(s.feePolicyVersion,1);assert.equal(s.scheduledFeePolicyVersion,2);
+ assert.equal(s.airdropAllocationLamports,'120');assert.equal(s.liquidityAllocationLamports,'0');
+ assert.equal(s.rewardReservedLamports,'144');assert.equal(s.nextOperation,'delivery:0');
+ const conflict=structuredClone(c);conflict.input.planner.nextFeePolicy={...proposal,airdrop:80,liquidity:40};
+ await assert.rejects(add(d,conflict),/Conflicting/);
+ const next=cycle(2,[event('policy-claim2','fee',264,at,10)],['a','b']);
+ next.input.pricing={...prices,maxInputPerWholeToken:'3'};
+ next.input.planner.nextFeePolicy={version:3,effectiveAt:at+INTERVAL,airdrop:120,reward:144,liquidity:0,reserve:0};
+ await assert.rejects(add(d,next),/Unresolved previous/);
+ await add(d,begin('policy-d-start',at+1,'delivery:0'));
+ s=await add(d,delivery('policy-d','policy-d-start',at+2,3,['fixture-a']));
+ // Actual fixture delivery spends 20; use a larger cost below so leftover
+ // airdrop budget alone cannot fund the next shortfall + full delivery reserve.
+ assert.equal(s.airdropSpentLamports,'20');
+ const r=s.rewardIntents[0];await add(d,rBegin('policy-r-start',at+3,r));
+ s=await add(d,rReceipt('policy-r','policy-r-start',at+4,4,r));
+ assert.equal(s.rewardPaidLamports,'144');assert.equal(s.status,'ready-next-boundary-fixture');
+ // New growth budget is only 60, giving 160 total. Required shortfall cost
+ // 70 + 30 swap fee + 70 delivery reserve = 170; 60 liquidity is inaccessible.
+ next.input.pricing.maxInputPerWholeToken='7';
+ s=await add(d,next);
+ assert.equal(s.feePolicyVersion,2);assert.equal(s.scheduledFeePolicyVersion,3);
+ assert.equal(s.airdropAllocationLamports,'180');assert.equal(s.airdropRemainingLamports,'160');
+ assert.equal(s.liquidityAllocationLamports,'60');assert.equal(s.rewardOutstandingLamports,'144');
+ assert.deepEqual(s.selectedRecipients,[]);assert.equal(s.packet,null);assert.equal(s.nextOperation,s.rewardIntents[0].intentId);
+ assert.equal((await add(d,next)).replayed,true);
+ assert.equal((await read(d)).liquidityAllocationLamports,'60');
+ const at2=at+INTERVAL,r2=s.rewardIntents[0];
+ await add(d,rBegin('policy-r2-start',at2+1,r2));
+ s=await add(d,rReceipt('policy-r2','policy-r2-start',at2+2,11,r2));
+ assert.equal(s.rewardPaidLamports,'288');
+ const third=cycle(3,[event('policy-claim3','fee',264,at2,12)],['a','b']);
+ third.input.pricing={...prices,maxInputPerWholeToken:'7'};
+ s=await add(d,third);
+ assert.equal(s.feePolicyVersion,3);assert.equal(s.airdropAllocationLamports,'300');
+ assert.equal(s.liquidityAllocationLamports,'60');assert.equal(s.rewardOutstandingLamports,'144');
+ assert.deepEqual(s.selectedRecipients,['fixture-b']);assert.equal(s.nextOperation,'buyback');
+ assert.equal(s.packet.reservedLamports,'170');assert.equal(s.transactionsSent,0);
+ const after=await read(d);assert.equal(after.airdropReservedLamports,'170');assert.equal(after.feePolicyVersion,3);
+});

@@ -60,3 +60,11 @@ test('changed obligation content under an existing batch ID is detectable as a c
  assert.deepEqual(original.intents.map(i=>i.intentId),modified.intents.map(i=>i.intentId));
  assert.notDeepEqual(original.intents.map(i=>i.obligationFingerprint),modified.intents.map(i=>i.obligationFingerprint));
 });
+
+test('unsigned intent reconciliation rejects unannounced revisions and mutated historical fee policy',()=>{
+ for(const edit of [
+  x=>x.state.feePolicies.push({version:2,effectiveAt:INTERVAL,airdrop:60,reward:140,liquidity:60,reserve:4}),
+  x=>x.state.rounds[0].feePolicy={...x.state.rounds[0].feePolicy,airdrop:60,liquidity:60},
+  x=>x.state.rounds[0].scheduledFeePolicy={version:2,effectiveAt:0,airdrop:60,reward:140,liquidity:60,reserve:4}
+ ]){const {input}=setup();edit(input);assert.throws(()=>prepareUnsignedRewardFixtures(input),/fee policy|Fee policy/)}
+});
