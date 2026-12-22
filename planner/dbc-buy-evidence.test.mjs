@@ -637,6 +637,7 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  assert.deepEqual(staged,{...r,transferVerified:true,stagedCandidateDigest:imported.digest,remoteImported:false});
  const accounting=await reviewStagedAlignedFunding(baseInput,transfer);
  assert.equal(accounting.transferVerified,true);assert.equal(accounting.spendableLamports,'0');
+ assert.equal(accounting.historicalRewardReferenceAllocatedLamports,'4200000');assert.equal(accounting.retainedHistoricalRewardReferenceLamports,'4200000');assert.equal(accounting.historicalRewardReferenceGap,false);
  assert.deepEqual(readFileSync(inventoryPath),stagedBytes);
  const {readAlignedObservationEvidence}=await import('./aligned-observation-review.mjs');
  const {reservedCampaignDigest}=await import('./reserved-campaign-review.mjs');

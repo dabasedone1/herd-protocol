@@ -59,6 +59,49 @@ export function compareObservedAcquisition({network,mode,observations,closingInv
  return {...safety,...observedCoverage,observedDeliveryWallets:[...delivered].sort()};
 }
 
+// Historical reference comparison over the validated paired observation order.
+// Aggregate floor is a conservative upper reference for still-unpaid principal
+// when the exact original round boundaries are unavailable. Never interpret it
+// as holder entitlement, a launch fee policy, or proof of actual funding.
+export function compareObservedRewardReference({network,mode,observations}){
+ check(network==='devnet'&&mode==='read-only'&&Array.isArray(observations)&&observations.length<=10000,'Devnet historical reward comparison only');
+ let gross=0n,principal=0n,claimFees=0n,rewardFees=0n,lastSlot=-1,lastOrder=-1,lastTime=-1,gap=false;
+ const seen=new Set();
+ for(const row of observations){
+  check(typeof row.signature==='string'&&row.signature.length>0&&!seen.has(row.signature)&&nat(row.slot)&&nat(row.order)&&nat(row.time)&&row.time>=lastTime&&(row.slot>lastSlot||row.slot===lastSlot&&row.order>lastOrder)&&row.transactionsSent===0,'Invalid ordered reward observation');
+  seen.add(row.signature);lastSlot=row.slot;lastOrder=row.order;lastTime=row.time;
+  if(row.kind==='self-paid-claim'){
+   const claim=amount(row.observedFeeLamports),fee=amount(row.transactionFeeLamports);
+   check(claim>0n&&fee>0n&&claim>=fee&&amount(row.observedNetTreasuryIncreaseLamports)===claim-fee,'Invalid observed claim funding');
+   gross+=claim;claimFees+=fee;
+  }else if(row.kind==='expected-reward'){
+   const paid=amount(row.paidLamports),fee=amount(row.transactionFeeLamports);
+   check(paid>0n&&fee>0n&&Array.isArray(row.payments)&&row.payments.length>0&&row.payments.length<=5000,'Invalid observed reward batch');
+   const wallets=new Set();let total=0n;for(const p of row.payments){
+    check(typeof p.wallet==='string'&&p.wallet.length>0&&!wallets.has(p.wallet)&&amount(p.lamports)>0n,'Duplicate or invalid observed reward recipient');
+    wallets.add(p.wallet);total+=amount(p.lamports);
+   }
+   check(total===paid,'Observed reward amount mismatch');
+   if(row.balanceEvidence)check(amount(row.balanceEvidence.before.treasuryLamports)-amount(row.balanceEvidence.after.treasuryLamports)===paid+fee,'Observed reward native debit mismatch');
+   principal+=paid;rewardFees+=fee;
+   if(principal>gross*140n/264n)gap=true;
+  }else check(['fixed-external-custody-proof','treasury-buyback','expected-delivery','self-funded-buy','sponsored-buy'].includes(row.kind),'Unsupported reward observation');
+ }
+ const allocated=gross*140n/264n;
+ return {historicalRewardReferenceAllocatedLamports:String(allocated),observedRewardPrincipalPaidLamports:String(principal),observedRewardNetworkFeesLamports:String(rewardFees),observedClaimNetworkFeesForRewardReviewLamports:String(claimFees),
+  retainedHistoricalRewardReferenceLamports:String(max0(allocated-principal)),historicalRewardReferenceGap:gap,holderEntitlementVerified:false,rawReceiptSourceAuthenticated:false,fundingProvenanceVerified:false,transactionsSent:0};
+}
+// Both acquisition and reward comparisons are based on the *same* validated
+// paired history. Reserve the unpaid historical reference before illustration
+// of delivery coverage. Later claims cannot erase an earlier funding gap.
+export function capObservedRewardReference(funding,reference){
+ const hold=amount(reference.retainedHistoricalRewardReferenceLamports);
+ check(typeof reference.historicalRewardReferenceGap==='boolean'&&reference.transactionsSent===0&&reference.holderEntitlementVerified===false&&reference.fundingProvenanceVerified===false,'Historical reward reference required');
+ const budget=min(amount(funding.remainingAccountingLamports),max0(amount(funding.observedTreasuryLamports)-hold));
+ const blocked=reference.historicalRewardReferenceGap||budget===0n;
+ return {...funding,...reference,remainingAccountingLamports:String(blocked?0n:budget),remainingObservedAcquiredRaw:blocked?'0':funding.remainingObservedAcquiredRaw,observationTokenCeiling:blocked?0:funding.observationTokenCeiling};
+}
+
 // Read the same private candidate revision through bounded pages. Require every
 // observed finalized recipient to appear in the existing exclusion index.
 // Never return the candidate addresses in this aggregate review.
@@ -138,7 +181,7 @@ export async function reviewAlignedCandidateFunding(input){
  // Candidate/receipt snapshots may change while the async journal reads run.
  if(reserved)check(JSON.stringify(await reserved.read())===JSON.stringify(reservation),'Reservation coverage changed during funding review');
  const final=compareQueue(input,reviewed,true,deliveryAudit);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
- const funding={...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum};
+ const funding=capObservedRewardReference({...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum},compareObservedRewardReference({...safety,observations:mixed.observations}));
  return reservation?capReservationCoverage(funding,reservation):funding;
 }
 

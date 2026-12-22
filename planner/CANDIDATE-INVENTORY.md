@@ -297,3 +297,40 @@ records, not devnet history or a permission to deliver tokens.
 The offline import CLI and staged snapshot bridge share these bounds.
 A 125,724-row synthetic test exercises the full verified staged-queue bridge,
 reopen, replay and pagination. This does not activate a recipient queue.
+
+### Historical reward protection in observed delivery comparisons
+
+The paired devnet acquisition review now independently compares the original
+HERDTEST historical reward allocation with actual ordered observed claims and
+reward receipts, before any candidate-account reads. The reference is the
+aggregate floor of observed claim principal times 140/264; it is an upper
+reference for the unpaid portion of that historical allocation when exact
+round boundaries are unavailable, not a determination of what any wallet is
+owed. The 144/264 launch family and its prospective fixture revisions are
+unchanged. It does not spend or reallocate a historical claim.
+
+Opening custody, external credits, buys, gifts and future claims are not
+reward revenue. Exact native debit/recipient totals are checked against the
+already validated paired observations. A payment exceeding the preceding
+observed reference latches a funding gap even if later claims are large
+enough to hide the gap. Claims' net increase and claim/reward network fees
+remain separately reported. A positive reference does not prove funding
+provenance or holder eligibility.
+
+Before illustrating acquisition/delivery capacity, hold the unpaid historical
+reward reference in observed native custody. The separate pinned reservation
+review still protects its own full remaining reward and delivery ceilings;
+the two custody constraints overlap and are not added together. A reference
+gap or binding custody constraint yields zero delivery coverage and no
+recipient RPC calls. Both the ordinary and staged/pinned funded transcript
+routes use this comparison; retained transcript summaries from before this
+change require a reviewed new capture rather than silent reinterpretation.
+
+Tests compare the exact archived claim's 4,200,000-lamport historical reward
+reference with the original 4,200,000-lamport payout in isolated paired
+journal replay, including the preceding unpaid reference used by the
+receipt-backed candidate funding path. Synthetic cases exercise partial
+payments, earlier funding gaps, unrelated custody credits, conflicting
+recipient totals and binding native reserves. Neither archive data nor the
+fixture RPC adapter is independently authenticated. No signing, payment
+authorization, production allocations, or hosted configuration changes.

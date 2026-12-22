@@ -142,6 +142,11 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(paidView.observedSponsoredAtomic,String(sponsoredDelta));
  assert.equal(paidView.observedSelfFundedAtomic,'0');
  assert.equal(paidView.observedSelfFundedWeightTimes100,'0');assert.equal(paidView.holdingAgeVerified,false);assert.equal(paidView.eligibleWeight,'0');
+ const {compareObservedRewardReference}=await import('./candidate-funding-review.mjs');
+ const ref=compareObservedRewardReference({...s,observations:(await readMixedCursorEvidence(pair.mixedDir,s)).observations});
+ assert.equal(ref.historicalRewardReferenceAllocatedLamports,'4200000');assert.equal(ref.observedRewardPrincipalPaidLamports,'4200000');
+ assert.equal(ref.retainedHistoricalRewardReferenceLamports,'0');assert.equal(ref.historicalRewardReferenceGap,false);assert.equal(ref.holderEntitlementVerified,false);
+
 
  const expected=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pair);
  await advanceCheckpointBoundDevnetModel(indexed,indexScope,pair,{prior:priorExpected,next:expected});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {compareObservedAcquisition,capReservationCoverage} from './candidate-funding-review.mjs';
+import {compareObservedAcquisition,capReservationCoverage,compareObservedRewardReference,capObservedRewardReference} from './candidate-funding-review.mjs';
 const at=(slot,type,rest={})=>({signature:'fixture-'+slot,slot,time:slot*1000,order:0,kind:type,transactionsSent:0,...rest});
 const claim=slot=>at(slot,'self-paid-claim',{observedFeeLamports:'2640000',transactionFeeLamports:'5000'});
 const buy=slot=>at(slot,'treasury-buyback',{tokenCredit:'50000000',swapInputLamports:'100000',transactionFeeLamports:'5000',baseAccountFundingLamports:'0',sponsorFundingLamports:'0',balanceEvidence:{before:{inventoryRaw:'100000000',treasuryLamports:'2000000'},after:{inventoryRaw:'150000000',treasuryLamports:'1895000'}}});
@@ -35,4 +35,29 @@ test('paired reservation ceilings retain unused fees, inventory and untouched re
  }
  for(const patch of [{pairedWatermark:11},{holderChecksum:'d'.repeat(64)},{retryAuthorized:true},{observed:{...r.observed,airdropDeliveryLamports:'1000001'}},{unreservedAccounting:{...r.unreservedAccounting,inventoryRaw:'40000001'}}])assert.throws(()=>capReservationCoverage(f,{...r,...patch}));
  assert.equal(capReservationCoverage({...f,observedTreasuryLamports:'1'},r).observationTokenCeiling,0);
+});
+
+
+test('historical reward reference protects unpaid principal, recognizes only prior claims and latches funding gaps',()=>{
+ const c=i=>({...claim(i),observedNetTreasuryIncreaseLamports:'2635000'});
+ const reward=(slot,paid)=>at(slot,'expected-reward',{paidLamports:String(paid),transactionFeeLamports:'5000',payments:[{wallet:'holder',lamports:String(paid)}]});
+ const r=observations=>compareObservedRewardReference({network:'devnet',mode:'read-only',observations});
+ const ref=r([at(1,'fixed-external-custody-proof',{observedExternalCreditLamports:'999999999'}),c(2),reward(3,700000),at(4,'sponsored-buy',{tokenCredit:'100000000'})]);
+ assert.equal(ref.historicalRewardReferenceAllocatedLamports,'1400000');assert.equal(ref.observedRewardPrincipalPaidLamports,'700000');assert.equal(ref.retainedHistoricalRewardReferenceLamports,'700000');assert.equal(ref.historicalRewardReferenceGap,false);
+ const f={remainingAccountingLamports:'1000000',observedTreasuryLamports:'900000',remainingObservedAcquiredRaw:'50000000',observationTokenCeiling:5};
+ const bounded=capObservedRewardReference(f,ref);
+ assert.equal(bounded.remainingAccountingLamports,'200000');assert.equal(bounded.observationTokenCeiling,5);
+ assert.equal(capObservedRewardReference({...f,observedTreasuryLamports:'700000'},ref).observationTokenCeiling,0);
+ const gap=r([reward(1,500000),c(2)]);
+ assert.equal(gap.historicalRewardReferenceGap,true);assert.equal(gap.retainedHistoricalRewardReferenceLamports,'900000');
+ assert.equal(capObservedRewardReference(f,gap).remainingAccountingLamports,'0');assert.equal(capObservedRewardReference(f,gap).remainingObservedAcquiredRaw,'0');
+ for(const mutate of [
+  x=>x[0].observedNetTreasuryIncreaseLamports='2640000',
+  x=>x[1].payments[0].lamports='1',
+  x=>x[1].payments.push(x[1].payments[0]),
+  x=>x[1].balanceEvidence={before:{treasuryLamports:'705001'},after:{treasuryLamports:'0'}},
+  x=>x[1].signature=x[0].signature,
+  x=>x[1].transactionsSent=1,
+  x=>x.reverse()
+ ]){const rows=[c(1),reward(2,700000)];mutate(rows);assert.throws(()=>r(rows))}
 });
