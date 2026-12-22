@@ -60,3 +60,35 @@ an independent simulated buy, exclusion checks, three existing-token-account
 controls, blocked activity, stale block time, tampered evidence and wrong
 network. Historical operator export negative evidence is separate from a live
 RPC read. All outputs retain eligibleRecipients=0 and transactionsSent=0.
+
+### Durable offline transcript transition (development only)
+
+For a reviewed opening capture, retain the SHA-256 of its exact JSON
+serialization separately from the evidence file. Use
+`deriveDiscoveryTranscriptWitness(bundle, expectedDigest)` to reconstruct the
+opening and next index commitments in a disposable SQLite index. For up to
+eight consecutive captures, `deriveDiscoveryTranscriptSequenceWitness(initialConfig,
+entries)` reconstructs the full sequence (each entry supplies `bundle` and
+`expectedDigest`); retain the resulting prior/next pairs separately. Missing
+epochs, changed scope or cursors, unclassified receipts, and contradictory
+transcripts reject. The bounded helper is not an indefinite archival strategy.
+
+After reviewing independently retained commitments,
+`applyDiscoveryValidationTranscript(privateIndexPath, initialConfig, bundle,
+expectedDigest, {prior, next})` replays the captured RPC methods locally
+without new RPC calls. It verifies the opening full-index commitment, matches
+every source scope and anchor, advances every source together under one
+SQLite write transaction, and verifies the expected next full-index
+commitment before commit. A mismatch rolls back all source windows and
+observations. Restart reads must use the separately retained next checkpoint;
+an already applied capture with its old prior is rejected. A no-buy
+continuation still advances its observed cursor without erasing prior trades.
+
+These are private observation-only transitions, not a recipient or settlement
+approval path. The transcript digest and index commitments detect changes
+relative to the retained evidence; they do not independently authenticate RPC
+data, ensure all account history is present, or establish live eligibility.
+Do not publish raw captures or candidate rankings. The tests exercise two
+synthetic sources, one positive buy, an empty continuation, mismatched next
+commitment rollback, contradictory evidence and stale replay. No signer,
+network send, production configuration or funded obligation is involved.

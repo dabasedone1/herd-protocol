@@ -337,6 +337,55 @@ test('live discovery validation captures and replays exact read-only queries, in
  assert.equal(blocked.reads.some(r=>r.method==='getTokenAccountsByOwner'),false);
  await assert.rejects(recordDiscoveryValidation(input,{call:async()=> 'mainnet',clock:()=>now}),/genesis/);
  await assert.rejects(recordDiscoveryValidation(input,{call:async(method,params)=>method==='getBlock'?{blockTime:now/1000-301}:mock.call(method,params),clock:()=>now}),/fresh finalized/);
+ // A second source has no new trades, but its cursor must advance in the same
+ // transaction as the positive source. These are entirely synthetic RPC reads.
+ const {deriveDiscoveryTranscriptWitness,deriveDiscoveryTranscriptSequenceWitness,applyDiscoveryValidationTranscript}=await import('./validate-live-discovery.mjs');
+ const {initializeDiscoveryIndex,deriveDiscoveryIndexCheckpoint,readDiscoveryRanking}=await import('./discovery-index.mjs');
+ const {createHash}=await import('node:crypto'),{mkdtempSync,rmSync}=await import('node:fs'),{join}=await import('node:path'),{tmpdir}=await import('node:os');
+ const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+ const second={...scope,pool:'P'.repeat(32),baseVault:'Q'.repeat(32),quoteVault:'R'.repeat(32)};
+ const both={...input,sources:[...input.sources,{id:'zz-empty-source',scope:second,watermark:5,anchors:[second.pool,second.baseVault,second.quoteVault].map(address=>({address,signature:oldSig,slot:5}))}]};
+ const transcript=await recordDiscoveryValidation(both,opts);
+ assert.equal(transcript.summary.windows.length,2);
+ assert.equal(transcript.summary.uniqueObservedWallets,1);
+ const pin=digest(transcript),witness=await deriveDiscoveryTranscriptWitness(transcript,pin);
+ const pins={prior:witness.prior,next:witness.next};
+ assert.equal(pins.next.windowCount,2);assert.equal(pins.next.tradeCount,1);
+ const dir=mkdtempSync(join(tmpdir(),'herd-pinned-disc-')),path=join(dir,'index.sqlite');
+ try{
+  initializeDiscoveryIndex(path,both);
+  const opened=deriveDiscoveryIndexCheckpoint(path,both);assert.deepEqual(opened,pins.prior);
+  const altered=structuredClone(transcript);altered.summary.eligibleRecipients=1;
+  await assert.rejects(applyDiscoveryValidationTranscript(path,both,altered,pin,pins),/digest mismatch/);
+  await assert.rejects(applyDiscoveryValidationTranscript(path,both,altered,digest(altered),pins),/contradictory/);
+  await assert.rejects(applyDiscoveryValidationTranscript(path,both,transcript,pin,{...pins,next:{...pins.next,contentDigest:'0'.repeat(64)}}),/checkpoint mismatch/);
+  assert.deepEqual(deriveDiscoveryIndexCheckpoint(path,both),opened,'both sources rolled back');
+  await assert.rejects(deriveDiscoveryTranscriptWitness(blocked,digest(blocked)),/Incomplete/);
+  const result=await applyDiscoveryValidationTranscript(path,both,transcript,pin,pins);
+  assert.equal(result.sources,2);assert.equal(result.transactionsSent,0);assert.equal(result.eligibleRecipients,0);
+  assert.deepEqual(deriveDiscoveryIndexCheckpoint(path,both),pins.next);
+  const ranking=readDiscoveryRanking(path,both,{asOf:now,expectedCheckpoint:pins.next});
+  assert.deepEqual(ranking.checkpoints.map(x=>x.watermark),[11,11]);assert.equal(ranking.uniqueWallets,1);
+  await assert.rejects(applyDiscoveryValidationTranscript(path,both,transcript,pin,pins),/checkpoint mismatch/);
+  assert.deepEqual(deriveDiscoveryIndexCheckpoint(path,both),pins.next);
+  const continuation={...both,sources:both.sources.map((source,i)=>({...source,watermark:11,anchors:i?source.anchors:source.anchors.map(a=>({...a,signature:r.signature,slot:11}))}))};
+  const nextCall=async(method,params)=>{
+   if(method==='getSlot')return 12;
+   if(method==='getBlock'&&params[0]===12)return {blockTime:now/1000+1,signatures:[]};
+   const result=await call(method,params);if(result?.context)result.context.slot=12;return result;
+  };
+  const nextTranscript=await recordDiscoveryValidation(continuation,{call:nextCall,clock:()=>now+1000});
+  assert.equal(nextTranscript.summary.uniqueObservedWallets,0);
+  const nextDigest=digest(nextTranscript);
+  const seq=await deriveDiscoveryTranscriptSequenceWitness(both,[{bundle:transcript,expectedDigest:pin},{bundle:nextTranscript,expectedDigest:nextDigest}]);
+  assert.deepEqual(seq[0].next,pins.next);assert.deepEqual(seq[1].prior,pins.next);
+  assert.equal(seq[1].next.windowCount,4);assert.equal(seq[1].next.tradeCount,1);
+  const nextPins={prior:seq[1].prior,next:seq[1].next};
+  await applyDiscoveryValidationTranscript(path,both,nextTranscript,nextDigest,nextPins);
+  const nextRank=readDiscoveryRanking(path,both,{asOf:now+1000,expectedCheckpoint:nextPins.next});
+  assert.deepEqual(nextRank.checkpoints.map(x=>x.watermark),[12,12]);assert.equal(nextRank.uniqueWallets,1);
+  await assert.rejects(deriveDiscoveryTranscriptSequenceWitness(both,[{bundle:nextTranscript,expectedDigest:nextDigest}]),/cursor mismatch/);
+ }finally{rmSync(dir,{recursive:true,force:true})}
  const def=fixedDiscoveryValidationInput();assert.equal(def.sources[0].scope.pool,TESTNET.damm);
  assert.equal(def.sources[0].scope.mint,TESTNET.mint);assert.equal(def.sources[0].anchors.length,3);
 });

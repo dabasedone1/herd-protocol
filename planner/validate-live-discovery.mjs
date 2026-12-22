@@ -1,6 +1,7 @@
 // Collect and replay bounded devnet-only RPC evidence. No signer or spend authority.
 // The source config is reviewed externally; a successful read is NOT eligibility.
 import {mkdtempSync,rmSync,readFileSync,writeFileSync,statSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -8,7 +9,7 @@ import {TESTNET} from '../analytics.mjs';
 import {MANIFEST} from './export-known-devnet-receipts.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {validateDiscoveryScope,validateDiscoveryAnchors} from './trader-discovery.mjs';
-import {initializeDiscoveryIndex,refreshDevnetDiscovery,readDiscoveryRanking} from './discovery-index.mjs';
+import {initializeDiscoveryIndex,refreshDevnetDiscovery,readDiscoveryRanking,deriveDiscoveryIndexCheckpoint,applyPinnedDiscoveryWindows,deriveDiscoveryWindowSequenceWitness} from './discovery-index.mjs';
 import {observeRankedDevnetWallets,observeDevnetWalletBalances} from './wallet-observation.mjs';
 const check=(ok,message)=>{if(!ok)throw Error(message)};
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
@@ -33,7 +34,8 @@ function normalize(input){
  check(Array.isArray(input.excludedWallets)&&input.excludedWallets.length<=10000&&input.excludedWallets.every(addr),'Invalid external exclusions');
  return {network:'devnet',mode:'read-only',sources,excludedWallets:[...new Set(input.excludedWallets)].sort()};
 }
-export async function runDiscoveryValidation(input,{call,clock}){
+export async function runDiscoveryValidation(input,options){return runValidation(input,options)}
+async function runValidation(input,{call,clock},witness){
  const config=normalize(input);
  const common={network:'devnet',mode:'read-only',completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,recipientHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
  const started=clock();
@@ -47,14 +49,17 @@ export async function runDiscoveryValidation(input,{call,clock}){
  const dir=mkdtempSync(join(tmpdir(),'herd-live-discovery-')),path=join(dir,'index.sqlite');
  try{
   initializeDiscoveryIndex(path,config);
+  if(witness)witness.prior=deriveDiscoveryIndexCheckpoint(path,config);
   const windows=[];
   for(const source of config.sources){
    const result=await refreshDevnetDiscovery(path,config,source.id,{asOf,throughSlot:slot,call,pageSize:100,maxPages:4,maxReceipts:200});
    windows.push({source:source.id,status:result.status,receipts:result.observedReceipts,unclassified:result.unclassified.length,ignored:result.ignored,observedSelfFundedBuys:result.observations.length});
+   if(result.status==='observed-not-committed'&&witness)witness.windows.push({sourceId:source.id,window:result});
    if(result.status!=='observed-not-committed')return {...common,status:'blocked-unclassified',snapshotSlot:slot,asOf,windows,uniqueObservedWallets:0,screenedWallets:0};
   }
   const excludedWallets=[...new Set([...config.excludedWallets,...EXCLUDED,...config.sources.map(s=>s.scope.treasury)])];
   const rank=readDiscoveryRanking(path,config,{asOf,excludedWallets});
+  if(witness)witness.next=deriveDiscoveryIndexCheckpoint(path,config);
   // No wallet is nominated for an airdrop. Check at most 100 recent independent
   // observations; a 5,000-recipient campaign is deliberately not attempted.
   const rankingTime=clock();check(nat(rankingTime)&&rankingTime>=asOf&&rankingTime-asOf<=MAX_AGE,'Discovery validation window expired');
@@ -82,17 +87,57 @@ export async function recordDiscoveryValidation(input,{call,clock=Date.now}){
  }});
  return {schema:1,config,reads,ticks,summary,transactionsSent:0};
 }
-export async function replayDiscoveryValidation(bundle){
+export async function replayDiscoveryValidation(bundle){return replay(bundle)}
+async function replay(bundle,witness){
  check(bundle?.schema===1&&bundle.transactionsSent===0&&Array.isArray(bundle.reads)&&bundle.reads.length<=MAX_CALLS&&Array.isArray(bundle.ticks)&&bundle.ticks.length<=MAX_CALLS,'Invalid bounded discovery evidence bundle');
  check(Buffer.byteLength(JSON.stringify(bundle))<=MAX_BYTES,'Discovery evidence size limit');
  let i=0,t=0;
- const summary=await runDiscoveryValidation(bundle.config,{clock:()=>{check(t<bundle.ticks.length,'Missing validation clock');return bundle.ticks[t++]},call:async(method,params)=>{
+ const summary=await runValidation(bundle.config,{clock:()=>{check(t<bundle.ticks.length,'Missing validation clock');return bundle.ticks[t++]},call:async(method,params)=>{
   const next=bundle.reads[i++];
   check(next?.method===method&&JSON.stringify(next.params)===JSON.stringify(params)&&Object.hasOwn(next,'result'),'Discovery evidence query mismatch');
   return structuredClone(next.result);
- }});
+ }},witness);
  check(i===bundle.reads.length&&t===bundle.ticks.length&&JSON.stringify(summary)===JSON.stringify(bundle.summary),'Unconsumed or contradictory discovery evidence');
  return {...summary,replayedOperatorEvidence:true,rawReceiptSourceAuthenticated:false};
+}
+// The digest binds the exact JSON serialization, including scope, timestamps,
+// raw operator evidence and exclusions. It authenticates neither RPC nor history.
+function pinnedBundle(bundle,expectedDigest){
+ const encoded=JSON.stringify(bundle);
+ check(typeof expectedDigest==='string'&&/^[a-f0-9]{64}$/.test(expectedDigest)&&typeof encoded==='string'&&Buffer.byteLength(encoded)<=MAX_BYTES&&createHash('sha256').update(encoded).digest('hex')===expectedDigest,'Independent discovery transcript digest mismatch');
+ return JSON.parse(encoded);
+}
+async function pinnedWitness(bundle,expectedDigest){
+ const copy=pinnedBundle(bundle,expectedDigest),witness={windows:[]};
+ const summary=await replay(copy,witness);
+ check(summary.status!=='blocked-unclassified'&&witness.next&&witness.windows.length===copy.config.sources.length,'Incomplete discovery transcript');
+ return {copy,witness};
+}
+// An opening-generation witness is derived in a disposable index, not the
+// destination. Retain its digest and both commitments separately.
+export async function deriveDiscoveryTranscriptWitness(bundle,expectedDigest){
+ const {witness}=await pinnedWitness(bundle,expectedDigest);
+ return {prior:witness.prior,next:witness.next,transcriptDigest:expectedDigest,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false};
+}
+// Reconstruct up to eight separately pinned consecutive captures offline.
+// Full-index pins include all earlier windows, even when the latest has no buys.
+export async function deriveDiscoveryTranscriptSequenceWitness(input,entries){
+ check(Array.isArray(entries)&&entries.length>=1&&entries.length<=8,'Bounded discovery witness sequence required');
+ const batches=[],digests=[];
+ for(const entry of entries){
+  const {copy,witness}=await pinnedWitness(entry.bundle,entry.expectedDigest);
+  batches.push({opening:copy.config,windows:witness.windows});digests.push(entry.expectedDigest);
+ }
+ return deriveDiscoveryWindowSequenceWitness(input,batches).map((pins,i)=>({...pins,transcriptDigest:digests[i],rawReceiptSourceAuthenticated:false,completeHistoryVerified:false}));
+}
+// Replays exact bounded RPC reads offline, then atomically commits all source
+// windows. Continuations require independently retained full-index pins (not
+// the opening-generation witness for that continuation's truncated history).
+export async function applyDiscoveryValidationTranscript(path,input,bundle,expectedDigest,pins){
+ const guard=structuredClone(pins);
+ check(guard?.prior&&guard.next,'Explicit independent discovery transition required');
+ const {copy,witness}=await pinnedWitness(bundle,expectedDigest);
+ return applyPinnedDiscoveryWindows(path,input,copy.config,witness.windows,guard);
 }
 function load(path){
  check(statSync(path).size<=MAX_BYTES,'Discovery input size limit');

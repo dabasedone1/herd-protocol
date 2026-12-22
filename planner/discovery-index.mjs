@@ -2,7 +2,9 @@
 // Remote candidates remain observations only. Budget preview accepts synthetic screening only.
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import {openSync,closeSync,lstatSync} from 'node:fs';
+import {openSync,closeSync,lstatSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {DAY,validateDiscoveryScope,validateDiscoveryAnchors,scanDevnetTraderWindow} from './trader-discovery.mjs';
 import {planAirdrop} from '../airdrop-plan.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -59,18 +61,12 @@ function normalize(c,sourceId,w){
  check(new Set(rows.map(r=>r.signature)).size===rows.length,'Duplicate within discovery window');
  return {priorWatermark:w.priorWatermark,proposedWatermark:w.proposedWatermark,asOf:w.asOf,anchors,rows};
 }
-function commit(path,input,sourceId,window,expected,pins){
- return use(path,input,(db,c)=>tx(db,true,()=>{
-  if(pins)matchCheckpoint(checkpoint(db,c),pins.prior);
-  const finish=result=>{
-   if(!pins)return result;
-   const next=checkpoint(db,c);matchCheckpoint(next,pins.next);return {...result,indexCheckpoint:next,checkpointTransitionVerified:true};
-  };
+function commitWindow(db,c,sourceId,window,expected){
   const w=normalize(c,sourceId,window),fp=hash(w),current=readSource(db,sourceId);
   const old=db.prepare('SELECT fingerprint FROM windows WHERE source_id=? AND prior=? AND watermark=?').get(sourceId,w.priorWatermark,w.proposedWatermark);
-  if(old){check(old.fingerprint===fp,'Conflicting window replay');return finish({status:'already-indexed',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0})}
+  if(old){check(old.fingerprint===fp,'Conflicting window replay');return {status:'already-indexed',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0}}
   check(current.watermark===w.priorWatermark&&(!expected||str(current)===str(expected))&&(current.observedAt===null||w.asOf>=current.observedAt),'Stale discovery checkpoint');
-  if(w.proposedWatermark===w.priorWatermark)return finish({status:'no-new-finalized-slot',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0});
+  if(w.proposedWatermark===w.priorWatermark)return {status:'no-new-finalized-slot',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0};
   if(c.mode==='read-only')for(const [i,a] of w.anchors.entries())check(a.slot>=current.anchors[i].slot&&(a.slot!==current.anchors[i].slot||a.signature===current.anchors[i].signature),'Anchor regressed or changed within slot');
   const get=db.prepare('SELECT * FROM trades WHERE signature=?'),add=db.prepare('INSERT INTO trades VALUES(?,?,?,?,?)'),link=db.prepare('INSERT INTO trade_sources VALUES(?,?)');
   let inserted=0;
@@ -82,8 +78,54 @@ function commit(path,input,sourceId,window,expected,pins){
   }
   db.prepare('INSERT INTO windows VALUES(?,?,?,?)').run(sourceId,w.priorWatermark,w.proposedWatermark,fp);
   db.prepare('UPDATE sources SET watermark=?,anchors=?,observed_at=? WHERE id=?').run(w.proposedWatermark,str(w.anchors),w.asOf,sourceId);
-  return finish({status:'indexed-observations-only',inserted,watermark:w.proposedWatermark,eligibleRecipients:0,transactionsSent:0});
+  return {status:'indexed-observations-only',inserted,watermark:w.proposedWatermark,eligibleRecipients:0,transactionsSent:0};
+}
+function commit(path,input,sourceId,window,expected,pins){
+ return use(path,input,(db,c)=>tx(db,true,()=>{
+  if(pins)matchCheckpoint(checkpoint(db,c),pins.prior);
+  const result=commitWindow(db,c,sourceId,window,expected);
+  if(!pins)return result;
+  const next=checkpoint(db,c);matchCheckpoint(next,pins.next);
+  return {...result,indexCheckpoint:next,checkpointTransitionVerified:true};
  }));
+}
+// Low-level review-only transition; call via applyDiscoveryValidationTranscript.
+// Every source advances together or none does. Pins must come from outside this DB.
+export function applyPinnedDiscoveryWindows(path,input,opening,windows,pins){
+ check(input?.mode==='read-only'&&opening?.mode==='read-only','Read-only source required');
+ return applyWindows(path,input,opening,windows,transitionPins(pins));
+}
+function applyWindows(path,input,opening,windows,guard){
+ const start=config(opening);
+ check(Array.isArray(windows)&&windows.length===start.sources.length&&windows.length<=4,'Complete bounded discovery source batch required');
+ const byId=new Map(windows.map(w=>[w.sourceId,w.window]));
+ check(byId.size===start.sources.length,'Duplicate discovery window source');
+ return use(path,input,(db,c)=>tx(db,true,()=>{
+  const prior=checkpoint(db,c);if(guard)matchCheckpoint(prior,guard.prior);
+  check(c.sources.length===start.sources.length,'Discovery source scope changed');
+  const results=[];
+  for(const source of start.sources){
+   const original=c.sources.find(s=>s.id===source.id),current=readSource(db,source.id),w=byId.get(source.id);
+   check(original&&str(original.scope)===str(source.scope)&&current.watermark===source.watermark&&str(current.anchors)===str(source.anchors),'Transcript opening scope or cursor mismatch');
+   check(w?.status==='observed-not-committed'&&w.priorWatermark===source.watermark&&w.proposedWatermark>source.watermark,'Incomplete advancing discovery window');
+   results.push(commitWindow(db,c,source.id,w,current));
+  }
+  const next=checkpoint(db,c);if(guard)matchCheckpoint(next,guard.next);
+  return {status:'indexed-transcript-observations-only',sources:results.length,priorCheckpoint:prior,indexCheckpoint:next,checkpointTransitionVerified:!!guard,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,transactionsSent:0};
+ }));
+}
+// Reconstruct a bounded sequence in a fresh private disposable database only.
+// The caller cannot point this unpinned witness writer at a durable index.
+export function deriveDiscoveryWindowSequenceWitness(input,batches){
+ check(input?.mode==='read-only'&&Array.isArray(batches)&&batches.length>=1&&batches.length<=8,'Bounded discovery witness sequence required');
+ const dir=mkdtempSync(join(tmpdir(),'herd-disc-witness-')),path=join(dir,'index.sqlite');
+ try{
+  initializeDiscoveryIndex(path,input);
+  return batches.map(b=>{
+   const r=applyWindows(path,input,b.opening,b.windows,null);
+   return {prior:r.priorCheckpoint,next:r.indexCheckpoint};
+  });
+ }finally{rmSync(dir,{recursive:true,force:true})}
 }
 export function ingestDiscoveryFixture(path,input,sourceId,window){
  check(input?.mode==='fixture-only','Synthetic fixture mode required');return commit(path,input,sourceId,window);
