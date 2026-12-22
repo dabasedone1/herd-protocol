@@ -319,3 +319,12 @@ serialized message, fee quote, verified eligibility, authenticated custody
 or a send. Timeouts, balance drift, stale selection pins, tampered evidence,
 and unresolved reservations return no authorized action. No stored candidate
 or payment state is promoted, and neither transcript is publishable.
+
+The funded transcript input additionally requires
+`expectedDiscoveryCheckpoint` from a separately retained full discovery
+index commitment (see `TRADER-DISCOVERY.md`). Derive the staged selection
+digest with this exact pin. On positive funding coverage, full index
+verification and ranking occur in one SQLite read snapshot and are
+rechecked before returning; a changed row or lineage blocks rather than
+silently accepting the same selected wallet list. The pinned writer is
+development-only and not wired to any hosted process.

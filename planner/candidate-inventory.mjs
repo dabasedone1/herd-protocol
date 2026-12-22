@@ -432,17 +432,17 @@ export function readCandidatePage(path,input,{limit=100,afterRank=0,revision,exc
 }
 // Research ranking is only a tie/order hint; independently indexed finalized
 // devnet trades and delivery exclusions must exist first.
-function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,excludedWallets,limit,cursor=null,candidateCheckpoint},mode){
+function select(path,input,{discoveryPath,discoveryScope,deliveryPath,deliveryScope,asOf,excludedWallets,limit,cursor=null,candidateCheckpoint,expectedDiscoveryCheckpoint},mode){
  check(discoveryScope?.network==='devnet'&&discoveryScope.mode===mode&&deliveryScope?.network==='devnet'&&deliveryScope.mode===mode&&Array.isArray(excludedWallets)&&excludedWallets.length<=MAX_PERSISTED&&excludedWallets.every(canonicalWallet)&&nat(limit)&&limit>0&&limit<=5000,'Invalid candidate observation sources');
  if(mode==='read-only')check(deliveryScope.mint===TESTNET.mint&&deliveryScope.treasury===TESTNET.treasury,'Wrong devnet delivery scope');
  const excluded=[...new Set([...excludedWallets,...fixedExcluded])].sort();
- const d=readDeliveryExclusions(deliveryPath,deliveryScope),r=readDiscoveryRanking(discoveryPath,discoveryScope,{asOf,excludedWallets:[...new Set([...excluded,...d.excludedWallets])]});
+ const d=readDeliveryExclusions(deliveryPath,deliveryScope),r=readDiscoveryRanking(discoveryPath,discoveryScope,{asOf,excludedWallets:[...new Set([...excluded,...d.excludedWallets])],expectedCheckpoint:expectedDiscoveryCheckpoint});
  const eligibleObservation=new Set(r.queue.map(x=>x.wallet));
  const selectRows=(status,rows,exclusionDigest=null)=>{
   check(status.revision!==null,'Missing candidate import');
   const matches=[];
   for(const row of rows)if(eligibleObservation.has(row.wallet))matches.push([row.rank,row.wallet]);
-  const generation=hash(JSON.stringify(ordered([input,discoveryScope,deliveryScope,asOf,excluded,status.revision,status.exclusionRevision,status.digest,exclusionDigest,r.checkpoints,d.revision,matches])));
+  const generation=hash(JSON.stringify(ordered([input,discoveryScope,deliveryScope,asOf,excluded,status.revision,status.exclusionRevision,status.digest,exclusionDigest,r.checkpoints,d.revision,...(r.indexCheckpoint?[r.indexCheckpoint.contentDigest]:[]),matches])));
   let offset=0;
   if(cursor!==null){
    check(cursor?.version===1&&cursor.generation===generation&&cursor.asOf===asOf&&cursor.limit===limit&&nat(cursor.offset)&&cursor.offset>0&&cursor.offset<matches.length&&cursor.offset%limit===0&&cursor.previousRank===matches[cursor.offset-1][0],'Stale or invalid candidate observation cursor');

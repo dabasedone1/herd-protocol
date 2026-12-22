@@ -261,7 +261,7 @@ export async function reviewStagedReservedPairedSequence(proposal,windows,expect
 const FUNDED_METHODS=new Set(['getGenesisHash','getSlot','getBlock','getAccountInfo','getMultipleAccounts','getTokenAccountsByOwner','getMinimumBalanceForRentExemption']);
 const MAX_FUNDED_CALLS=5100,MAX_FUNDED_TICKS=MAX_FUNDED_CALLS*2+32;
 function fundedReviewInput(proposal,input,transfer){
- check(input?.network==='devnet'&&input.mode==='read-only'&&input.campaign===proposal?.mixed?.campaign&&input.reservationReview&&typeof input.expectedSelectionDigest==='string'&&/^[a-f0-9]{64}$/.test(input.expectedSelectionDigest)&&
+ check(input?.network==='devnet'&&input.mode==='read-only'&&input.campaign===proposal?.mixed?.campaign&&input.reservationReview&&input.expectedDiscoveryCheckpoint?.network==='devnet'&&input.expectedDiscoveryCheckpoint.mode==='read-only'&&typeof input.expectedSelectionDigest==='string'&&/^[a-f0-9]{64}$/.test(input.expectedSelectionDigest)&&
   ['mixedDir','holderDir','cursor','call','clock'].every(k=>!Object.hasOwn(input,k)),'Explicit pinned unsigned funded sequence review required');
  return {input:structuredClone(input),transfer:structuredClone(transfer)};
 }

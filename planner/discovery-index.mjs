@@ -24,7 +24,7 @@ function config(input){
  return {network:'devnet',mode:input.mode,sources};
 }
 function open(path){
- const f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&(f.mode&0o077)===0,'Private regular index file required');
+ const f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&(f.mode&0o077)===0,'Private regular index file required');
  const db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');return db;
 }
 function tx(db,write,fn){db.exec(write?'BEGIN IMMEDIATE':'BEGIN');try{const r=fn();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
@@ -59,13 +59,18 @@ function normalize(c,sourceId,w){
  check(new Set(rows.map(r=>r.signature)).size===rows.length,'Duplicate within discovery window');
  return {priorWatermark:w.priorWatermark,proposedWatermark:w.proposedWatermark,asOf:w.asOf,anchors,rows};
 }
-function commit(path,input,sourceId,window,expected){
+function commit(path,input,sourceId,window,expected,pins){
  return use(path,input,(db,c)=>tx(db,true,()=>{
+  if(pins)matchCheckpoint(checkpoint(db,c),pins.prior);
+  const finish=result=>{
+   if(!pins)return result;
+   const next=checkpoint(db,c);matchCheckpoint(next,pins.next);return {...result,indexCheckpoint:next,checkpointTransitionVerified:true};
+  };
   const w=normalize(c,sourceId,window),fp=hash(w),current=readSource(db,sourceId);
   const old=db.prepare('SELECT fingerprint FROM windows WHERE source_id=? AND prior=? AND watermark=?').get(sourceId,w.priorWatermark,w.proposedWatermark);
-  if(old){check(old.fingerprint===fp,'Conflicting window replay');return {status:'already-indexed',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0}}
+  if(old){check(old.fingerprint===fp,'Conflicting window replay');return finish({status:'already-indexed',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0})}
   check(current.watermark===w.priorWatermark&&(!expected||str(current)===str(expected))&&(current.observedAt===null||w.asOf>=current.observedAt),'Stale discovery checkpoint');
-  if(w.proposedWatermark===w.priorWatermark)return {status:'no-new-finalized-slot',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0};
+  if(w.proposedWatermark===w.priorWatermark)return finish({status:'no-new-finalized-slot',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0});
   if(c.mode==='read-only')for(const [i,a] of w.anchors.entries())check(a.slot>=current.anchors[i].slot&&(a.slot!==current.anchors[i].slot||a.signature===current.anchors[i].signature),'Anchor regressed or changed within slot');
   const get=db.prepare('SELECT * FROM trades WHERE signature=?'),add=db.prepare('INSERT INTO trades VALUES(?,?,?,?,?)'),link=db.prepare('INSERT INTO trade_sources VALUES(?,?)');
   let inserted=0;
@@ -77,7 +82,7 @@ function commit(path,input,sourceId,window,expected){
   }
   db.prepare('INSERT INTO windows VALUES(?,?,?,?)').run(sourceId,w.priorWatermark,w.proposedWatermark,fp);
   db.prepare('UPDATE sources SET watermark=?,anchors=?,observed_at=? WHERE id=?').run(w.proposedWatermark,str(w.anchors),w.asOf,sourceId);
-  return {status:'indexed-observations-only',inserted,watermark:w.proposedWatermark,eligibleRecipients:0,transactionsSent:0};
+  return finish({status:'indexed-observations-only',inserted,watermark:w.proposedWatermark,eligibleRecipients:0,transactionsSent:0});
  }));
 }
 export function ingestDiscoveryFixture(path,input,sourceId,window){
@@ -90,15 +95,91 @@ export async function refreshDevnetDiscovery(path,input,sourceId,options){
  if(r.status!=='observed-not-committed')return r;
  return {...r,index:commit(path,input,sourceId,r,start.checkpoint)};
 }
-export function readDiscoveryRanking(path,input,{asOf,excludedWallets=[]}){
+// A separately retained commitment over all persisted discovery evidence,
+// not just ranking counts, selected wallets or a mutable source watermark.
+// Stream deterministically inside the same SQLite read transaction used by
+// a pinned ranking; do not export raw rows, addresses or source anchors.
+const MAX_INDEX_TRADES=2000000,MAX_INDEX_LINKS=2000000,MAX_INDEX_WINDOWS=200000;
+const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+const matchCheckpoint=(actual,expected)=>check(expected&&JSON.stringify(actual)===JSON.stringify(expected),'Independent discovery index checkpoint mismatch');
+function transitionPins(pins){
+ check(pins&&Object.keys(pins).length===2&&pins.prior&&pins.next,'Explicit independent discovery transition required');return structuredClone(pins);
+}
+function checkpoint(db,c){
+ const meta=db.prepare('SELECT version,config_hash,mode FROM metadata LIMIT 2').all();
+ check(meta.length===1&&meta[0].version===1&&meta[0].config_hash===hash(c)&&meta[0].mode===c.mode,'Discovery metadata mismatch');
+ const digest=createHash('sha256');
+ const add=(kind,row)=>digest.update(JSON.stringify([kind,row])+'\n');
+ add('config',c);
+ const states=new Map(),initials=new Map(c.sources.map(s=>[s.id,s]));
+ const sources=db.prepare('SELECT id,watermark,anchors,observed_at FROM sources ORDER BY id LIMIT 129').all();
+ check(sources.length===c.sources.length,'Discovery source count mismatch');
+ for(const r of sources){
+  const original=initials.get(r.id);check(original&&uint(r.watermark)&&r.watermark>=original.watermark&&(r.observed_at===null||uint(r.observed_at)&&r.observed_at>=90*DAY),'Invalid discovery source checkpoint');
+  const parsed=JSON.parse(r.anchors),anchors=c.mode==='read-only'?validateDiscoveryAnchors(original.scope,parsed,r.watermark):[];
+  check(str(parsed)===str(anchors)&&((r.watermark===original.watermark)===(r.observed_at===null)),'Invalid discovery source anchors or extent');
+  if(r.watermark===original.watermark)check(str(anchors)===str(original.anchors),'Opening discovery anchor mismatch');
+  if(c.mode==='read-only')for(const [i,a] of anchors.entries())check(a.slot>=original.anchors[i].slot&&(a.slot!==original.anchors[i].slot||a.signature===original.anchors[i].signature),'Discovery anchor regression');
+  states.set(r.id,{...r,next:original.watermark,initial:original.watermark});add('source',[r.id,r.watermark,anchors,r.observed_at]);
+ }
+ let windowCount=0,tradeCount=0,linkCount=0;
+ for(const w of db.prepare('SELECT source_id,prior,watermark,fingerprint FROM windows ORDER BY source_id,prior,watermark').iterate()){
+  const state=states.get(w.source_id);
+  check(++windowCount<=MAX_INDEX_WINDOWS&&state&&uint(w.prior)&&uint(w.watermark)&&w.prior===state.next&&w.watermark>w.prior&&w.watermark<=state.watermark&&hex(w.fingerprint),'Discovery window lineage mismatch or work limit');
+  state.next=w.watermark;add('window',[w.source_id,w.prior,w.watermark,w.fingerprint]);
+ }
+ check([...states.values()].every(s=>s.next===s.watermark),'Discovery window lineage incomplete');
+ // Check every row and membership edge. Every transaction has at least
+ // one known source, and source-specific position lies inside its window
+ // lineage; original window fingerprints are also committed (v1 does not
+ // store historical raw RPC windows, so no independent authenticity claim).
+ for(const r of db.prepare('SELECT signature,wallet,slot,time,position FROM trades ORDER BY signature').iterate()){
+  check(++tradeCount<=MAX_INDEX_TRADES&&(c.mode==='fixture-only'?ident(r.signature)&&ident(r.wallet):base58(r.signature,64,88)&&base58(r.wallet,32,44))&&uint(r.slot)&&uint(r.time)&&uint(r.position),'Invalid discovery trade or work limit');
+  add('trade',[r.signature,r.wallet,r.slot,r.time,r.position]);
+ }
+ let linkedTrades=0,previous=null;
+ for(const r of db.prepare('SELECT l.signature,l.source_id,t.slot,t.time FROM trade_sources l LEFT JOIN trades t ON t.signature=l.signature ORDER BY l.signature,l.source_id').iterate()){
+  const state=states.get(r.source_id);
+  check(++linkCount<=MAX_INDEX_LINKS&&state&&uint(r.slot)&&r.slot>state.initial&&r.slot<=state.watermark&&uint(r.time)&&state.observed_at!==null&&r.time<=state.observed_at,'Invalid discovery source membership or work limit');
+  if(r.signature!==previous){linkedTrades++;previous=r.signature}
+  add('link',[r.signature,r.source_id]);
+ }
+ check(linkedTrades===tradeCount,'Unlinked discovery trade');
+ return {schema:1,network:'devnet',mode:c.mode,scopeDigest:hash(c),sourceCount:sources.length,windowCount,tradeCount,linkCount,contentDigest:digest.digest('hex'),completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,transactionsSent:0};
+}
+export function deriveDiscoveryIndexCheckpoint(path,input){
+ return use(path,input,(db,c)=>tx(db,false,()=>checkpoint(db,c)));
+}
+// Development/review-only checkpoint-bound writer. A next commitment must
+// be retained independently (e.g. replay in a disposable witness index);
+// deriving it from the destination after writing is not a witness.
+export function ingestCheckpointBoundDiscoveryFixture(path,input,sourceId,window,pins){
+ check(input?.mode==='fixture-only','Synthetic fixture mode required');
+ return commit(path,input,sourceId,window,null,transitionPins(pins));
+}
+export async function refreshCheckpointBoundDevnetDiscovery(path,input,sourceId,options,pins){
+ check(input?.mode==='read-only','Read-only source required');
+ const guard=transitionPins(pins);
+ const start=use(path,input,(db,c)=>tx(db,false,()=>{
+  matchCheckpoint(checkpoint(db,c),guard.prior);
+  const source=c.sources.find(s=>s.id===sourceId);check(source,'Unknown discovery source');
+  return {source,checkpoint:readSource(db,sourceId)};
+ }));
+ const r=await scanDevnetTraderWindow({...options,scope:start.source.scope,anchors:start.checkpoint.anchors,priorWatermark:start.checkpoint.watermark});
+ if(r.status!=='observed-not-committed')return r;
+ return {...r,index:commit(path,input,sourceId,r,start.checkpoint,guard)};
+}
+export function readDiscoveryRanking(path,input,{asOf,excludedWallets=[],expectedCheckpoint}){
  check(uint(asOf)&&asOf>=90*DAY&&Array.isArray(excludedWallets)&&excludedWallets.every(ident),'Invalid ranking inputs');
  return use(path,input,(db,c)=>tx(db,false,()=>{
+  const indexCheckpoint=expectedCheckpoint===undefined?null:checkpoint(db,c);
+  if(indexCheckpoint)matchCheckpoint(indexCheckpoint,expectedCheckpoint);
   const checkpoints=db.prepare('SELECT id,watermark,observed_at FROM sources ORDER BY id').all();
   check(checkpoints.every(s=>s.observed_at===null||s.observed_at<=asOf),'Ranking precedes indexed observations');
   const rows=db.prepare('SELECT wallet,COUNT(*) AS swaps90d,MAX(time) AS lastSwapAt FROM trades WHERE time BETWEEN ? AND ? GROUP BY wallet ORDER BY lastSwapAt DESC, swaps90d DESC,wallet ASC LIMIT 200001').all(asOf-90*DAY,asOf);
   check(rows.length<=200000,'Ranking observation capacity exceeded');
   const excluded=new Set(excludedWallets),queue=rows.filter(r=>!excluded.has(r.wallet)).map(r=>({...r}));
-  return {network:'devnet',mode:c.mode,status:'ranked-observations-not-recipients',checkpoints,uniqueWallets:rows.length,queue,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
+  return {network:'devnet',mode:c.mode,status:'ranked-observations-not-recipients',checkpoints,...(indexCheckpoint?{indexCheckpoint}:{}),uniqueWallets:rows.length,queue,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
  }));
 }
 export async function previewDiscoveryFixtureBatch(path,input,{asOf,excludedWallets=[],screening,minBalanceLamports,availableRaw,walletLamports,estimateReserve,quoteExactOut}){

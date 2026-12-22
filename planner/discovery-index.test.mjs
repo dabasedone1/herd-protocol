@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {initializeDiscoveryIndex,ingestDiscoveryFixture,readDiscoveryRanking,previewDiscoveryFixtureBatch} from './discovery-index.mjs';
+import {initializeDiscoveryIndex,ingestDiscoveryFixture,readDiscoveryRanking,previewDiscoveryFixtureBatch,deriveDiscoveryIndexCheckpoint,ingestCheckpointBoundDiscoveryFixture} from './discovery-index.mjs';
 import {DAY} from './trader-discovery.mjs';
+import {DatabaseSync} from 'node:sqlite';
 const asOf=120*DAY;
 const setup=(t,ids=['a','b'])=>{
  const dir=mkdtempSync(join(tmpdir(),'herd-discovery-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
@@ -22,7 +23,10 @@ test('durable database indexes 60,000 synthetic wallets and 120,000 source obser
   assert.equal(r.inserted,id==='a'?5000:0);
  }
  assert.equal(statSync(path).mode&0o777,0o600);
- const results=readDiscoveryRanking(path,config,{asOf,excludedWallets:[wallet(0)]});
+ const expectedCheckpoint=deriveDiscoveryIndexCheckpoint(path,config);
+ assert.equal(expectedCheckpoint.tradeCount,60000);assert.equal(expectedCheckpoint.linkCount,120000);assert.equal(expectedCheckpoint.windowCount,24);
+ const results=readDiscoveryRanking(path,config,{asOf,excludedWallets:[wallet(0)],expectedCheckpoint});
+ assert.deepEqual(results.indexCheckpoint,expectedCheckpoint);
  assert.equal(results.uniqueWallets,60000);assert.equal(results.queue.length,59999);
  assert.equal(results.queue[0].wallet,wallet(91));
  assert(results.queue.every(r=>r.swaps90d===1));assert.equal(results.transactionsSent,0);
@@ -65,4 +69,42 @@ test('fresh screening, exclusion and exact inventory shortfall preserve SOL and 
  assert.equal(plan.screenedFixtureCount,6);assert.deepEqual(plan.recipients,Array.from({length:5},(_,i)=>wallet(i)));assert.equal(plan.deficit,40_000_000n);assert.equal(plan.maxSwapLamports,400n);assert.equal(plan.remainingLamports,70n);assert.equal(plan.transactionsSent,0);
  const empty=await previewDiscoveryFixtureBatch(path,config,{asOf,screening:new Map(),minBalanceLamports:1n,availableRaw:0n,walletLamports:0n,estimateReserve:()=>{throw Error('no recipients')},quoteExactOut:()=>{throw Error('no recipients')}});
  assert.equal(empty.status,'idle');
+});
+
+test('discovery audit pins full deduplicated rows, source links and monotonic window lineage, not merely counts or ranking',t=>{
+ const {path,config}=setup(t);
+ ingestDiscoveryFixture(path,config,'a',window(0,1,[obs(1,1),obs(2,1)]));
+ ingestDiscoveryFixture(path,config,'b',window(0,1,[obs(1,1)]));
+ const pin=deriveDiscoveryIndexCheckpoint(path,config),read=()=>readDiscoveryRanking(path,config,{asOf,expectedCheckpoint:pin});
+ const ranking=read();assert.equal(pin.tradeCount,2);assert.equal(pin.linkCount,3);assert.equal(pin.windowCount,2);
+ const db=new DatabaseSync(path);t.after(()=>db.close());
+ // Position is not reflected by the ranking, but changes exact receipt
+ // attribution; altering a source link also cannot preserve the pin.
+ db.exec("UPDATE trades SET position=99 WHERE signature='fixture-tx-1'");
+ assert.deepEqual(readDiscoveryRanking(path,config,{asOf}).queue,ranking.queue);
+ assert.throws(read,/Independent discovery index checkpoint mismatch/);
+ db.exec("UPDATE trades SET position=1 WHERE signature='fixture-tx-1'");
+ assert.deepEqual(read(),ranking);
+ db.exec("DELETE FROM trade_sources WHERE source_id='b'");
+ assert.throws(read,/Independent discovery index checkpoint mismatch/);
+ db.exec("INSERT INTO trade_sources VALUES('fixture-tx-1','b')");
+ db.exec("DELETE FROM windows WHERE source_id='b'");
+ assert.throws(read,/lineage incomplete/);
+ db.exec("UPDATE sources SET watermark=0,observed_at=NULL WHERE id='b'");
+ assert.throws(read,/source membership/);
+});
+
+test('checkpoint-bound writer rolls back wrong next and stale prior, accepts a separately built witness and exact restart replay',t=>{
+ const first=setup(t),witness=setup(t),w=window(0,1,[obs(1,1),obs(2,1)]);
+ const prior=deriveDiscoveryIndexCheckpoint(first.path,first.config);
+ ingestDiscoveryFixture(witness.path,witness.config,'a',w);
+ const next=deriveDiscoveryIndexCheckpoint(witness.path,witness.config);
+ const commit=pins=>ingestCheckpointBoundDiscoveryFixture(first.path,first.config,'a',w,pins);
+ assert.throws(()=>commit({prior,next:{...next,contentDigest:'0'.repeat(64)}}),/Independent discovery index checkpoint mismatch/);
+ assert.deepEqual(deriveDiscoveryIndexCheckpoint(first.path,first.config),prior);
+ const result=commit({prior,next});assert.equal(result.checkpointTransitionVerified,true);assert.equal(result.inserted,2);
+ assert.deepEqual(deriveDiscoveryIndexCheckpoint(first.path,first.config),next);
+ assert.throws(()=>commit({prior,next}),/Independent discovery index checkpoint mismatch/);
+ assert.equal(commit({prior:next,next}).status,'already-indexed');
+ assert.deepEqual(deriveDiscoveryIndexCheckpoint(first.path,first.config),next);
 });

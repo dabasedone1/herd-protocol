@@ -51,6 +51,7 @@ export async function reviewFundedCandidateObservation(input){
  // the very selection used for RPC, before any recipient read.
  const snapshot=await observeImportedCandidates(opts.inventoryPath,opts.inventoryScope,opts);
  if(selectionPin!==undefined){check(snapshot.selectionDigest===selectionPin,'Independent selection checkpoint changed');base.selectionCheckpointVerified=true;}
+ if(opts.expectedDiscoveryCheckpoint!==undefined){base.discoveryCheckpointVerified=true;base.discoveryContentDigest=opts.expectedDiscoveryCheckpoint.contentDigest;}
  const count=snapshot.observations.filter(x=>x.status==='no-herdtest-account-observed').length;
  if(!count){const after=await reviewAlignedCandidateFunding(opts);check(JSON.stringify(after)===JSON.stringify(funding)&&readImportedCandidateSelectionDigest(opts.inventoryPath,opts.inventoryScope,opts)===snapshot.selectionDigest,'Funding or candidate selection changed during review');return {...base,status:'no-matching-new-account-observation',illustrativeWalletCeiling:0,observedNoAccountCount:0,illustrativeDeliveryReserveLamports:'0',rpcObservationMade:snapshot.status!=='no-observations',readCalls:reads,matchedCandidates:snapshot.totalMatchedCandidates,screenedCandidates:snapshot.matchedForObservation,deferredCandidates:snapshot.totalMatchedCandidates-snapshot.matchedForObservation};}
  check(nat(snapshot.startSlot)&&snapshot.startSlot>=funding.watermark,'Recipient observations precede funding watermark');

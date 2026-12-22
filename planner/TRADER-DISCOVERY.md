@@ -13,3 +13,37 @@ The ranking emits **observations only**, not eligible recipients. No live list, 
 The SQLite test exercises 60,000 synthetic wallet records across two overlapping source histories (120,000 source observations), reopening the database for each operation. It checks transaction deduplication, deterministic ranking, 90-day expiry, atomic conflict rollback, replay, and fixture-only screening. The existing adaptive planner limits a candidate prefix to 5,000, prioritizes held inventory, reserves the delivery fees first, and requests only the exact shortfall if needed. The fixture preview does not reserve or deliver anything. Raw DBC fixture tests exercise the same read-only scanner with mocked finalized RPC responses, including a blocked unknown activity window. All results remain zero-transaction previews; these are not live throughput or payment tests.
 
 Run locally with Node 24: `node --test *.test.mjs planner/*.test.mjs`.
+
+### Independent durable index commitments (development only)
+
+`deriveDiscoveryIndexCheckpoint(path, scope)` streams a digest of the
+configuration, every source anchor/checkpoint, bounded contiguous window
+lineage, deduplicated receipt attribution (including slot and position), and
+every source membership edge. It returns counts and a digest, not wallets or
+raw evidence. The v1 index does not retain historical RPC windows, so this
+commitment is not independent receipt authentication or a complete history.
+The audit has explicit bounds of 2 million trades, 2 million links and
+200,000 windows; do not truncate observations to fit these limits.
+
+Retain the commitment separately and supply it as `expectedCheckpoint` to
+`readDiscoveryRanking`: the entire audit and ranking use one SQLite read
+transaction. For the isolated review writer, use
+`refreshCheckpointBoundDevnetDiscovery(path, scope, sourceId, options,
+{prior,next})`. Independently retain the exact prior and reviewed next
+commitments (e.g. derive the latter from a disposable witness index using
+reviewed read-only evidence). The prior is verified before any RPC, and
+both commitments are checked within the atomic write transaction. A wrong
+next rolls back all trades, source links and cursor changes. A stale prior
+cannot inherit or silently overwrite a newer generation. The fixture-only
+equivalent tests exact replay using the already-committed pin as both prior
+and next. Never derive the expected next from the written destination.
+
+The private funded candidate sequence now requires
+`input.expectedDiscoveryCheckpoint` as well as the exact retained selection
+digest. The pin is verified before any wallet RPC and during repeated
+selection audits; a modified receipt position that leaves the ranking
+unchanged still blocks. With zero acquisition coverage no wallet reads are
+performed and the discovery pin is not evaluated. The tests use 60,000
+synthetic wallets (120,000 source memberships), an isolated synthetic
+discovery witness and archived actual claim/buyback receipts. No new
+independent live trader evidence or authorization is established.

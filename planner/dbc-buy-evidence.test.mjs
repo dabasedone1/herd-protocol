@@ -526,7 +526,21 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const trade=fixture({buyer:walletId,payer:walletId,existing:true});trade.tx.slot=pairSlot+1;trade.tx.blockTime=purchase.blockTime+1;
  const dsScope={...s,route:'dbc'},discoveryScope={network:'devnet',mode:'read-only',sources:[{id:'synthetic',scope:dsScope,watermark:pairSlot,anchors:[s.pool,s.baseVault,s.quoteVault].map(address=>({address,signature:oldSig,slot:pairSlot}))}]};
  initializeDiscoveryIndex(discoveryPath,discoveryScope);
- const found=await refreshDevnetDiscovery(discoveryPath,discoveryScope,'synthetic',{asOf,call:history([trade],pairSlot,pairSlot+1),maxReceipts:3});
+ // Build the expected next commitment on a separate disposable witness
+ // database from the synthetic discovery read protocol.
+ const {deriveDiscoveryIndexCheckpoint,refreshCheckpointBoundDevnetDiscovery}=await import('./discovery-index.mjs');
+ const witnessDiscovery=join(root,'discovery-witness.sqlite');
+ initializeDiscoveryIndex(witnessDiscovery,discoveryScope);
+ const discoveryPrior=deriveDiscoveryIndexCheckpoint(discoveryPath,discoveryScope);
+ const discoveryOptions=()=>({asOf,call:history([trade],pairSlot,pairSlot+1),maxReceipts:3});
+ await refreshDevnetDiscovery(witnessDiscovery,discoveryScope,'synthetic',discoveryOptions());
+ const discoveryNext=deriveDiscoveryIndexCheckpoint(witnessDiscovery,discoveryScope);
+ let staleReads=0;
+ await assert.rejects(refreshCheckpointBoundDevnetDiscovery(discoveryPath,discoveryScope,'synthetic',{...discoveryOptions(),call:()=>{staleReads++;throw Error('Unexpected RPC')}},{prior:discoveryNext,next:discoveryNext}),/Independent discovery index checkpoint mismatch/);assert.equal(staleReads,0);
+ await assert.rejects(refreshCheckpointBoundDevnetDiscovery(discoveryPath,discoveryScope,'synthetic',discoveryOptions(),{prior:discoveryPrior,next:discoveryPrior}),/Independent discovery index checkpoint mismatch/);
+ assert.deepEqual(deriveDiscoveryIndexCheckpoint(discoveryPath,discoveryScope),discoveryPrior);
+ const found=await refreshCheckpointBoundDevnetDiscovery(discoveryPath,discoveryScope,'synthetic',discoveryOptions(),{prior:discoveryPrior,next:discoveryNext});
+ assert.equal(found.index.checkpointTransitionVerified,true);
  assert.equal(found.index?.inserted,1,JSON.stringify(found));
  const slot=pairSlot+2,requests=[];
  const candidateCheckpoint={csvPath,revision:1,expectedDigest:imported.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]};
@@ -607,12 +621,13 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const windows=[firstTranscript],sequenceDigest=pairedTranscriptSequenceDigest(windows);
  const replayPin=(await derivePairedSequenceObservationPin(proposal,windows,sequenceDigest)).expectedPair;
  const {mixedDir:unusedMixed,holderDir:unusedHolder,clock:unusedClock,...fundedInput}=guarded;
- const selectionPin=await deriveStagedCandidateSelectionDigest(fundedInput,transfer);
+ const expectedDiscoveryCheckpoint=deriveDiscoveryIndexCheckpoint(discoveryPath,discoveryScope);
+ const selectionPin=await deriveStagedCandidateSelectionDigest({...fundedInput,expectedDiscoveryCheckpoint},transfer);
  assert.equal(selectionPin.transferVerified,true);assert.equal(selectionPin.importedCandidates,1);
- const pinnedInput={...fundedInput,expectedSelectionDigest:selectionPin.selectionDigest,reservationReview:{...fundedInput.reservationReview,expectedPair:replayPin}};
+ const pinnedInput={...fundedInput,expectedDiscoveryCheckpoint,expectedSelectionDigest:selectionPin.selectionDigest,reservationReview:{...fundedInput.reservationReview,expectedPair:replayPin}};
  const record=opts=>recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,pinnedInput,transfer,opts);
  const evidence=await record({clock:()=>asOf+1000,call:observation()});
- assert.equal(evidence.summary.selectionCheckpointVerified,true);assert.equal(evidence.summary.illustrativeWalletCeiling,1);assert.equal(evidence.summary.packetCoverage.maxPacketBytes,387);
+ assert.equal(evidence.summary.selectionCheckpointVerified,true);assert.equal(evidence.summary.discoveryCheckpointVerified,true);assert.equal(evidence.summary.illustrativeWalletCeiling,1);assert.equal(evidence.summary.packetCoverage.maxPacketBytes,387);
  assert.equal(evidence.summary.illustrativeDeliveryReserveLamports,'760875');assert.equal(evidence.summary.paymentAuthorized,false);assert.equal(evidence.summary.eligibleRecipients,0);assert.equal(evidence.summary.transactionsSent,0);
  assert(!JSON.stringify(evidence.summary).includes(walletId));assert(!JSON.stringify(evidence).includes(inventoryPath));
  const evidenceDigest=pairedTranscriptDigest(evidence),replay=(b=evidence,d=evidenceDigest,i=pinnedInput)=>replayStagedFundedPairedSequence(proposal,windows,sequenceDigest,i,transfer,b,d);
@@ -622,6 +637,14 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  for(const mutate of [x=>x.reads.push(x.reads[0]),x=>x.reads[0].method='sendTransaction',x=>x.ticks.pop(),x=>x.summary.illustrativeWalletCeiling++]){const b=structuredClone(evidence);mutate(b);await assert.rejects(replay(b,pairedTranscriptDigest(b)))}
  let rejectedReads=0;
  await assert.rejects(recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,{...pinnedInput,expectedSelectionDigest:'0'.repeat(64)},transfer,{clock:()=>asOf+1000,call:()=>{rejectedReads++;throw Error('Unexpected RPC')}}),/Independent selection checkpoint mismatch/);assert.equal(rejectedReads,0);
+ // The trader ranking itself does not depend on transaction position.
+ // Even so, a modified indexed receipt must fail before any wallet reads.
+ const discoveryDb=new DatabaseSync(discoveryPath);t.after(()=>discoveryDb.close());
+ const position=discoveryDb.prepare('SELECT position FROM trades').get().position;
+ discoveryDb.exec('UPDATE trades SET position=position+1');
+ await assert.rejects(record({clock:()=>asOf+1000,call:()=>{rejectedReads++;throw Error('Unexpected RPC')}}),/Independent discovery index checkpoint mismatch/);assert.equal(rejectedReads,0);
+ discoveryDb.prepare('UPDATE trades SET position=?').run(position);
+ assert.deepEqual(await replay(),restored);
  await assert.rejects(record({clock:()=>asOf+1000,call:()=>{throw Error('fixture timeout')}}),/fixture timeout/);
  await assert.rejects(record({clock:()=>asOf+1000,call:observation({mutate:v=>v[0].lamports++})}),/drift/);
  await assert.rejects(replay(evidence,evidenceDigest,{...pinnedInput,assumedFeePerWalletLamports:'6401'}),/transcript or scope/);
