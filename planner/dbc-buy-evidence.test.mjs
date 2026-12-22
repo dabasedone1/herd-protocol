@@ -523,13 +523,13 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const mint=()=>({owner:TOKEN,executable:false,data:{parsed:{type:'mint',info:{supply:supplyAtomic,decimals:6,isInitialized:true,mintAuthority:null,freezeAuthority:null}}}});
  const account=a=>({owner:TOKEN,executable:false,data:{parsed:{type:'account',info:{owner:a.owner,mint:TESTNET.mint,state:'initialized',tokenAmount:{decimals:6,amount:a.atomicAmount}}}}});
  const pairReceipts=[{signature:claimId,tx:claim},{signature:buyId,tx:purchase}];
- function history(rows,anchorSlot,finalSlot){
+ function history(rows,anchorSlot,finalSlot,{reverseSameSlot=false}={}){
   return async(method,params)=>{
    if(method==='getGenesisHash')return TESTNET.genesis;
    if(method==='getSlot')return finalSlot;
    if(method==='getSignaturesForAddress'){
     const [key,options]=params;assert.equal(options.commitment,'finalized');
-    const found=rows.filter(r=>r.tx.transaction.message.accountKeys.some(a=>a.pubkey===key)).map(r=>({signature:r.signature,slot:r.tx.slot,err:r.tx.meta.err,confirmationStatus:'finalized'})).sort((a,b)=>b.slot-a.slot);
+    const found=(reverseSameSlot?rows:[...rows].reverse()).filter(r=>r.tx.transaction.message.accountKeys.some(a=>a.pubkey===key)).map(r=>({signature:r.signature,slot:r.tx.slot,err:r.tx.meta.err,confirmationStatus:'finalized'})).sort((a,b)=>b.slot-a.slot);
     found.push({signature:oldSig,slot:anchorSlot,err:null,confirmationStatus:'finalized'});
     return found.slice(options.before?found.findIndex(x=>x.signature===options.before)+1:0).slice(0,options.limit);
    }
@@ -755,7 +755,10 @@ test('archived receipt-backed funding joins positive synthetic candidate observa
  const extra=Array.from({length:105},(_,i)=>{const b=Buffer.alloc(32);b[0]=42;b.writeUInt32BE(i+1,28);return encode(b)});
  const records=extra.map((w,i)=>{const x=fixture({buyer:w,payer:w,existing:true});const sig=Buffer.alloc(64);sig[0]=42;sig.writeUInt32BE(i+1,60);x.signature=encode(sig);x.tx.transaction.signatures=[x.signature];x.tx.slot=pairSlot+1;x.tx.blockTime=purchase.blockTime+1;return x});
  const scalePath=join(root,'scaled-discovery.sqlite');initializeDiscoveryIndex(scalePath,discoveryScope);
- const scaled=await refreshDevnetDiscovery(scalePath,discoveryScope,'synthetic',{asOf,call:history(records,pairSlot,pairSlot+1),maxReceipts:200});
+ const scalePrior=deriveDiscoveryIndexCheckpoint(scalePath,discoveryScope);
+ await assert.rejects(refreshDevnetDiscovery(scalePath,discoveryScope,'synthetic',{asOf,call:history(records,pairSlot,pairSlot+1,{reverseSameSlot:true}),pageSize:20,maxReceipts:200}),/same-slot index\/anchor order mismatch/);
+ assert.deepEqual(deriveDiscoveryIndexCheckpoint(scalePath,discoveryScope),scalePrior);
+ const scaled=await refreshDevnetDiscovery(scalePath,discoveryScope,'synthetic',{asOf,call:history(records,pairSlot,pairSlot+1),pageSize:20,maxReceipts:200});
  assert.equal(scaled.index?.inserted,105,JSON.stringify(scaled));
  writeFileSync(csvPath,header+'\n'+extra.map((w,i)=>[String(i+1),w,...row.slice(2)].map(x=>'"'+x+'"').join(',')).join('\n')+'\n',{mode:0o600});
  const refreshed=importCandidateInventory(inventoryPath,inventoryScope,{csvPath,revision:2});

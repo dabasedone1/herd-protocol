@@ -10,3 +10,44 @@ const run=(f,extra={})=>collectFinalized({call:f.rpc,network:'devnet',anchors,pa
 test('pages to exact anchors, deduplicates cross-address observations, orders by block, defers new slots',async()=>{const f=fake(),out=await run(f);assert.deepEqual(out.receipts.map(x=>x.signature),[one,two]);assert.deepEqual(out.receipts[0].addresses,[a,b]);assert.deepEqual(out.candidateAnchors,[{address:a,signature:two,slot:10},{address:b,signature:one,slot:10}]);assert.equal(f.calls.filter(x=>x==='getTransaction').length,2);assert.equal(f.calls.filter(x=>x==='getBlock').length,1);assert.equal(out.cursorCommitted,false);assert.equal(out.transactionsSent,0);assert.ok(out.receipts.every(x=>x.status==='unclassified'))});
 test('fails closed on missing anchors, page/receipt budget, bad finality, missing block or mismatched transaction',async()=>{for(const options of [{missing:true},{badTx:true},{missingBlock:true},{wrongStatus:true}])await assert.rejects(run(fake(options)));await assert.rejects(run(fake(),{maxPages:1}),/anchor missing/);await assert.rejects(run(fake(),{maxReceipts:1}),/budget/)});
 test('wrong network, wrong genesis and missing anchors cannot start collection',async()=>{const f=fake();await assert.rejects(run(f,{network:'mainnet-beta'}),/Devnet only/);assert.deepEqual(f.calls,[]);await assert.rejects(run(fake({wrongGenesis:true})),/genesis/);await assert.rejects(run(fake(),{anchors:[]}),/anchors/)});
+
+test('same-slot starting anchor requires exact later block position; wrong order and absent anchor cannot advance',async()=>{
+ const scoped=[{address:a,signature:old,slot:10}];
+ const make=(block,history=[row(two,10),row(old,10)])=>{
+  const calls=[];
+  return {calls,rpc:async(method,params)=>{
+   calls.push(method);
+   if(method==='getGenesisHash')return TESTNET.genesis;
+   if(method==='getSlot')return 10;
+   if(method==='getSignaturesForAddress'){const before=params[1].before;return history.slice(before?history.findIndex(r=>r.signature===before)+1:0,before?undefined:1)}
+   if(method==='getTransaction')return {slot:10,blockTime:100,transaction:{signatures:[params[0]],message:{accountKeys:[a]}},meta:{err:null}};
+   if(method==='getBlock')return {blockTime:100,signatures:block};
+   throw Error('Unexpected method');
+  }};
+ };
+ const f=make([old,two]);const r=await run(f,{anchors:scoped,pageSize:1});
+ assert.deepEqual(r.candidateAnchors,[{address:a,signature:two,slot:10}]);assert.equal(r.receipts[0].order,1);
+ assert.equal(f.calls.filter(x=>x==='getBlock').length,1);assert.equal(r.transactionsSent,0);
+ for(const block of [[two,old],[two],[old,two,two],[old,'bad',two]])await assert.rejects(run(make(block),{anchors:scoped,pageSize:1}));
+});
+
+test('quiet conflicting shared anchor metadata, malformed transaction keys and oversized block membership fail closed',async()=>{
+ const scoped=[{address:a,signature:old,slot:5},{address:b,signature:old,slot:5}];
+ const quiet=async(method,params)=>{
+  if(method==='getGenesisHash')return TESTNET.genesis;
+  if(method==='getSlot')return 10;
+  if(method==='getSignaturesForAddress')return [row(old,5,params[0]===a?null:{fixture:'conflict'})];
+  throw Error('Unexpected method');
+ };
+ await assert.rejects(collectFinalized({call:quiet,network:'devnet',anchors:scoped}),/Conflicting indexed anchor metadata/);
+ const source=fake();
+ for(const keys of [[a,a,b],[a,b,'invalid']]){
+  const rpc=async(method,params)=>{
+   const r=await source.rpc(method,params);
+   if(method==='getTransaction')r.transaction.message.accountKeys=keys;
+   return r;
+  };
+  await assert.rejects(run({rpc}),/Invalid transaction keys/);
+ }
+ await assert.rejects(run({rpc:async(method,params)=>method==='getBlock'?{blockTime:100,signatures:new Array(1000001)}:source.rpc(method,params)}),/membership budget exceeded/);
+});

@@ -27,7 +27,7 @@ function makeClaim(signature,slot,route='dbc'){
 }
 const initial=makeClaim(one,10),scope=initial.scope,addresses=[scope.pool,scope.quoteVault,scope.treasury];
 const config={...S,watermark:5,anchors:addresses.map(address=>({address,slot:5,signature:old})),scopes:[scope],limits:{pageSize:2,maxPages:10,maxReceipts:10}};
-function adapter({watermark=10,claims=[initial],missingAnchor=false,omitAddress=null,wrongGenesis=false,wrongBlock=false}={}){
+function adapter({watermark=10,claims=[initial],missingAnchor=false,omitAddress=null,wrongGenesis=false,wrongBlock=false,reverseIndex=null}={}){
  const calls=[];const indexed=new Map(claims.map(c=>[c.signature,c]));
  const rpc=async(method,params)=>{
   calls.push(method);
@@ -35,12 +35,12 @@ function adapter({watermark=10,claims=[initial],missingAnchor=false,omitAddress=
   if(method==='getSlot')return watermark;
   if(method==='getSignaturesForAddress'){
    const [address,options]=params;assert.ok(addresses.includes(address));assert.equal(options.commitment,'finalized');assert.equal(options.minContextSlot,watermark);
-   const rows=[...claims].filter(c=>omitAddress!==address||c.signature!==one).sort((a,b)=>b.slot-a.slot).map(c=>({signature:c.signature,slot:c.slot,err:c.tx.meta.err,confirmationStatus:'finalized'}));
+   const rows=[...claims].filter(c=>omitAddress!==address||c.signature!==one).sort((a,b)=>b.slot-a.slot||(address===reverseIndex?claims.indexOf(a)-claims.indexOf(b):claims.indexOf(b)-claims.indexOf(a))).map(c=>({signature:c.signature,slot:c.slot,err:c.tx.meta.err,confirmationStatus:'finalized'}));
    if(!missingAnchor)rows.push({signature:old,slot:5,err:null,confirmationStatus:'finalized'});
    const start=options.before?rows.findIndex(r=>r.signature===options.before)+1:0;return rows.slice(start,start+options.limit);
   }
   if(method==='getTransaction'){assert.equal(params[1].commitment,'finalized');return indexed.get(params[0])?.tx??null}
-  if(method==='getBlock'){assert.equal(params[1].commitment,'finalized');const c=claims.find(c=>c.slot===params[0]);return {blockTime:c.tx.blockTime,signatures:wrongBlock?[unknown]:[c.signature]}}
+  if(method==='getBlock'){assert.equal(params[1].commitment,'finalized');const block=claims.filter(c=>c.slot===params[0]);return {blockTime:block[0].tx.blockTime,signatures:wrongBlock?[unknown]:block.map(c=>c.signature)}}
   throw Error('Forbidden RPC method');
  };return {rpc,calls};
 }
@@ -100,4 +100,25 @@ test('bounded HTTP read adapter supplies a full scan; a rejected transport canno
  const before=await readFile(join(dir,filename),'utf8');let requests=0;
  const broken=createDevnetReadRpc({url:'https://api.devnet.solana.com',fetchImpl:async()=>{requests++;return new Response('unavailable',{status:503})}});
  await assert.rejects(refreshClaimCursor(dir,{...S,call:broken}),/no retry performed/);assert.equal(requests,1);assert.equal(await readFile(join(dir,filename),'utf8'),before);
+}));
+
+test('same-slot finalized claim order across page boundaries pins the last head, rejects one contradictory index atomically, and restarts without extra credit',()=>isolated(async dir=>{
+ await initializeClaimCursor(dir,config);
+ const before=await readFile(join(dir,filename),'utf8'),claims=[initial,makeClaim(two,10),makeClaim(unknown,10)];
+ // 3 observations at one slot; page size 2 forces an intra-slot page boundary.
+ await assert.rejects(refresh(dir,adapter({claims,reverseIndex:scope.pool})),/same-slot index\/anchor order mismatch/);
+ assert.equal(await readFile(join(dir,filename),'utf8'),before);
+ const result=await refresh(dir,adapter({claims}));
+ assert.equal(result.newClaimReceipts,3);assert.equal(result.observedFeeLamports,'15840000');assert.equal(result.transactionsSent,0);
+ const saved=await readFile(join(dir,filename),'utf8'),record=JSON.parse(saved).records[0];
+ assert.deepEqual(record.claims.map(c=>[c.signature,c.order]),claims.map((c,i)=>[c.signature,i]));
+ assert.ok(record.anchors.every(a=>a.signature===unknown&&a.slot===10));
+ assert.equal((await refresh(dir,adapter({claims}))).status,'unchanged');
+ assert.equal(await readFile(join(dir,filename),'utf8'),saved);
+ // A same-slot delayed receipt returned after the latest head cannot earn
+ // credit. Its position relative to the committed head must be proved.
+ const late=makeClaim('G'.repeat(64),10);
+ const delayed=await refresh(dir,adapter({claims:[...claims,late]}));
+ assert.equal(delayed.status,'blocked-unclassified');assert.equal(delayed.unclassified[0].reason,'replay-or-delayed-history');
+ assert.equal(await readFile(join(dir,filename),'utf8'),saved);
 }));
