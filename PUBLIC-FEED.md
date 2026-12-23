@@ -231,3 +231,22 @@ commitment, exercises bounded 100+5 row pagination, 64 distinct concurrent
 lookups and rejection of rewritten rows and wrong-cluster links. This is
 load/contract evidence, not 40,497 actual holders or an independently
 authenticated settlement ledger. Production feed remains strictly separate.
+
+### Settlement-progress-bound private index
+
+A separate private indexed generation may bind its historical tracker
+projection to the durable, independently pinned combined reservation witness.
+Supply `combinedProgressStore: {directory, reviewInput, expectedPlanDigest,
+expectedCurrentDigest}` alongside the paired journal input to
+`deriveIndexedDevnetExpectedCheckpoint` and
+`advanceCheckpointBoundDevnetModel`. The witness is freshly reviewed against
+the exact projected receipt pair. The private analytics generation commits
+to count-only matched receipts, the original retained native and inventory
+ceilings and the progress plan/current/previous digests. It cannot transition
+to an unguarded generation, switch cohorts or skip a progress link; the
+normal independently retained prior and next indexed checkpoints remain
+required. No reservation is released or retry authorized. Use a separate
+private directory outside the source and progress journals; the archived
+read-only endpoint remains loopback-only and devnet-labelled. Historical
+receipt tests use actual signed transactions and synthetic index/opening
+evidence, not authenticated complete chain history or live mainnet data.

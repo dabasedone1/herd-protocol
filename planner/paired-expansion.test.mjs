@@ -14,7 +14,7 @@ import {initializeMixedCursor,readMixedCursorEvidence} from './mixed-cursor-jour
 import {initializeHolderCursor,readHolderCursorEvidence} from './holder-cursor-journal.mjs';
 import {refreshAlignedObservations,readAlignedObservations} from './aligned-observation-review.mjs';
 import {initializeDevnetReadModel,advanceDevnetReadModel,readDevnetReadModel} from './continuous-devnet-read-model.mjs';
-import {initializeIndexedDevnetModel,deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel,auditIndexedDevnetGeneration,checkpointBoundDevnetReaders} from './indexed-devnet-read-model.mjs';
+import {initializeIndexedDevnetModel,advanceIndexedDevnetModel,deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel,auditIndexedDevnetGeneration,checkpointBoundDevnetReaders} from './indexed-devnet-read-model.mjs';
 const TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',SYSTEM='11111111111111111111111111111111';
 test('paired archive claim, buyback, new ATA delivery and sponsored purchase/reward advance private trackers across an interrupted holder refresh',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
  const root=mkdtempSync(join(tmpdir(),'herd-paired-expansion-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
@@ -410,12 +410,33 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  await assert.rejects(initializeCombinedProgressStore(progressDir,openingPins),/already exists/);
  const openingBytes=readFileSync(progressFile);
  assert.equal((await readCombinedProgressStore(progressDir,{reviewInput:splitInput,expectedPlanDigest:fixedPlan,expectedCurrentDigest:progressOpening.witness.digest})).replayed,true);
+ // The independent indexed witness must bind the same pending receipt pair
+ // AND fixed reservation cohort; it cannot be silently downgraded to a
+ // generic tracker view or published as live/mainnet data.
+ const guardedDir=mkdtempSync(join(root,'guarded-index-')),guardedFile=join(guardedDir,'view.sqlite');
+ const guardedSource=(reviewInput,witness)=>({...reviewInput.paired,combinedProgressStore:{directory:progressDir,reviewInput,expectedPlanDigest:fixedPlan,expectedCurrentDigest:witness.digest}});
+ const pendingSource=guardedSource(splitInput,progressOpening.witness);
+ initializeIndexedDevnetModel(guardedFile,indexScope);
+ await assert.rejects(advanceIndexedDevnetModel(guardedFile,indexScope,pendingSource),/Independent indexed transition/);
+ await assert.rejects(deriveIndexedDevnetExpectedCheckpoint(indexScope,{...pendingSource,...pair}),/source directory mismatch/);
+ const expectedPending=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pendingSource);
+ await advanceCheckpointBoundDevnetModel(guardedFile,indexScope,pendingSource,{prior:null,next:expectedPending});
+ const pendingReader=checkpointBoundDevnetReaders(guardedFile,indexScope,expectedPending);t.after(()=>pendingReader.close());
+ const pendingAnalytics=pendingReader.readAnalytics();
+ assert.equal(pendingAnalytics.settlementProgress.matchedSettlementReceipts,1);
+ assert.equal(pendingAnalytics.settlementProgress.retainedNativeLamports,'5828150');
+ assert.equal(pendingAnalytics.settlementProgress.reservationReleaseAuthorized,false);
+ assert.equal(pendingAnalytics.publicFeedEligible,false);assert(!JSON.stringify(pendingAnalytics).includes(progressDir));
+
 
 
  splitReward.current=calculateReservedReviewCheckpoint({manifest:rewardManifest,expectedDigest:splitReward.digest,observations:[observations[1]],observedAt:reward.time,previousCheckpoint:splitReward.initial});
  appendReservedReviewObservations(splitReward.dir,{manifest:rewardManifest,expectedDigest:splitReward.digest,expectedCurrentCheckpoint:splitReward.initial,expectedNextCheckpoint:splitReward.current,observedAt:reward.time,addedObservations:[observations[1]]});
  const finished=await reviewCombinedHistoricalReservation({...combinedInput,reservation:splitReservation()});
- const finishedInput={...combinedInput,reservation:splitReservation()};
+ const guardedFinal=await refreshAlignedObservations({...interruptedPair,expectedPriorPair:{mixedChecksum:duringPin.mixedChecksum,holderChecksum:duringPin.holderChecksum},expectedSettlements:[payment],call:rpc(reward).call});
+ const guardedMixed=await readMixedCursorEvidence(interruptedPair.mixedDir,s),guardedHolder=await readHolderCursorEvidence(interruptedPair.holderDir,s);
+ const guardedPair={mixedChecksum:guardedMixed.checksum,holderChecksum:guardedHolder.checksum,watermark:guardedFinal.watermark,asOf:guardedFinal.asOf};
+ const finishedInput={...combinedInput,paired:interruptedPair,expectedPair:guardedPair,reservation:splitReservation()};
  assert.equal(combinedProgressPlanDigest(finishedInput),fixedPlan);
  const completedProgress=await reviewCombinedProgress({reviewInput:finishedInput,...priorProgress});
  assert.equal(completedProgress.witness.previousDigest,progressOpening.witness.digest);assert.equal(completedProgress.witness.matchedSettlementReceipts,2);assert.equal(completedProgress.witness.retainedNativeLamports,progressOpening.witness.retainedNativeLamports);assert.equal(completedProgress.retryAuthorized,false);
@@ -441,8 +462,34 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  await assert.rejects(advanceCombinedProgressStore(progressDir,advancePins),/Interrupted/);
  assert.deepEqual(readFileSync(progressFile),durableBytes);unlinkSync(progressFile+'.tmp');
  assert.deepEqual((await readCombinedProgressStore(progressDir,currentStorePins)).witness,completedProgress.witness);
+ const completedSource=guardedSource(finishedInput,completedProgress.witness);
+ const expectedCompleted=await deriveIndexedDevnetExpectedCheckpoint(indexScope,completedSource);
+ const expectedUnbound=await deriveIndexedDevnetExpectedCheckpoint(indexScope,finishedInput.paired);
+ assert.notEqual(expectedCompleted.viewDigest,expectedUnbound.viewDigest);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(guardedFile,indexScope,finishedInput.paired,{prior:expectedPending,next:expectedUnbound}),/cannot add or remove guard/);
+ await assert.rejects(advanceCheckpointBoundDevnetModel(guardedFile,indexScope,completedSource,{prior:expectedPending,next:expectedUnbound}),/independent next checkpoint/);
+ await assert.rejects(deriveIndexedDevnetExpectedCheckpoint(indexScope,{...completedSource,combinedProgressStore:{...completedSource.combinedProgressStore,expectedCurrentDigest:progressOpening.witness.digest}}),/Independent prior/);
+ assert.equal(auditIndexedDevnetGeneration(guardedFile,indexScope,expectedPending).contentDigest,expectedPending.contentDigest);
+ await advanceCheckpointBoundDevnetModel(guardedFile,indexScope,completedSource,{prior:expectedPending,next:expectedCompleted});
+ assert.throws(()=>pendingReader.readAnalytics(),/generation changed/);
+ assert.throws(()=>auditIndexedDevnetGeneration(guardedFile,indexScope,expectedPending),/checkpoint mismatch/);
+ const completedReader=checkpointBoundDevnetReaders(guardedFile,indexScope,expectedCompleted);t.after(()=>completedReader.close());
+ const completedAnalytics=completedReader.readAnalytics();
+ assert.equal(completedAnalytics.settlementProgress.previousDigest,progressOpening.witness.digest);
+ assert.equal(completedAnalytics.settlementProgress.matchedSettlementReceipts,2);
+ assert.equal(completedAnalytics.settlementProgress.retainedNativeLamports,pendingAnalytics.settlementProgress.retainedNativeLamports);
+ assert.equal(completedAnalytics.treasury.observedClaimedLamports,'7920000');
+ assert.equal(completedAnalytics.metrics.observedPaidLamports,'4200000');
+ assert.equal(completedAnalytics.transactionsSent,0);assert.equal(completedAnalytics.publicFeedEligible,false);
+ assert.equal((await advanceCheckpointBoundDevnetModel(guardedFile,indexScope,completedSource,{prior:expectedCompleted,next:expectedCompleted})).status,'replay');
+ await assert.rejects(advanceIndexedDevnetModel(guardedFile,indexScope,finishedInput.paired),/Independent indexed transition/);
+ const guardedArchive=await startPrivateDevnetArchive({file:guardedFile,scope:indexScope,expected:expectedCompleted,token});t.after(()=>guardedArchive.close());
+ const guardedResponse=await request(guardedArchive,path('analytics',expectedCompleted));
+ assert.equal(guardedResponse.status,200);assert.deepEqual((await guardedResponse.json()).data,completedAnalytics);
+ await guardedArchive.close();
 
- await assert.rejects(reviewCombinedProgress({reviewInput:splitInput,...completedPins}),/checkpoint mismatch or rollback/);
+
+ await assert.rejects(reviewCombinedProgress({reviewInput:splitInput,...completedPins}),/checkpoint mismatch/);
  // Even an independently re-pinned replacement plan is not the continuation.
  const alternative=combinedProgressPlanDigest(combinedInput);
  assert.notEqual(alternative,fixedPlan);
@@ -466,7 +513,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
 
  assert.equal(finished.settlementWindowCount,2);assert.equal(finished.completedSettlementWindowCount,2);assert.equal(finished.uniqueReservedRewardRecipients,1);assert.equal(finished.matchedAcquisitionReceipts,1);assert.equal(finished.matchedSettlementReceipts,2);assert.equal(finished.combinedRetainedNativeLamports,combined.combinedRetainedNativeLamports);
  assert.equal(finished.rewardCohort.observedPaidLamports,'4200000');assert.equal(finished.rewardCohort.unmatchedReservedPrincipalLamports,'0');assert.equal(finished.rewardCohort.retainedFeeCeilingLamports,'6400');assert.equal(finished.rewardCohort.referenceStatus,'no-observed-self-funded-weight');assert.equal(finished.rewardCohort.comparison.zeroWeightReservedPrincipalLamports,'4200000');assert.deepEqual(finished.rewardCohort,combined.rewardCohort);
- await assert.rejects(reviewCombinedHistoricalReservation(splitInput),/checkpoint mismatch or rollback/);
+ await assert.rejects(reviewCombinedHistoricalReservation(splitInput),/checkpoint mismatch/);
  // A fresh descriptor/checkpoint cannot make a second payment obligation
  // out of the same reward wallet, nor move a settlement into the buy window.
  const doubled={...budget,rewardPrincipalLamports:'8400000',rewardFeeLamports:'12800'};
@@ -599,7 +646,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(strictFunding.reservationCoverageStatus,'combined-acquisition-full-ceilings-retained');assert.equal(strictFunding.remainingAccountingLamports,'0');assert.equal(strictFunding.remainingObservedAcquiredRaw,'0');
  assert.deepEqual(await reviewStagedReservedAlignedFunding(strictInput,transfer),strictFunding);
  const progressGuard={...priorProgress,expectedCurrentDigest:completedProgress.witness.digest};
- const splitFundingInput={...strictInput,reservationReview:{...strictInput.reservationReview,reservation:splitReservation()},combinedProgressReview:progressGuard};
+ const splitFundingInput={...strictInput,...finishedInput.paired,reservationReview:{...strictInput.reservationReview,expectedPair:guardedPair,reservation:splitReservation()},combinedProgressReview:progressGuard};
  const splitFunding=await reviewStagedReservedAlignedFunding(splitFundingInput,transfer);
  const storeGuard={directory:progressDir,expectedPlanDigest:fixedPlan,expectedCurrentDigest:completedProgress.witness.digest};
  const storedFundingInput={...splitFundingInput,combinedProgressReview:undefined,combinedProgressStore:storeGuard};

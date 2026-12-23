@@ -3,8 +3,9 @@
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
 import {lstatSync,realpathSync,openSync,closeSync} from 'node:fs';
-import {dirname,resolve} from 'node:path';
+import {dirname,resolve,sep} from 'node:path';
 import {derivePairedDevnetProjection,assertDevnetProjectionAdvance} from './continuous-devnet-read-model.mjs';
+import {readCombinedProgressStore} from './combined-progress-store.mjs';
 
 const check=(v,m)=>{if(!v)throw Error(m)};
 const sha=s=>createHash('sha256').update(s).digest('hex');
@@ -42,6 +43,7 @@ function readHead(db,s){
  const meta=JSON.parse(row.metadata),analytics=JSON.parse(row.analytics);
  check(digest(meta.viewDigest)&&scope(meta)===scope(s)&&meta.slot===row.slot&&nat(meta.observedThrough)&&analytics.viewDigest===meta.viewDigest&&analytics.slot===meta.slot&&analytics.observedThrough===meta.observedThrough&&analytics.network==='devnet'&&analytics.campaign===s.campaign&&analytics.mint===s.mint&&json([...analytics.pools].sort())===json([...s.pools].sort())&&analytics.publicFeedEligible===false&&analytics.transactionsEnabled===false&&analytics.transactionsSent===0&&analytics.updatedAt===null,'Invalid indexed generation stamp');
  for(const k of ['mixed','holder'])check(nat(meta[k]?.index)&&digest(meta[k]?.opening)&&digest(meta[k]?.head),'Invalid indexed lineage');
+ check(json(meta.settlementProgress??null)===json(analytics.settlementProgress??null),'Indexed progress stamp mismatch');
  check(nat(meta.slot)&&json(meta)===row.metadata&&json(analytics)===row.analytics,'Noncanonical indexed generation');
  return {meta,analytics,metadataBody:row.metadata,analyticsBody:row.analytics};
 }
@@ -61,8 +63,32 @@ export function initializeIndexedDevnetModel(file,s){
 async function pairedProjection(s,input){
  const pinned=scope(s);
  check(input?.network===s.network&&input.mode===s.mode&&input.campaign===s.campaign,'Indexed source scope mismatch');
- const next=await derivePairedDevnetProjection(input);
- check(scope(next.metadata)===pinned,'Indexed projection scope mismatch');return next;
+ const source=structuredClone(input),guard=source.combinedProgressStore;
+ const next=await derivePairedDevnetProjection(source);
+ check(scope(next.metadata)===pinned,'Indexed projection scope mismatch');
+ if(guard!==undefined){
+  // The private store is independently pinned and freshly reviewed; the
+  // projected receipt pair must be exactly the pair that witness reviewed.
+  const {directory,reviewInput,expectedPlanDigest,expectedCurrentDigest}=guard;
+  check(reviewInput?.paired&&['mixedDir','holderDir'].every(k=>realpathSync(reviewInput.paired[k])===realpathSync(source[k])),'Indexed progress source directory mismatch');
+  const {witness:w}=await readCombinedProgressStore(directory,{reviewInput,expectedPlanDigest,expectedCurrentDigest});
+  const meta=next.metadata;
+  check(w.pair.mixedChecksum===meta.mixed.head&&w.pair.holderChecksum===meta.holder.head&&w.pair.watermark===meta.slot&&w.pair.asOf===meta.observedThrough,'Indexed progress paired checkpoint mismatch');
+  // Bind count-only retained obligations into the private generation. Never
+  // project a plan, path, candidate identity or claimed spend authority.
+  const progress={planDigest:w.planDigest,digest:w.digest,previousDigest:w.previousDigest,matchedAcquisitionReceipts:w.matchedAcquisitionReceipts,matchedSettlementReceipts:w.matchedSettlementReceipts,retainedNativeLamports:w.retainedNativeLamports,reservedInventoryRaw:w.reservedInventoryRaw,reservationReleaseAuthorized:false,retryAuthorized:false};
+  meta.settlementProgress=progress;
+  meta.viewDigest=sha(json({observationViewDigest:meta.viewDigest,settlementProgress:progress}));
+  next.analytics.settlementProgress=progress;
+ }
+ return next;
+}
+function guardProgressAdvance(prior,next){
+ const p=prior.settlementProgress,n=next.settlementProgress;
+ if(p===undefined&&n===undefined)return;
+ check(p!==undefined&&n!==undefined,'Separate indexed progress-bound generation required; cannot add or remove guard');
+ check(p.planDigest===n.planDigest&&p.retainedNativeLamports===n.retainedNativeLamports&&p.reservedInventoryRaw===n.reservedInventoryRaw&&n.matchedAcquisitionReceipts>=p.matchedAcquisitionReceipts&&n.matchedSettlementReceipts>=p.matchedSettlementReceipts,'Indexed progress plan or retained obligations changed');
+ check(json(p)===json(n)||n.previousDigest===p.digest,'Indexed progress checkpoint skipped or rolled back');
 }
 function boundedRows(){
  let rows=0,bytes=0;
@@ -171,9 +197,19 @@ export async function advanceCheckpointBoundDevnetModel(file,s,input,transition)
  return advanceIndexed(file,pinned,input,guard);
 }
 async function advanceIndexed(file,s,input,guard){
- const parent=dirname(privatePath(file));
- check(parent!==realpathSync(input.mixedDir)&&parent!==realpathSync(input.holderDir),'Separate indexed projection directory required');
- const next=await pairedProjection(s,input),meta=next.metadata;
+ const source=structuredClone(input),parent=dirname(privatePath(file));
+ const contains=(a,b)=>a===b||b.startsWith(a+sep);
+ check(parent!==realpathSync(source.mixedDir)&&parent!==realpathSync(source.holderDir),'Separate indexed projection directory required');
+ if(source.combinedProgressStore!==undefined){
+  check(guard!==null,'Independent indexed transition required for progress-bound generation');
+  // The database must not be placed in the source or progress journal
+  // tree. Sibling private directories are sufficient for local isolation.
+  const progress=source.combinedProgressStore;
+  for(const dir of [source.mixedDir,source.holderDir,progress.directory,...(progress.reviewInput?.reservation?.roundDirectories??[])]){
+   const p=realpathSync(dir);check(!contains(p,parent)&&!contains(parent,p),'Separate indexed progress directory required');
+  }
+ }
+ const next=await pairedProjection(s,source),meta=next.metadata;
  // Recompute the proposed full generation from the paired journals. A
  // separate witness must agree before any DB write is attempted.
  const proposed=commitRows(meta,projectionRows(next));
@@ -183,6 +219,7 @@ async function advanceIndexed(file,s,input,guard){
   db.exec('PRAGMA synchronous=FULL;');
   return tx(db,true,()=>{
    const prior=readHead(db,s);
+   if(prior?.meta.settlementProgress!==undefined)check(guard!==null,'Independent indexed transition required for progress-bound generation');
    if(guard){
     if(guard.prior===null){
      check(prior===null&&db.prepare('SELECT COUNT(*) AS n FROM wallet').get().n===0&&db.prepare('SELECT COUNT(*) AS n FROM history').get().n===0,'Independent initial checkpoint requires empty indexed generation');
@@ -193,6 +230,7 @@ async function advanceIndexed(file,s,input,guard){
     }
    }
    if(prior){
+    guardProgressAdvance(prior.meta,meta);
     assertDevnetProjectionAdvance(prior.meta,next);
     if(prior.meta.slot===meta.slot){
      // A replay is successful only if every row still agrees with the source.
