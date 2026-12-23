@@ -250,3 +250,12 @@ private directory outside the source and progress journals; the archived
 read-only endpoint remains loopback-only and devnet-labelled. Historical
 receipt tests use actual signed transactions and synthetic index/opening
 evidence, not authenticated complete chain history or live mainnet data.
+
+For the stricter progress-bound index, initialize with the separate scope
+`requireSettlementProgress: true`. It is persisted in the deployment scope,
+so the legacy unpinned reader and legacy/unguarded writer cannot adopt a
+progress-bound generation even with the same campaign/mint/pools. Version 2
+of the independent indexed checkpoint includes the exact count-only
+settlement progress stamp. All archive responses share that stamp.
+Unprotected indices retain version 1. Older progress-bound rehearsal
+indices are not auto-migrated: create a separate reviewed scope and pin.

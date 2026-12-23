@@ -17,9 +17,14 @@ const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const HISTORY=['receipts','buybacks','airdrops','payouts','ledger','custodyCredits','observedBuys','observedPaymentBatches'];
 const WALLET_HISTORY=['payouts','airdrops','observedBuys','observedLots'];
 const MAX_ROWS=500000,MAX_BYTES=256*1024*1024,MAX_ROW_BYTES=512000;
+function validProgress(p){
+ const keys=['planDigest','digest','previousDigest','matchedAcquisitionReceipts','matchedSettlementReceipts','retainedNativeLamports','reservedInventoryRaw','reservationReleaseAuthorized','retryAuthorized'];
+ return p&&typeof p==='object'&&Object.keys(p).length===keys.length&&keys.every(k=>Object.hasOwn(p,k))&&digest(p.planDigest)&&digest(p.digest)&&(p.previousDigest===null||digest(p.previousDigest))&&nat(p.matchedAcquisitionReceipts)&&p.matchedAcquisitionReceipts<=1&&nat(p.matchedSettlementReceipts)&&p.matchedSettlementReceipts<=10000&&[p.retainedNativeLamports,p.reservedInventoryRaw].every(n=>typeof n==='string'&&/^(0|[1-9][0-9]{0,24})$/.test(n))&&p.reservationReleaseAuthorized===false&&p.retryAuthorized===false;
+}
 function scope(s){
  check(s?.network==='devnet'&&s.mode==='read-only'&&typeof s.campaign==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(s.campaign)&&address(s.mint)&&Array.isArray(s.pools)&&s.pools.length===2&&s.pools.every(address)&&new Set(s.pools).size===2&&!s.pools.includes(s.mint),'Private devnet indexed scope required');
- return json({network:s.network,mode:s.mode,campaign:s.campaign,mint:s.mint,pools:[...s.pools].sort()});
+ check(s.requireSettlementProgress===undefined||s.requireSettlementProgress===true,'Explicit indexed settlement progress scope required');
+ return json({network:s.network,mode:s.mode,campaign:s.campaign,mint:s.mint,pools:[...s.pools].sort(),...(s.requireSettlementProgress===true?{requireSettlementProgress:true}:{})});
 }
 function privatePath(file,create=false){
  const path=resolve(file),parent=dirname(path),dir=lstatSync(parent);
@@ -43,7 +48,7 @@ function readHead(db,s){
  const meta=JSON.parse(row.metadata),analytics=JSON.parse(row.analytics);
  check(digest(meta.viewDigest)&&scope(meta)===scope(s)&&meta.slot===row.slot&&nat(meta.observedThrough)&&analytics.viewDigest===meta.viewDigest&&analytics.slot===meta.slot&&analytics.observedThrough===meta.observedThrough&&analytics.network==='devnet'&&analytics.campaign===s.campaign&&analytics.mint===s.mint&&json([...analytics.pools].sort())===json([...s.pools].sort())&&analytics.publicFeedEligible===false&&analytics.transactionsEnabled===false&&analytics.transactionsSent===0&&analytics.updatedAt===null,'Invalid indexed generation stamp');
  for(const k of ['mixed','holder'])check(nat(meta[k]?.index)&&digest(meta[k]?.opening)&&digest(meta[k]?.head),'Invalid indexed lineage');
- check(json(meta.settlementProgress??null)===json(analytics.settlementProgress??null),'Indexed progress stamp mismatch');
+ check((s.requireSettlementProgress===true?validProgress(meta.settlementProgress):meta.settlementProgress===undefined)&&json(meta.settlementProgress??null)===json(analytics.settlementProgress??null),'Indexed progress stamp mismatch');
  check(nat(meta.slot)&&json(meta)===row.metadata&&json(analytics)===row.analytics,'Noncanonical indexed generation');
  return {meta,analytics,metadataBody:row.metadata,analyticsBody:row.analytics};
 }
@@ -64,8 +69,8 @@ async function pairedProjection(s,input){
  const pinned=scope(s);
  check(input?.network===s.network&&input.mode===s.mode&&input.campaign===s.campaign,'Indexed source scope mismatch');
  const source=structuredClone(input),guard=source.combinedProgressStore;
+ check((s.requireSettlementProgress===true)===(guard!==undefined),'Indexed settlement progress scope and guard must agree');
  const next=await derivePairedDevnetProjection(source);
- check(scope(next.metadata)===pinned,'Indexed projection scope mismatch');
  if(guard!==undefined){
   // The private store is independently pinned and freshly reviewed; the
   // projected receipt pair must be exactly the pair that witness reviewed.
@@ -77,11 +82,12 @@ async function pairedProjection(s,input){
   // Bind count-only retained obligations into the private generation. Never
   // project a plan, path, candidate identity or claimed spend authority.
   const progress={planDigest:w.planDigest,digest:w.digest,previousDigest:w.previousDigest,matchedAcquisitionReceipts:w.matchedAcquisitionReceipts,matchedSettlementReceipts:w.matchedSettlementReceipts,retainedNativeLamports:w.retainedNativeLamports,reservedInventoryRaw:w.reservedInventoryRaw,reservationReleaseAuthorized:false,retryAuthorized:false};
-  meta.settlementProgress=progress;
+  check(validProgress(progress)&&['mixed','holder'].every(k=>w[k].lineageIndex===meta[k].index&&w[k].lineageOpening===meta[k].opening&&w[k].lineageHead===meta[k].head),'Indexed progress journal lineage mismatch');
+  meta.requireSettlementProgress=true;meta.settlementProgress=progress;
   meta.viewDigest=sha(json({observationViewDigest:meta.viewDigest,settlementProgress:progress}));
   next.analytics.settlementProgress=progress;
  }
- return next;
+ check(scope(next.metadata)===pinned,'Indexed projection scope mismatch');return next;
 }
 function guardProgressAdvance(prior,next){
  const p=prior.settlementProgress,n=next.settlementProgress;
@@ -137,14 +143,14 @@ function commitRows(meta,rows){
   hash.update(JSON.stringify(row)+'\n');
  }
  check(headers===2,'Missing indexed commitment headers');
- return Object.freeze({version:1,...JSON.parse(scope(meta)),slot:meta.slot,observedThrough:meta.observedThrough,viewDigest:meta.viewDigest,sourceCheckpoint,contentDigest:hash.digest('hex'),walletCount,historyCount,publicFeedEligible:false,transactionsSent:0});
+ return Object.freeze({version:meta.requireSettlementProgress===true?2:1,...JSON.parse(scope(meta)),slot:meta.slot,observedThrough:meta.observedThrough,viewDigest:meta.viewDigest,sourceCheckpoint,contentDigest:hash.digest('hex'),walletCount,historyCount,publicFeedEligible:false,transactionsSent:0,...(meta.requireSettlementProgress===true?{settlementProgress:structuredClone(meta.settlementProgress)}:{})});
 }
 export async function deriveIndexedDevnetExpectedCheckpoint(s,input){
  const next=await pairedProjection(s,input);
  return commitRows(next.metadata,projectionRows(next));
 }
 function auditInTransaction(db,s,expected,{captureProof=false}={}){
- check(expected?.version===1&&scope(expected)===scope(s)&&nat(expected.slot)&&nat(expected.observedThrough)&&digest(expected.viewDigest)&&digest(expected.sourceCheckpoint)&&digest(expected.contentDigest)&&nat(expected.walletCount)&&nat(expected.historyCount)&&expected.walletCount+expected.historyCount+2<=MAX_ROWS&&expected.publicFeedEligible===false&&expected.transactionsSent===0,'Independent devnet checkpoint required');
+ check(expected?.version===(s.requireSettlementProgress===true?2:1)&&(s.requireSettlementProgress===true?validProgress(expected.settlementProgress):expected.settlementProgress===undefined)&&scope(expected)===scope(s)&&nat(expected.slot)&&nat(expected.observedThrough)&&digest(expected.viewDigest)&&digest(expected.sourceCheckpoint)&&digest(expected.contentDigest)&&nat(expected.walletCount)&&nat(expected.historyCount)&&expected.walletCount+expected.historyCount+2<=MAX_ROWS&&expected.publicFeedEligible===false&&expected.transactionsSent===0,'Independent devnet checkpoint required');
  const g=readHead(db,s);check(g&&g.meta.slot===expected.slot&&g.meta.observedThrough===expected.observedThrough&&g.meta.viewDigest===expected.viewDigest&&sha(g.metadataBody)===expected.sourceCheckpoint,'Independent indexed checkpoint mismatch');
  const walletProof=captureProof?new Map():null,historyProof=captureProof?new Map():null;
  function* storedRows(){
@@ -164,7 +170,7 @@ function auditInTransaction(db,s,expected,{captureProof=false}={}){
   check(count===expected.historyCount,'Independent indexed history count mismatch');
  }
  const actual=commitRows(g.meta,storedRows());
- check(actual.contentDigest===expected.contentDigest,'Independent indexed content mismatch');
+ check(json(actual)===json(expected),'Independent indexed content mismatch');
  if(!captureProof)return Object.freeze({status:'matches-independent-devnet-checkpoint',...actual});
  // Proofs never leave the private reader. They bind row bodies to an
  // independently supplied commitment that was fully audited in one snapshot.
@@ -197,6 +203,7 @@ export async function advanceCheckpointBoundDevnetModel(file,s,input,transition)
  return advanceIndexed(file,pinned,input,guard);
 }
 async function advanceIndexed(file,s,input,guard){
+ check(s.requireSettlementProgress!==true||guard!==null,'Independent indexed transition required for progress-bound generation');
  const source=structuredClone(input),parent=dirname(privatePath(file));
  const contains=(a,b)=>a===b||b.startsWith(a+sep);
  check(parent!==realpathSync(source.mixedDir)&&parent!==realpathSync(source.holderDir),'Separate indexed projection directory required');
@@ -270,8 +277,9 @@ export function checkpointBoundDevnetReaders(file,s,expected){
  return openPrivateReaders(file,s,structuredClone(expected));
 }
 function openPrivateReaders(file,s,expectedCheckpoint){
- const pinned=JSON.parse(scope(s)),db=open(file,true);
- let proof=null;
+ const pinned=JSON.parse(scope(s));
+ check(pinned.requireSettlementProgress!==true||expectedCheckpoint!==undefined,'Independent checkpoint required for progress-bound reader');
+ const db=open(file,true);let proof=null;
  try{
   assertScope(db,pinned);
   if(expectedCheckpoint!==undefined)proof=tx(db,false,()=>auditInTransaction(db,pinned,expectedCheckpoint,{captureProof:true}));

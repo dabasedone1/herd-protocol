@@ -33,17 +33,23 @@ export function combinedProgressPlanDigest(input){
 }
 const witnessKeys=['schema','network','mode','planDigest','previousDigest','pair','mixed','holder','rounds','matchedAcquisitionReceipts','matchedSettlementReceipts','retainedNativeLamports','reservedInventoryRaw','digest'];
 export function validateCombinedProgressWitness(p,expected){
- check(keys(p,witnessKeys)&&p.schema===1&&p.network==='devnet'&&p.mode==='read-only'&&hex(p.planDigest)&&(p.previousDigest===null||hex(p.previousDigest))&&hex(expected)&&p.digest===expected,'Independent prior combined progress witness required');
+ check(keys(p,witnessKeys)&&p.schema===2&&p.network==='devnet'&&p.mode==='read-only'&&hex(p.planDigest)&&(p.previousDigest===null||hex(p.previousDigest))&&hex(expected)&&p.digest===expected,'Independent prior combined progress witness required');
  const {digest,...body}=p;
  check(hash(body)===digest,'Prior combined progress digest mismatch');
  check(keys(p.pair,['mixedChecksum','holderChecksum','watermark','asOf'])&&hex(p.pair.mixedChecksum)&&hex(p.pair.holderChecksum)&&nat(p.pair.watermark)&&nat(p.pair.asOf),'Invalid prior pair checkpoint');
- for(const x of [p.mixed,p.holder])check(keys(x,['configDigest','receiptCount','receiptPrefixDigest'])&&hex(x.configDigest)&&nat(x.receiptCount)&&x.receiptCount<=10000&&hex(x.receiptPrefixDigest),'Invalid prior receipt prefix');
+ for(const [kind,x] of [['mixed',p.mixed],['holder',p.holder]]){
+  check(keys(x,['configDigest','receiptCount','receiptPrefixDigest','lineageIndex','lineageOpening','lineageHead'])&&hex(x.configDigest)&&nat(x.receiptCount)&&x.receiptCount<=10000&&hex(x.receiptPrefixDigest),'Invalid prior receipt prefix');
+  check(nat(x.lineageIndex)&&x.lineageIndex<=2000&&hex(x.lineageOpening)&&hex(x.lineageHead)&&x.lineageHead===p.pair[kind+'Checksum'],'Invalid prior journal lineage');
+ }
  check(Array.isArray(p.rounds)&&p.rounds.length>0&&p.rounds.length<=128&&p.rounds.every(r=>keys(r,['manifestDigest','digest','previousDigest','observedAt','matchedReceiptCount'])&&hex(r.manifestDigest)&&hex(r.digest)&&(r.previousDigest===null||hex(r.previousDigest))&&nat(r.observedAt)&&nat(r.matchedReceiptCount)),'Invalid prior window checkpoints');
  check([p.retainedNativeLamports,p.reservedInventoryRaw].every(n=>typeof n==='string'&&/^(0|[1-9][0-9]{0,24})$/.test(n)),'Invalid retained witness amounts');
  check(nat(p.matchedAcquisitionReceipts)&&p.matchedAcquisitionReceipts<=1&&nat(p.matchedSettlementReceipts)&&p.matchedSettlementReceipts===p.rounds.reduce((n,r)=>n+r.matchedReceiptCount,0),'Invalid prior matched receipt counts');
  return p;
 }
-function prefix(journal){check(journal.observations.length<=10000,'Combined progress receipt bound');return {configDigest:hash(journal.config),receiptCount:journal.observations.length,receiptPrefixDigest:hash(journal.observations)}}
+function prefix(journal){
+ check(journal.observations.length<=10000&&Array.isArray(journal.lineage)&&journal.lineage.length>0&&journal.lineage.length<=2001&&journal.lineage.every(hex)&&journal.lineage.at(-1)===journal.checksum,'Combined progress receipt or lineage bound');
+ return {configDigest:hash(journal.config),receiptCount:journal.observations.length,receiptPrefixDigest:hash(journal.observations),lineageIndex:journal.lineage.length-1,lineageOpening:journal.lineage[0],lineageHead:journal.checksum};
+}
 function roundCheckpoint({checkpoint:c}){return {manifestDigest:c.manifestDigest,digest:c.digest,previousDigest:c.previousDigest,observedAt:c.observedAt,matchedReceiptCount:c.matchedReceiptCount}}
 
 // Prior is the separately retained count-only witness, not a reread of old
@@ -56,7 +62,7 @@ export async function reviewCombinedProgress({reviewInput,expectedPlanDigest,pri
  else check(expectedPriorDigest===null,'Missing prior progress witness');
  const review=await reviewCombinedHistoricalReservation(input),{mixed,holder,report}=await readAlignedObservationEvidence(input.paired),pair=input.expectedPair;
  check(mixed.checksum===pair.mixedChecksum&&holder.checksum===pair.holderChecksum&&report.watermark===pair.watermark&&report.asOf===pair.asOf,'Combined progress paired checkpoint changed');
- const current={schema:1,network:'devnet',mode:'read-only',planDigest:expectedPlanDigest,pair,mixed:prefix(mixed),holder:prefix(holder),rounds:input.reservation.descriptor.rounds.map(roundCheckpoint),matchedAcquisitionReceipts:review.matchedAcquisitionReceipts,matchedSettlementReceipts:review.matchedSettlementReceipts,retainedNativeLamports:review.combinedRetainedNativeLamports,reservedInventoryRaw:review.reservedInventoryRaw};
+ const current={schema:2,network:'devnet',mode:'read-only',planDigest:expectedPlanDigest,pair,mixed:prefix(mixed),holder:prefix(holder),rounds:input.reservation.descriptor.rounds.map(roundCheckpoint),matchedAcquisitionReceipts:review.matchedAcquisitionReceipts,matchedSettlementReceipts:review.matchedSettlementReceipts,retainedNativeLamports:review.combinedRetainedNativeLamports,reservedInventoryRaw:review.reservedInventoryRaw};
  if(old){
   const {digest,previousDigest,...before}=old;
   check(pair.watermark>=old.pair.watermark&&pair.asOf>=old.pair.asOf,'Combined pair watermark or time regressed');
@@ -64,6 +70,7 @@ export async function reviewCombinedProgress({reviewInput,expectedPlanDigest,pri
   for(const [kind,j] of [['mixed',mixed],['holder',holder]]){
    const p=old[kind],o=j.observations;
    check(current[kind].configDigest===p.configDigest&&o.length>=p.receiptCount&&hash(o.slice(0,p.receiptCount))===p.receiptPrefixDigest&&o.slice(p.receiptCount).every(r=>r.slot>old.pair.watermark),'Combined receipt prefix changed or backfilled behind witness');
+   check(j.lineage[0]===p.lineageOpening&&j.lineage[p.lineageIndex]===p.lineageHead,'Combined journal lineage fork or rollback');
   }
   check(current.rounds.length===old.rounds.length&&current.matchedAcquisitionReceipts>=old.matchedAcquisitionReceipts&&current.matchedSettlementReceipts>=old.matchedSettlementReceipts&&current.retainedNativeLamports===old.retainedNativeLamports&&current.reservedInventoryRaw===old.reservedInventoryRaw,'Combined retained ceilings or matched counts regressed');
   for(const [i,r] of current.rounds.entries()){

@@ -202,3 +202,10 @@ remain held. The historical paired test verifies private-file restart,
 concurrent writers, stale/incorrect pins, restored bytes, hard links and
 interrupted writes, using actual signed historical receipts and synthetic
 RPC opening/index/snapshot evidence.
+
+Progress witness schema 2 additionally commits to each mixed/holder
+journal's opening, exact prior head and lineage index. An alternate
+journal with identical receipt prefixes but different checkpoint history
+is not a continuation. The previous head must occur at the same position
+in both successor lineages. Schema 1 is rejected, not automatically
+re-pinned; a fresh independently reviewed rehearsal is necessary.
