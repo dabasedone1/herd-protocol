@@ -244,6 +244,13 @@ test('historical actual buyback and delivery receipt bind candidate budget revie
  assert.equal(r.spendableLamports,'0');assert.equal(r.spendableTokenAmount,'0');assert.equal(r.eligibleRecipients,0);assert.equal(r.transactionsSent,0);
  assert.equal(importFixedDeliveryHistory(deliveryPath,deliveryScope,bundle,'analytics').replays,1);
  assert.deepEqual(reviewFixedImportedFunding(input,bundle),r);
+ const strictScope={...deliveryScope,requireSignedMessages:true},strictPath=join(dir,'strict-delivery.sqlite');
+ initializeDeliveryExclusions(strictPath,strictScope);
+ assert.equal(importFixedDeliveryHistory(strictPath,strictScope,bundle,'analytics').newReceipts,1);
+ assert.equal(importFixedDeliveryHistory(strictPath,strictScope,bundle,'analytics').replays,1);
+ const strict=reviewFixedImportedFunding({...input,deliveryScope:strictScope,deliveryPath:strictPath},bundle);
+ assert.equal(strict.observationTokenCeiling,r.observationTokenCeiling);assert.equal(strict.eligibleRecipients,0);
+
  const {reviewStagedFixedFunding}=await import('../ops/staged-candidate-bridge.mjs');
  const bytes=readFileSync(path),csvPath=join(dir,'checkpoint.csv');chmodSync(csvPath,0o600);
  const manifest={sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length,candidates:3};

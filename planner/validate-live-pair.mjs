@@ -234,7 +234,7 @@ export async function advancePairedSequenceIndex(file,proposal,windows,transitio
 // a transaction merely present in the captured RPC response.
 async function pairedDeliveryRecords(fixed,pair){
  const {mixed,holder,report}=await readAlignedObservationEvidence(pair);
- const claim=mixed.config.claimScopes[0],scope={network:'devnet',mode:'read-only',campaign:mixed.config.campaign,mint:holder.config.mint,treasury:holder.config.treasury,payer:holder.config.treasury,source:claim.baseReceiver};
+ const claim=mixed.config.claimScopes[0],scope={network:'devnet',mode:'read-only',campaign:mixed.config.campaign,mint:holder.config.mint,treasury:holder.config.treasury,payer:holder.config.treasury,source:claim.baseReceiver,...(mixed.config.requireSignedMessages?{requireSignedMessages:true}:{})};
  const observed=mixed.observations.filter(o=>o.kind==='expected-delivery'),wanted=new Map(observed.map(o=>[o.signature,o])),found=new Map();
  for(const w of fixed.windows)for(const row of w.reads){
   if(row.method!=='getTransaction'||!wanted.has(row.params[0]))continue;
@@ -245,6 +245,7 @@ async function pairedDeliveryRecords(fixed,pair){
  const records=observed.map(o=>{
   const raw=found.get(o.signature);check(raw,'Missing paired delivery raw receipt');
   const evidence=reviewDeliveryObservation(scope,raw,'observed-rpc');
+  if(scope.requireSignedMessages)check(evidence.signedMessageDigest===o.signedMessageDigest&&evidence.rawReceiptDigest===o.receiptDigest,'Paired strict delivery digest mismatch');
   const order=x=>x.map(p=>[p.wallet,p.destination]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
   check(JSON.stringify(order(evidence.recipients))===JSON.stringify(order(o.recipients))&&evidence.feeLamports===o.transactionFeeLamports&&evidence.rentLamports===o.rentLamports,'Paired delivery reconciliation mismatch');
   return raw;

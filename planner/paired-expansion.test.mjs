@@ -325,6 +325,39 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  await assert.rejects(advancePairedSequenceDeliveryExclusions(deliveryPath,proposal,chain,{...transition,prior:witness.next}),/prior delivery exclusion checkpoint mismatch/);
  const restore=new DatabaseSync(deliveryPath);try{restore.prepare('UPDATE receipts SET time=time-1').run()}finally{restore.close()}
  assert.equal(readDeliveryExclusions(deliveryPath,deliveryScope).revision,witness.next);
+ // Strict delivery exclusion index uses both the archived signed bytes and
+ // exact RPC receipt digest from the independently replayed paired journals.
+ const {appendObservedDeliveryReceipts,appendCheckpointBoundDeliveryObservations,auditDeliveryExclusionCoverage}=await import('./delivery-exclusion-index.mjs');
+ const {reviewStagedReservedAlignedFunding}=await import('../ops/staged-candidate-bridge.mjs');
+ const strictDeliveryScope={...deliveryScope,requireSignedMessages:true},strictDeliveryPath=join(root,'strict-delivery.sqlite'),strictWitness=join(root,'strict-delivery-witness.sqlite');
+ initializeDeliveryExclusions(strictDeliveryPath,strictDeliveryScope);initializeDeliveryExclusions(strictWitness,strictDeliveryScope);
+ const initialPin=readDeliveryExclusions(strictWitness,strictDeliveryScope).revision;
+ const receipt={signature:drop.signature,slot:drop.slot,time:drop.time,finalized:true,tx:drop.tx};
+ appendObservedDeliveryReceipts(strictWitness,strictDeliveryScope,[receipt]);
+ const strictDeliveryPin=readDeliveryExclusions(strictWitness,strictDeliveryScope).revision;
+ const invalidReceipt=structuredClone(receipt);invalidReceipt.tx.transaction.message.recentBlockhash='1'.repeat(32);
+ await assert.rejects(async()=>appendCheckpointBoundDeliveryObservations(strictDeliveryPath,strictDeliveryScope,[invalidReceipt],{prior:initialPin,next:strictDeliveryPin}),/Signed message verification failed/);
+ assert.equal(readDeliveryExclusions(strictDeliveryPath,strictDeliveryScope).revision,initialPin);
+ assert.throws(()=>appendCheckpointBoundDeliveryObservations(strictDeliveryPath,strictDeliveryScope,[receipt],{prior:initialPin,next:'0'.repeat(64)}),/next delivery exclusion checkpoint mismatch/);
+ assert.equal(readDeliveryExclusions(strictDeliveryPath,strictDeliveryScope).revision,initialPin);
+ assert.throws(()=>readDeliveryExclusions(strictDeliveryPath,deliveryScope),/scope mismatch/);
+ const advance=appendCheckpointBoundDeliveryObservations(strictDeliveryPath,strictDeliveryScope,[receipt],{prior:initialPin,next:strictDeliveryPin});
+ assert.equal(advance.deliveryCount,1);assert.equal(advance.transactionsSent,0);
+ assert.equal(appendCheckpointBoundDeliveryObservations(strictDeliveryPath,strictDeliveryScope,[receipt],{prior:strictDeliveryPin,next:strictDeliveryPin}).replays,1);
+ const strictDeliveryObservation=strictM.observations.find(x=>x.kind==='expected-delivery');
+ const audit={expectedRevision:strictDeliveryPin,observations:[strictDeliveryObservation],priorDeliveredWallets:[]};
+ assert.equal(auditDeliveryExclusionCoverage(strictDeliveryPath,strictDeliveryScope,audit).revisionSchema,3);
+ for(const field of ['signedMessageDigest','receiptDigest']){
+  const altered={...strictDeliveryObservation,[field]:'0'.repeat(64)};
+  assert.throws(()=>auditDeliveryExclusionCoverage(strictDeliveryPath,strictDeliveryScope,{...audit,observations:[altered]}),/strict delivery digest mismatch/);
+ }
+ const strictInput={...candidateInput(),...pair,deliveryScope:strictDeliveryScope,deliveryPath:strictDeliveryPath,reservationReview:{reservation,expectedPair:strictPair,expectedDeliveryRevision:strictDeliveryPin}};
+ const strictFunding=await reviewStagedReservedAlignedFunding(strictInput,transfer);
+ assert.equal(strictFunding.observedDeliveredRaw,'10000000');assert.equal(strictFunding.missingDeliveryExclusions,0);assert.equal(strictFunding.eligibleRecipients,0);assert.equal(strictFunding.transactionsSent,0);
+ await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,deliveryScope,deliveryPath},transfer),/signed-message mode mismatch/);
+ const tamperDb=new DatabaseSync(strictDeliveryPath);try{tamperDb.prepare('UPDATE receipts SET raw_receipt_digest=?').run('0'.repeat(64))}finally{tamperDb.close()}
+ const badPin=readDeliveryExclusions(strictDeliveryPath,strictDeliveryScope).revision;assert.notEqual(badPin,strictDeliveryPin);
+ await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,reservationReview:{...strictInput.reservationReview,expectedDeliveryRevision:badPin}},transfer),/strict delivery digest mismatch/);
  const funded=await reviewStagedReservedPairedSequence(proposal,chain,sequenceDigest,candidateInput(),transfer);
  assert.equal(funded.observedClaimLamports,'7920000');assert.equal(funded.observedBuybackCount,1);assert.equal(funded.observedDeliveredRaw,'10000000');assert.equal(funded.importedCandidates,2);
  assert.equal(funded.locallyExcludedCandidates+funded.alreadyObservedDeliveredCandidates,1);assert.equal(funded.remainingResearchCandidates,1);assert.equal(funded.missingDeliveryExclusions,0);assert.equal(funded.observationTokenCeiling,0);
@@ -424,7 +457,7 @@ test('fixed signed anchor transcript rehearses a no-new-receipt indexed generati
  await assert.rejects(reviewReservedPairedSequence(p,windows,sequencePin,{reservation:{...reservation,expectedDigest:'0'.repeat(64)},expectedPair}),/descriptor pin mismatch/);
  const inventoryPath=join(root,'candidate.sqlite'),deliveryPath=join(root,'delivered.sqlite'),csvPath=join(root,'candidates.csv');
  const inventoryScope={network:'devnet',mode:'candidate-only',campaign:'private-fixture'};
- const deliveryScope={...scopeBase,campaign:p.mixed.campaign,payer:p.holder.treasury};
+ const deliveryScope={...scopeBase,campaign:p.mixed.campaign,payer:p.holder.treasury,requireSignedMessages:true};
  const wallet='1'.repeat(31)+'2';
  const header='priority_rank,wallet,inventory_cohort,evidenced_platforms,activity_as_reported,activity_hours_approx,activity_priority,profit_status,profit_window_days,volume_usd_approx,realized_pnl_usd_approx,profit_platform,source_rank,source_sort,source_displayed_trade_count,source,observed_date_Bali,ranking_score,eligibility_status,additional_evidence_json';
  const row=['1',wallet,'new candidate this collection','fomo','1h','1','within 24h','provider-reported positive realized PnL; not independently audited','7','20','1','fomo','1','realized','5','https://www.solanatracker.io/leaderboard/fomo','2026-12-21','1','candidate only; onchain payout eligibility, optout and delivery checks pending','[]'];
@@ -434,6 +467,10 @@ test('fixed signed anchor transcript rehearses a no-new-receipt indexed generati
  initializeDeliveryExclusions(deliveryPath,deliveryScope);
  const stagedBytes=readFileSync(inventoryPath),transfer={manifest:{sha256:createHash('sha256').update(stagedBytes).digest('hex'),bytes:stagedBytes.length,candidates:1},checkpoint:{csvPath,revision:1,expectedDigest:imported.digest,expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]}};
  const expectedDeliveryRevision=readDeliveryExclusions(deliveryPath,deliveryScope).revision;
+ const {derivePairedSequenceDeliveryWitness,advancePairedSequenceDeliveryExclusions}=await import('./validate-live-pair.mjs');
+ const strictWitness=await derivePairedSequenceDeliveryWitness(p,windows,sequencePin);
+ assert.equal(strictWitness.prior,expectedDeliveryRevision);assert.equal(strictWitness.next,expectedDeliveryRevision);
+ assert.equal((await advancePairedSequenceDeliveryExclusions(deliveryPath,p,windows,{expectedSequenceDigest:sequencePin,prior:strictWitness.prior,next:strictWitness.next})).newReceipts,0);
  const input={network:'devnet',mode:'read-only',campaign:p.mixed.campaign,asOf:time+1,inventoryPath,inventoryScope,deliveryPath,deliveryScope,reviewedAcquisitionSignatures:[],reservationReview:{reservation,expectedPair,expectedDeliveryRevision}};
  const result=await reviewStagedReservedPairedSequence(p,windows,sequencePin,input,transfer);
  assert.equal(result.transferVerified,true);assert.equal(result.reservationCheckpointVerified,true);assert.equal(result.candidateCheckpointVerified,true);assert.equal(result.importedCandidates,1);assert.equal(result.remoteImported,false);

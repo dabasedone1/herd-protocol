@@ -169,6 +169,8 @@ export async function reviewAlignedCandidateFunding(input){
  const {mixed,holder,report}=await readAlignedObservationEvidence(input);
  const source=mixed.config.claimScopes[0].baseReceiver,treasury=holder.config.treasury,mint=holder.config.mint,d=input.deliveryScope;
  check(mint===TESTNET.mint&&treasury===TESTNET.treasury&&d?.network==='devnet'&&d.mode==='read-only'&&d.mint===mint&&d.treasury===treasury&&d.source===source&&d.payer===treasury,'Candidate funding/delivery scope mismatch');
+ check(mixed.config.requireSignedMessages===d.requireSignedMessages,'Paired delivery signed-message mode mismatch');
+ if(mixed.config.requireSignedMessages)check(reserved,'Strict delivery coverage requires independent reservation and exclusion pins');
  check(report.asOf<=input.asOf&&input.asOf-report.asOf<=300000,'Stale aligned funding observation');
  const acquisitions=mixed.observations.filter(x=>x.kind==='treasury-buyback');
  check(Array.isArray(reviewedAcquisitionSignatures)&&reviewedAcquisitionSignatures.length===acquisitions.length&&new Set(reviewedAcquisitionSignatures).size===acquisitions.length&&acquisitions.every(o=>reviewedAcquisitionSignatures.includes(o.signature)&&o.baseAccount===source&&o.wallet===treasury),'Unreviewed treasury purchase or unpinned buyback inventory');

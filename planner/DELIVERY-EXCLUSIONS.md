@@ -50,3 +50,27 @@ checkpoint rolling back, exact replay and metadata tamper rejection, and
 subsequent reserved candidate funding review. It authenticates neither RPC
 history nor earlier delivery completeness, and grants no eligibility,
 reservation release or spending permission.
+
+### Strict signed delivery lineage
+
+A new read-only exclusion index may set `requireSignedMessages: true`. It
+uses SQLite schema 2 and revision digest schema 3, retaining the verified
+existing signed message digest and exact JSON receipt digest for each
+delivery without retaining the receipt itself. The strict mode is part of
+the scope fingerprint; legacy files are not migrated or silently upgraded.
+The fixed archive import verifies the original signed message in this mode.
+
+A strict paired transcript derives a strict exclusion witness automatically.
+Exact coverage of each paired delivery requires both digests, its signature,
+slot/time, and recipient/destination rows. Strict aligned candidate funding
+requires the matching strict exclusion scope and independently retained
+reservation and exclusion pins. Even supplying a recomputed revision for
+an altered row will not pass exact paired coverage. A quiet strict window
+produces no new delivery and retains the opening commitment. Replays, wrong
+next commitments and malformed signed messages leave the previous state
+unchanged. These checks do not prove earlier exclusion completeness or
+independent RPC finality; they grant no eligibility or payment authority.
+
+The archive rehearsal exercises an actual historical signed delivery and
+a private synthetic candidate database, with fixture opening/index and
+closing snapshots. No new delivery is executed.
