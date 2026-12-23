@@ -161,3 +161,22 @@ activation are excluded from that scenario budget, and future claims never
 cover an earlier reservation. The original historical admission rules and
 all ceilings remain unchanged. The default comparison is count-only in
 the candidate reviews. No scenario authorizes a policy or payment.
+
+### Fixed cohort progress witness across restarts
+
+The private `reviewCombinedProgress` continuation path freezes the original
+acquisition commitment, all settlement manifests and opening/exclusion
+histories, plus any prospective launch scenario. The plan commitment excludes
+only the changing receipt checkpoints. An independently retained previous
+witness binds both journal configurations and exact receipt prefixes, pair
+watermark/time, full original ceilings and every window checkpoint. Advance
+requires a direct window checkpoint link or exact unchanged checkpoint;
+old observations cannot be backfilled, omitted or replaced. A repeat of the
+same checkpoint is idempotent; a freshly pinned replacement cohort is not a
+continuation. No witness can release a reservation or authorize retry.
+The optional private candidate funding/delivery guard additionally requires
+the independently retained expected current witness digest. The archived
+delivery/reward replay tests exercise the pending-to-complete transition.
+The caller must retain the plan/witness pins separately; this local review
+does not independently authenticate their source, prove complete history,
+or authorize signing or production use.

@@ -392,9 +392,45 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const splitPending=await reviewCombinedHistoricalReservation(splitInput);
  assert.equal(splitPending.status,'unresolved-settlement-full-ceilings-retained');assert.equal(splitPending.settlementWindowCount,2);assert.equal(splitPending.completedSettlementWindowCount,1);assert.equal(splitPending.matchedAcquisitionReceipts,1);assert.equal(splitPending.matchedSettlementReceipts,1);assert.equal(splitPending.unresolvedSettlementReservations,1);assert.equal(splitPending.combinedRetainedNativeLamports,'5828150');assert.equal(splitPending.reservationReleaseAuthorized,false);
  assert.deepEqual(await reviewCombinedHistoricalReservation(splitInput),splitPending);
+ const {combinedProgressPlanDigest,reviewCombinedProgress}=await import('./combined-progress-review.mjs');
+ const fixedPlan=combinedProgressPlanDigest(splitInput);
+ const progressOpening=await reviewCombinedProgress({reviewInput:splitInput,expectedPlanDigest:fixedPlan});
+ assert.equal(progressOpening.witness.previousDigest,null);assert.equal(progressOpening.witness.matchedSettlementReceipts,1);assert.equal(progressOpening.witness.retainedNativeLamports,'5828150');
+ const priorProgress={expectedPlanDigest:fixedPlan,prior:progressOpening.witness,expectedPriorDigest:progressOpening.witness.digest};
+ assert.equal((await reviewCombinedProgress({reviewInput:splitInput,...priorProgress})).replayed,true);
+ await assert.rejects(reviewCombinedProgress({reviewInput:splitInput,...priorProgress,expectedPriorDigest:'0'.repeat(64)}),/Independent prior/);
+
  splitReward.current=calculateReservedReviewCheckpoint({manifest:rewardManifest,expectedDigest:splitReward.digest,observations:[observations[1]],observedAt:reward.time,previousCheckpoint:splitReward.initial});
  appendReservedReviewObservations(splitReward.dir,{manifest:rewardManifest,expectedDigest:splitReward.digest,expectedCurrentCheckpoint:splitReward.initial,expectedNextCheckpoint:splitReward.current,observedAt:reward.time,addedObservations:[observations[1]]});
  const finished=await reviewCombinedHistoricalReservation({...combinedInput,reservation:splitReservation()});
+ const finishedInput={...combinedInput,reservation:splitReservation()};
+ assert.equal(combinedProgressPlanDigest(finishedInput),fixedPlan);
+ const completedProgress=await reviewCombinedProgress({reviewInput:finishedInput,...priorProgress});
+ assert.equal(completedProgress.witness.previousDigest,progressOpening.witness.digest);assert.equal(completedProgress.witness.matchedSettlementReceipts,2);assert.equal(completedProgress.witness.retainedNativeLamports,progressOpening.witness.retainedNativeLamports);assert.equal(completedProgress.retryAuthorized,false);
+ const completedPins={expectedPlanDigest:fixedPlan,prior:completedProgress.witness,expectedPriorDigest:completedProgress.witness.digest};
+ assert.equal((await reviewCombinedProgress({reviewInput:finishedInput,...completedPins})).replayed,true);
+ await assert.rejects(reviewCombinedProgress({reviewInput:splitInput,...completedPins}),/checkpoint mismatch or rollback/);
+ // Even an independently re-pinned replacement plan is not the continuation.
+ const alternative=combinedProgressPlanDigest(combinedInput);
+ assert.notEqual(alternative,fixedPlan);
+ await assert.rejects(reviewCombinedProgress({reviewInput:combinedInput,...priorProgress,expectedPlanDigest:alternative}),/plan changed across restart/);
+ const corrupt=structuredClone(progressOpening.witness);corrupt.mixed.receiptPrefixDigest='0'.repeat(64);
+ await assert.rejects(reviewCombinedProgress({reviewInput:finishedInput,...priorProgress,prior:corrupt}),/digest mismatch/);
+ const {createHash:progressHash}=await import('node:crypto');
+ const sortedProgress=x=>Array.isArray(x)?x.map(sortedProgress):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,sortedProgress(x[k])])):x;
+ for(const [edit,pattern] of [
+  [p=>p.mixed.receiptPrefixDigest='0'.repeat(64),/receipt prefix changed/],
+  [p=>p.holder.configDigest='0'.repeat(64),/receipt prefix changed/],
+  [p=>p.rounds[1].digest='0'.repeat(64),/window checkpoint skipped/],
+  [p=>p.pair.watermark=completedProgress.witness.pair.watermark+1,/watermark or time regressed/]
+ ]){
+  const altered=structuredClone(progressOpening.witness);edit(altered);delete altered.digest;
+  altered.digest=progressHash('sha256').update(JSON.stringify(sortedProgress(altered))).digest('hex');
+  await assert.rejects(reviewCombinedProgress({reviewInput:finishedInput,...priorProgress,prior:altered,expectedPriorDigest:altered.digest}),pattern);
+ }
+ assert(!JSON.stringify(completedProgress.witness).includes(recipient));assert(!JSON.stringify(completedProgress.witness).includes(drop.signature));
+
+
  assert.equal(finished.settlementWindowCount,2);assert.equal(finished.completedSettlementWindowCount,2);assert.equal(finished.uniqueReservedRewardRecipients,1);assert.equal(finished.matchedAcquisitionReceipts,1);assert.equal(finished.matchedSettlementReceipts,2);assert.equal(finished.combinedRetainedNativeLamports,combined.combinedRetainedNativeLamports);
  assert.equal(finished.rewardCohort.observedPaidLamports,'4200000');assert.equal(finished.rewardCohort.unmatchedReservedPrincipalLamports,'0');assert.equal(finished.rewardCohort.retainedFeeCeilingLamports,'6400');assert.equal(finished.rewardCohort.referenceStatus,'no-observed-self-funded-weight');assert.equal(finished.rewardCohort.comparison.zeroWeightReservedPrincipalLamports,'4200000');assert.deepEqual(finished.rewardCohort,combined.rewardCohort);
  await assert.rejects(reviewCombinedHistoricalReservation(splitInput),/checkpoint mismatch or rollback/);
@@ -529,7 +565,11 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(strictFunding.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(strictFunding.observedAcquisitionSurplusRaw,'87112777472');assert.equal(strictFunding.observationTokenCeiling,0);
  assert.equal(strictFunding.reservationCoverageStatus,'combined-acquisition-full-ceilings-retained');assert.equal(strictFunding.remainingAccountingLamports,'0');assert.equal(strictFunding.remainingObservedAcquiredRaw,'0');
  assert.deepEqual(await reviewStagedReservedAlignedFunding(strictInput,transfer),strictFunding);
- const splitFunding=await reviewStagedReservedAlignedFunding({...strictInput,reservationReview:{...strictInput.reservationReview,reservation:splitReservation()}},transfer);
+ const progressGuard={...priorProgress,expectedCurrentDigest:completedProgress.witness.digest};
+ const splitFundingInput={...strictInput,reservationReview:{...strictInput.reservationReview,reservation:splitReservation()},combinedProgressReview:progressGuard};
+ const splitFunding=await reviewStagedReservedAlignedFunding(splitFundingInput,transfer);
+ assert.equal(splitFunding.combinedProgressDigest,completedProgress.witness.digest);assert.equal(splitFunding.combinedProgressPlanDigest,fixedPlan);
+ await assert.rejects(reviewStagedReservedAlignedFunding({...splitFundingInput,combinedProgressReview:{...progressGuard,expectedCurrentDigest:'0'.repeat(64)}},transfer),/current combined progress digest mismatch/);
  assert.deepEqual(splitFunding.combinedRewardCohort,finished.rewardCohort);assert.deepEqual(splitFunding.combinedLaunchReference,finished.launchReference);assert.equal(splitFunding.combinedSettlementWindowCount,2);assert.equal(splitFunding.combinedCompletedSettlementWindowCount,2);assert.equal(splitFunding.observationTokenCeiling,0);assert.equal(splitFunding.retainedCombinedNativeCeilingLamports,strictFunding.retainedCombinedNativeCeilingLamports);
 
  assert(!JSON.stringify(strictFunding).includes(recipient));assert(!JSON.stringify(strictFunding).includes(inventoryPath));
@@ -541,8 +581,8 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const lessDelivery={...buyManifest,deliveryReserveLamports:'760874',reviewedNativeCeilingLamports:'1621749'};
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:{...strictInput.acquisitionReview,manifest:lessDelivery,expectedDigest:buybackReservationDigest(lessDelivery)}},transfer),/protected delivery reserve shortfall/);
  let candidateCalls=0;
- const noNewDelivery=await reviewStagedReservedFundedObservation({...strictInput,limit:1,assumedFeePerWalletLamports:'6400',clock:()=>strictInput.asOf,call:()=>{candidateCalls++;throw Error('No recipient RPC while full ceilings retained')}},transfer);
- assert.deepEqual(noNewDelivery.combinedRewardCohort,combined.rewardCohort);assert.deepEqual(noNewDelivery.combinedLaunchReference,combined.launchReference);assert.equal(noNewDelivery.combinedAcquisitionReview,true);assert.equal(noNewDelivery.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(noNewDelivery.illustrativeWalletCeiling,0);assert.equal(noNewDelivery.readCalls,0);assert.equal(candidateCalls,0);
+ const noNewDelivery=await reviewStagedReservedFundedObservation({...splitFundingInput,limit:1,assumedFeePerWalletLamports:'6400',clock:()=>strictInput.asOf,call:()=>{candidateCalls++;throw Error('No recipient RPC while full ceilings retained')}},transfer);
+ assert.equal(noNewDelivery.combinedProgressDigest,completedProgress.witness.digest);assert.deepEqual(noNewDelivery.combinedRewardCohort,combined.rewardCohort);assert.deepEqual(noNewDelivery.combinedLaunchReference,combined.launchReference);assert.equal(noNewDelivery.combinedAcquisitionReview,true);assert.equal(noNewDelivery.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(noNewDelivery.illustrativeWalletCeiling,0);assert.equal(noNewDelivery.readCalls,0);assert.equal(candidateCalls,0);
  assert.equal(noNewDelivery.reservationReleaseAuthorized,false);assert.equal(noNewDelivery.retryAuthorized,false);assert.equal(noNewDelivery.paymentAuthorized,false);
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,deliveryScope,deliveryPath},transfer),/signed-message mode mismatch/);
  const tamperDb=new DatabaseSync(strictDeliveryPath);try{tamperDb.prepare('UPDATE receipts SET raw_receipt_digest=?').run('0'.repeat(64))}finally{tamperDb.close()}

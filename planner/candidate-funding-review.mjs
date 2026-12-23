@@ -11,6 +11,7 @@ import {MAX_RECIPIENTS,planAirdrop} from '../airdrop-plan.mjs';
 import {TESTNET} from '../analytics.mjs';
 import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
 import {reviewCombinedHistoricalReservation} from './combined-reservation-review.mjs';
+import {reviewCombinedProgress} from './combined-progress-review.mjs';
 
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
@@ -164,7 +165,7 @@ export async function reviewReservedAlignedCandidateFunding(input){
 }
 export async function reviewAlignedCandidateFunding(input){
  check(input?.network==='devnet'&&input.mode==='read-only'&&nat(input.asOf),'Devnet aligned candidate review only');
- input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),reservationReview:structuredClone(input.reservationReview),acquisitionReview:structuredClone(input.acquisitionReview)};
+ input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),reservationReview:structuredClone(input.reservationReview),acquisitionReview:structuredClone(input.acquisitionReview),combinedProgressReview:structuredClone(input.combinedProgressReview)};
  const reserved=input.reservationReview===undefined?null:reservationInput(input);
  const reservation=reserved?await reserved.read():null;
  const reviewedAcquisitionSignatures=structuredClone(input.reviewedAcquisitionSignatures);
@@ -184,7 +185,15 @@ export async function reviewAlignedCandidateFunding(input){
  check(strict||guard===undefined,'Acquisition reservation requires strict paired evidence');
  const needsAcquisition=strict&&(acquisitions.length>0||guard!==undefined);
  if(needsAcquisition)check(acquisitions.length<=1&&reserved&&guard&&Object.keys(guard).length===3&&['manifest','expectedDigest','envelope'].every(k=>Object.hasOwn(guard,k)),'Strict funding requires independent acquisition reservation and envelope');
- const readCombined=needsAcquisition?()=>reviewCombinedHistoricalReservation({paired:reserved.paired,expectedPair:reserved.guard.expectedPair,acquisition:guard,reservation:reserved.guard.reservation}):null;
+ const progress=input.combinedProgressReview;
+ if(progress!==undefined)check(needsAcquisition&&progress&&Object.keys(progress).length===4&&['expectedPlanDigest','prior','expectedPriorDigest','expectedCurrentDigest'].every(k=>Object.hasOwn(progress,k))&&typeof progress.expectedCurrentDigest==='string'&&/^[a-f0-9]{64}$/.test(progress.expectedCurrentDigest),'Explicit independent combined progress pins required');
+ const readCombined=needsAcquisition?async()=>{
+  const reviewInput={paired:reserved.paired,expectedPair:reserved.guard.expectedPair,acquisition:guard,reservation:reserved.guard.reservation};
+  if(progress===undefined)return reviewCombinedHistoricalReservation(reviewInput);
+  const {expectedCurrentDigest,...pins}=progress,result=await reviewCombinedProgress({reviewInput,...pins});
+  check(result.witness.digest===expectedCurrentDigest,'Independent current combined progress digest mismatch');
+  return {...result.review,combinedProgressDigest:result.witness.digest,combinedProgressPlanDigest:result.witness.planDigest};
+ }:null;
  const combined=readCombined?await readCombined():null;
  if(combined)check(combined.matchedAcquisitionReceipts===acquisitions.length&&combined.reservationCampaignDigest===reservation.campaignDigest&&combined.acquisitionReservationDigest===guard.expectedDigest,'Combined funding reservation mismatch');
  const reviewed=compareObservedAcquisition({...safety,observations:mixed.observations,closingInventoryRaw:report.observedInventoryAtomic});
@@ -207,7 +216,7 @@ export async function reviewAlignedCandidateFunding(input){
  return combined?{...capped,combinedAcquisitionReview:true,acquisitionReservationDigest:combined.acquisitionReservationDigest,
   combinedReservationStatus:combined.status,retainedCombinedNativeCeilingLamports:combined.combinedRetainedNativeLamports,
   retainedAcquisitionCeilingLamports:combined.retainedAcquisitionLamports,protectedAcquisitionDeliveryLamports:combined.protectedDeliveryLamports,
-  observedAcquisitionSurplusRaw:combined.observedAcquisitionSurplusRaw,combinedMatchedAcquisitionReceipts:combined.matchedAcquisitionReceipts,combinedSettlementWindowCount:combined.settlementWindowCount,combinedCompletedSettlementWindowCount:combined.completedSettlementWindowCount,combinedRewardCohort:combined.rewardCohort,combinedLaunchReference:combined.launchReference,
+  observedAcquisitionSurplusRaw:combined.observedAcquisitionSurplusRaw,combinedMatchedAcquisitionReceipts:combined.matchedAcquisitionReceipts,combinedSettlementWindowCount:combined.settlementWindowCount,combinedCompletedSettlementWindowCount:combined.completedSettlementWindowCount,combinedRewardCohort:combined.rewardCohort,combinedLaunchReference:combined.launchReference,...(combined.combinedProgressDigest?{combinedProgressDigest:combined.combinedProgressDigest,combinedProgressPlanDigest:combined.combinedProgressPlanDigest}:{}),
   reservationCoverageStatus:'combined-acquisition-full-ceilings-retained',remainingAccountingLamports:'0',remainingObservedAcquiredRaw:'0',observationTokenCeiling:0,
   reservationReleaseAuthorized:false,retryAuthorized:false,...safety}:capped;
 }
