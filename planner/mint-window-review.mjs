@@ -21,7 +21,7 @@ export function validateHolderExpansion(checkpoint,mint,expandedAccounts=[]){
  });
  return result.sort((a,b)=>a.account<b.account?-1:a.account>b.account?1:0);
 }
-export async function reviewTrackedMintWindow({network,mode,mint,supplyAtomic,checkpoint,anchors,call,pageSize=100,maxPages=10,maxReceipts=500,holderReview,expandedAccounts=[]}){
+export async function reviewTrackedMintWindow({network,mode,mint,supplyAtomic,checkpoint,anchors,call,pageSize=100,maxPages=10,maxReceipts=500,holderReview,expandedAccounts=[],requireSignedMessages=false}){
  check(network==='devnet'&&mode==='read-only'&&typeof call==='function'&&nat(checkpoint?.slot)&&Array.isArray(checkpoint?.accounts)&&checkpoint.accounts.length<=31,'Reviewed bounded devnet checkpoint required');
  const args={network,mode,mint,supplyAtomic,opening:checkpoint.accounts,openingSlot:checkpoint.slot};
  // Validate opening supply, account identity and amount before any RPC.
@@ -50,7 +50,7 @@ export async function reviewTrackedMintWindow({network,mode,mint,supplyAtomic,ch
    closing.set(key,{owner:info.owner,atomicAmount:info.tokenAmount.amount});
   }
  }
- const scan=await collectFinalized({network,call,anchors:scanAnchors,pageSize,maxPages,maxReceipts,throughSlot:snapshot.context.slot});
+ const scan=await collectFinalized({network,call,anchors:scanAnchors,pageSize,maxPages,maxReceipts,throughSlot:snapshot.context.slot,requireSignedMessages});
  const base={network,mode,priorWatermark:checkpoint.slot,snapshotSlot:snapshot.context.slot,observedReceipts:scan.receipts.length,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleTradersVerified:0,spendableTokenAmount:'0',transactionsSent:0,cursorCommitted:false};
  const blocked=reason=>({...base,status:'blocked-review-required',reason,observations:[],candidateAnchors:[],candidateCheckpoint:null});
  // The scanner excluded each new index's anchor receipt but did find that
@@ -87,7 +87,7 @@ export async function reviewTrackedMintWindow({network,mode,mint,supplyAtomic,ch
   if(scan.receipts.some(r=>r.time>asOf||(r.slot===snapshot.context.slot&&(r.time!==asOf||block.signatures[r.order]!==r.signature))))return blocked('holder-time-or-block-order-mismatch');
   try{
    const h=reviewHolderLotHistory({...args,receipts:scan.receipts,trackedOwners:holderReview.trackedOwners,treasury:holderReview.treasury,buyScopes:holderReview.buyScopes,asOf,includeObservations:true});
-   holderEvidence={asOf,observations:h.classifiedObservations.map((o,i)=>({...o,receiptAddresses:[...scan.receipts[i].addresses].sort(),receiptDigest:createHash('sha256').update(JSON.stringify(scan.receipts[i].tx)).digest('hex')}))};
+   holderEvidence={asOf,observations:h.classifiedObservations.map((o,i)=>({...o,receiptAddresses:[...scan.receipts[i].addresses].sort(),...(requireSignedMessages?{signedMessageDigest:scan.receipts[i].signedMessageDigest}:{}),receiptDigest:createHash('sha256').update(JSON.stringify(scan.receipts[i].tx)).digest('hex')}))};
   }catch{return blocked('unsupported-holder-affecting-receipt')}
  }
  return {...base,status:'tracked-window-consistent-not-committed',observations:result.observations,candidateAnchors:scan.candidateAnchors,candidateCheckpoint:{slot:snapshot.context.slot,accounts:result.accounts},...(holderReview!==undefined?{holderEvidence}: {})};

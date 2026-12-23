@@ -51,3 +51,9 @@ test('quiet conflicting shared anchor metadata, malformed transaction keys and o
  }
  await assert.rejects(run({rpc:async(method,params)=>method==='getBlock'?{blockTime:100,signatures:new Array(1000001)}:source.rpc(method,params)}),/membership budget exceeded/);
 });
+
+test('strict receipt scan rejects unsupported or unsigned synthetic messages without advancing a cursor',async()=>{
+ await assert.rejects(run(fake(),{requireSignedMessages:true}),/Unsupported signed message structure/);
+ const f=fake();await assert.rejects(run(f,{requireSignedMessages:'true'}),/Invalid signed-message review mode/);
+ assert.deepEqual(f.calls,[]);
+});

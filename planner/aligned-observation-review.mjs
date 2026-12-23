@@ -14,6 +14,7 @@ const intersect=(a,b)=>sorted(a.filter(x=>b.has(x)));
 function inspectScope(m,h){
  const mc=m.config,hc=h.config,source=mc.claimScopes[0].baseReceiver;
  check(mc.campaign===hc.campaign&&mc.claimScopes.every(s=>s.mint===hc.mint&&s.treasury===hc.treasury)&&mc.supplyAtomic===hc.supplyAtomic,'Paired campaign, mint, treasury or supply mismatch');
+ check(mc.requireSignedMessages===hc.requireSignedMessages,'Paired signed-message review mode mismatch');
  check(mc.opening.slot===hc.opening.slot,'Different opening watermarks require review');
  check(hc.buyScopes.length===mc.claimScopes.length&&mc.claimScopes.every(s=>hc.buyScopes.some(b=>b.route===s.route&&['pool','baseVault','quoteVault','mint','treasury','eventAuthority',...(s.route==='dbc'?['config']:[])].every(k=>b[k]===s[k]))),'Paired route scope mismatch');
  const ma=new Set(mc.anchors.map(a=>a.address)),ha=new Set(hc.anchors.map(a=>a.address)),shared=intersect([...ma],ha);
@@ -41,7 +42,7 @@ function compare(m,h,s){
    if(ai.length||bi.length)return blocked('shared-receipt-missing');
    continue;
   }
-  if(a.receiptDigest!==b.receiptDigest||a.slot!==b.slot||a.order!==b.order||a.time!==b.time||!eq(ai,bi))return blocked('shared-receipt-evidence-mismatch');
+  if(a.signedMessageDigest!==b.signedMessageDigest||a.receiptDigest!==b.receiptDigest||a.slot!==b.slot||a.order!==b.order||a.time!==b.time||!eq(ai,bi))return blocked('shared-receipt-evidence-mismatch');
   const delta=b.moves.reduce((n,x)=>n+(x.destination===source?BigInt(x.atomicAmount):0n)-(x.source===source?BigInt(x.atomicAmount):0n),0n);
   if(delta!==BigInt(a.balanceEvidence.after.inventoryRaw)-BigInt(a.balanceEvidence.before.inventoryRaw))return blocked('shared-receipt-inventory-delta-mismatch');
   if(a.kind==='expected-delivery'){
@@ -53,7 +54,7 @@ function compare(m,h,s){
  }
  // Return aggregates only. Even a matched digest is not RPC authentication.
  const holders=h.summary.holders;
- return {...base,status:sharedMatches?'aligned-observations-not-eligibility':'aligned-no-shared-receipts',watermark:m.checkpoint.slot,asOf:h.checkpoint.asOf,mixedReceipts:m.observations.length,holderReceipts:h.observations.length,matchedReceipts:matches,sharedIndexReceipts:sharedMatches,sharedIndexes:shared.length,observedInventoryAtomic:m.checkpoint.inventoryRaw,observedTreasuryLamports:m.checkpoint.treasuryLamports,observedTotals:m.summary.observedTotals,observedHolderCount:holders.length,observedSelfFundedAtomic:String(holders.reduce((n,x)=>n+BigInt(x.observedSelfFundedAtomic),0n)),observedSponsoredAtomic:String(holders.reduce((n,x)=>n+BigInt(x.observedSponsoredAtomic),0n))};
+ return {...base,status:sharedMatches?'aligned-observations-not-eligibility':'aligned-no-shared-receipts',watermark:m.checkpoint.slot,asOf:h.checkpoint.asOf,mixedReceipts:m.observations.length,holderReceipts:h.observations.length,matchedReceipts:matches,...(m.config.requireSignedMessages?{signedMessageReviewMode:true,signedMessagesMatched:matches}:{}),sharedIndexReceipts:sharedMatches,sharedIndexes:shared.length,observedInventoryAtomic:m.checkpoint.inventoryRaw,observedTreasuryLamports:m.checkpoint.treasuryLamports,observedTotals:m.summary.observedTotals,observedHolderCount:holders.length,observedSelfFundedAtomic:String(holders.reduce((n,x)=>n+BigInt(x.observedSelfFundedAtomic),0n)),observedSponsoredAtomic:String(holders.reduce((n,x)=>n+BigInt(x.observedSponsoredAtomic),0n))};
 }
 const readPair=async(mixedDir,holderDir,s)=>[await readMixedCursorEvidence(mixedDir,s),await readHolderCursorEvidence(holderDir,s)];
 export async function readAlignedObservations({mixedDir,holderDir,...input}){

@@ -1,4 +1,5 @@
 // Read-only devnet RPC collection. No signer, fee claim, sends or custody.
+import {verifyParsedSignedMessage} from './signed-message-audit.mjs';
 import {TESTNET} from '../analytics.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const safe=n=>Number.isSafeInteger(n)&&n>=0;
@@ -7,8 +8,8 @@ const pubkey=x=>base58(x)&&x.length>=32&&x.length<=44;
 const signature=x=>base58(x)&&x.length>=64&&x.length<=88;
 const methods=new Set(['getGenesisHash','getSlot','getSignaturesForAddress','getTransaction','getBlock']);
 const errJSON=e=>JSON.stringify(e??null);
-export async function collectFinalized({call,network,anchors,pageSize=100,maxPages=10,maxReceipts=500,throughSlot}){
- check(network==='devnet','Devnet only');check(typeof call==='function','Read RPC required');check(Array.isArray(anchors)&&anchors.length>0&&anchors.length<=32,'Explicit address anchors required');
+export async function collectFinalized({call,network,anchors,pageSize=100,maxPages=10,maxReceipts=500,throughSlot,requireSignedMessages=false}){
+ check(network==='devnet','Devnet only');check(typeof requireSignedMessages==='boolean','Invalid signed-message review mode');check(typeof call==='function','Read RPC required');check(Array.isArray(anchors)&&anchors.length>0&&anchors.length<=32,'Explicit address anchors required');
  check([pageSize,maxPages,maxReceipts].every(n=>Number.isSafeInteger(n)&&n>0)&&pageSize<=1000&&maxPages<=100&&maxReceipts<=5000,'Scan limits invalid');
  const addressSet=new Set();for(const a of anchors){check(pubkey(a.address)&&signature(a.signature)&&safe(a.slot)&&!addressSet.has(a.address),'Invalid or duplicate anchor');addressSet.add(a.address)}
  const rpc=(method,params)=>{check(methods.has(method),'Read methods only');return call(method,params)};
@@ -51,7 +52,8 @@ export async function collectFinalized({call,network,anchors,pageSize=100,maxPag
  for(const row of candidates.values()){
   const tx=await rpc('getTransaction',[row.signature,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);check(tx?.meta&&tx.slot===row.slot&&tx.transaction?.signatures?.[0]===row.signature&&errJSON(tx.meta.err)===errJSON(row.err),'Incomplete or conflicting finalized transaction');
   const keys=tx.transaction.message?.accountKeys?.map(k=>typeof k==='string'?k:k.pubkey);check(Array.isArray(keys)&&keys.every(pubkey)&&new Set(keys).size===keys.length&&row.addresses.every(a=>keys.includes(a)),'Invalid transaction keys or missing scan address');
-  const block=await blockAt(row.slot),order=block.orders.get(row.signature);check(safe(order)&&tx.blockTime===block.time,'Block membership/time mismatch');receipts.push({...row,order,time:block.time*1000,tx,status:row.err?'failed':'unclassified'});
+  const block=await blockAt(row.slot),order=block.orders.get(row.signature);check(safe(order)&&tx.blockTime===block.time,'Block membership/time mismatch');const signed=requireSignedMessages?verifyParsedSignedMessage(tx):null;
+  receipts.push({...row,order,time:block.time*1000,tx,status:row.err?'failed':'unclassified',...(signed?{signedMessageDigest:signed.messageDigest}: {})});
  }
  // getSignaturesForAddress pages are newest-first. A same-slot
  // reversal can otherwise choose an earlier proposed head and hide/replay

@@ -41,8 +41,8 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const addresses=[dbc.pool,dbc.baseVault,dbc.quoteVault,damm.pool,damm.baseVault,damm.quoteVault,treasury,damm.position,damm.positionNft,source];
  const native=(o,field)=>o.tx.meta[field][o.tx.transaction.message.accountKeys.findIndex(k=>k.pubkey===treasury)];
  const pair={...s,mixedDir:join(root,'mixed'),holderDir:join(root,'holder')},privateModel=join(root,'model'),indexed=join(root,'view.sqlite'),indexScope={...s,mint,pools:routes.map(q=>q.pool)};
- await initializeMixedCursor(pair.mixedDir,{...s,claimScopes:routes,opening:{slot,treasuryLamports:String(native(claim,'preBalances')),inventoryRaw:opening.find(a=>a.account===source).atomicAmount},anchors:addresses.map(anchor),supplyAtomic,limits});
- await initializeHolderCursor(pair.holderDir,{...s,mint,treasury,supplyAtomic,trackedOwners:[recipient],buyScopes:routes.map(q=>({...q,decimals:6})),opening:{slot,asOf:claim.time-1000,accounts:opening},anchors:[mint,...opening.map(a=>a.account)].map(anchor),limits});
+ await initializeMixedCursor(pair.mixedDir,{...s,requireSignedMessages:true,claimScopes:routes,opening:{slot,treasuryLamports:String(native(claim,'preBalances')),inventoryRaw:opening.find(a=>a.account===source).atomicAmount},anchors:addresses.map(anchor),supplyAtomic,limits});
+ await initializeHolderCursor(pair.holderDir,{...s,requireSignedMessages:true,mint,treasury,supplyAtomic,trackedOwners:[recipient],buyScopes:routes.map(q=>({...q,decimals:6})),opening:{slot,asOf:claim.time-1000,accounts:opening},anchors:[mint,...opening.map(a=>a.account)].map(anchor),limits});
  const window=receipts.filter(o=>o.slot>=claim.slot&&o.slot<=reward.slot);
  function rpc(last,{timeout=false,conflict=false,missing=false}={}){
   const calls=[],at=holdings(last.slot),rows=window.filter(o=>o.slot<=last.slot);
@@ -73,7 +73,14 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const run=(r,expectedSettlements=[],expandedAccounts=[])=>refreshAlignedObservations({...pair,expectedSettlements,expandedAccounts,call:r.call});
  const mixedPath=join(pair.mixedDir,'mixed-settlement-readonly.json'),holderPath=join(pair.holderDir,'holder-cursor-readonly.json');
  const openingMixed=readFileSync(mixedPath),openingHolder=readFileSync(holderPath);
- const first=await run(rpc(buyback));assert.equal(first.status,'aligned-observations-not-eligibility');assert.equal(first.matchedReceipts,2);
+ const invalidSignature=rpc(buyback);
+ await assert.rejects(run({call:async(method,params)=>{
+  const r=await invalidSignature.call(method,params);
+  if(method==='getTransaction')r.transaction.message.recentBlockhash='1'.repeat(32);
+  return r;
+ }}),/Signed message verification failed/);
+ assert.deepEqual(readFileSync(mixedPath),openingMixed);assert.deepEqual(readFileSync(holderPath),openingHolder);
+ const first=await run(rpc(buyback));assert.equal(first.status,'aligned-observations-not-eligibility');assert.equal(first.matchedReceipts,2);assert.equal(first.signedMessageReviewMode,true);assert.equal(first.signedMessagesMatched,2);
  assert.equal(first.observedTotals.grossClaimLamports,'7920000');
  const prior=await initializeDevnetReadModel(privateModel,pair),priorExpected=await deriveIndexedDevnetExpectedCheckpoint(indexScope,pair);
  initializeIndexedDevnetModel(indexed,indexScope);
@@ -149,6 +156,12 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const third=await run(rpc(reward),[payment]);assert.equal(third.status,'aligned-observations-not-eligibility',JSON.stringify(third));assert.equal(third.observedTotals.rewardPaidLamports,'4200000');
  assert.equal(third.observedTotals.deliveredAtomic,'10000000');assert.equal(third.observedTotals.buyReceipts,'2');
  assert.equal(third.eligibleRecipients,0);assert.equal(third.transactionsSent,0);assert.equal(third.completeHistoryVerified,false);
+ const {verifyParsedSignedMessage}=await import('./signed-message-audit.mjs');
+ for(const evidence of [await readMixedCursorEvidence(pair.mixedDir,s),await readHolderCursorEvidence(pair.holderDir,s)]){
+  assert.equal(evidence.config.requireSignedMessages,true);
+  for(const o of evidence.observations)assert.equal(o.signedMessageDigest,verifyParsedSignedMessage(txs.get(o.signature)).messageDigest);
+ }
+ assert.equal(third.signedMessagesMatched,third.matchedReceipts);
  const next=await advanceDevnetReadModel(privateModel,pair),view=await readDevnetReadModel(privateModel,pair),analytics=view.readAnalytics();
  assert.equal(next.slot,reward.slot);assert.equal(analytics.historyCounts.airdrops,1);assert.equal(analytics.historyCounts.payouts,1);
  assert.equal(analytics.treasury.observedClaimedLamports,'7920000');assert.equal(analytics.treasury.observedBuybackInputLamports,'100000');assert.equal(analytics.metrics.observedPaidLamports,'4200000');assert.equal(analytics.metrics.observedWalletsReached,1);

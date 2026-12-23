@@ -34,8 +34,9 @@ function balances(x){check(keys(x,['treasuryLamports','inventoryRaw']),'Invalid 
 function checkpoint(x){check(keys(x,['slot','treasuryLamports','inventoryRaw'])&&nat(x.slot),'Invalid reviewed checkpoint');return {slot:x.slot,...balances({treasuryLamports:x.treasuryLamports,inventoryRaw:x.inventoryRaw})}}
 const withoutSlot=x=>({treasuryLamports:x.treasuryLamports,inventoryRaw:x.inventoryRaw});
 function config(x){
- const s=scope(x);
- check(keys(x,['network','mode','campaign','claimScopes','opening','anchors','supplyAtomic','limits'])&&Array.isArray(x.claimScopes)&&x.claimScopes.length===2,'Invalid pinned mixed configuration');
+ const s=scope(x),strict=Object.hasOwn(x,'requireSignedMessages');
+ check(!strict||x.requireSignedMessages===true,'Strict signed-message review mode must be true');
+ check(keys(x,['network','mode','campaign','claimScopes','opening','anchors','supplyAtomic','limits',...(strict?['requireSignedMessages']:[])])&&Array.isArray(x.claimScopes)&&x.claimScopes.length===2,'Invalid pinned mixed configuration');
  const claimScopes=x.claimScopes.map(q=>{
   const common=['network','mode','route','program','pool','payer','claimer','treasury','mint','quoteMint','baseReceiver','receiver','baseVault','quoteVault','baseTokenProgram','quoteTokenProgram','eventAuthority'];
   check(keys(q,[...common,...(q.route==='dbc'?['config']:['position','positionNft','positionNftMint'])]),'Unexpected claim scope fields');
@@ -50,7 +51,7 @@ function config(x){
  const limits=x.limits;
  check(keys(limits,['pageSize','maxPages','maxReceipts'])&&[limits.pageSize,limits.maxPages,limits.maxReceipts].every(n=>nat(n)&&n>0)&&limits.pageSize<=1000&&limits.maxPages<=100&&limits.maxReceipts<=5000,'Invalid mixed scan limits');
  const supplyAtomic=String(amount(x.supplyAtomic));check(BigInt(supplyAtomic)>0n&&amount(opening.inventoryRaw)<=BigInt(supplyAtomic),'Invalid reviewed mint supply');
- return {...s,claimScopes,opening,anchors,supplyAtomic,limits:{...limits}};
+ return {...s,claimScopes,opening,anchors,supplyAtomic,limits:{...limits},...(strict?{requireSignedMessages:true}:{})};
 }
 const settlementScope=c=>{const s=c.claimScopes[0];return {network:'devnet',mode:'read-only',mint:s.mint,treasury:s.treasury,source:s.baseReceiver}};
 function expectations(xs,c,seen){
@@ -84,6 +85,7 @@ function applyRecord(v,c,r){
  check(next.length===heads.size&&next.every(a=>heads.has(a.address)),'Changed mixed anchor scope');
  let current=withoutSlot(v.checkpoint),slot=v.checkpoint.slot,order=-1;
  for(const o of r.observations){
+  check(c.requireSignedMessages===true?typeof o.signedMessageDigest==='string'&&/^[a-f0-9]{64}$/.test(o.signedMessageDigest):!Object.hasOwn(o,'signedMessageDigest'),'Missing or unexpected signed message digest');
   check(sig(o.signature)&&!v.seen.has(o.signature)&&nat(o.slot)&&o.slot>v.checkpoint.slot&&o.slot<=close.slot&&nat(o.order)&&(o.slot>slot||o.slot===slot&&o.order>order)&&nat(o.time)&&/^[a-f0-9]{64}$/.test(o.receiptDigest)&&o.transactionsSent===0&&(!Object.hasOwn(o,'spendableLamports')||o.spendableLamports==='0')&&(!Object.hasOwn(o,'spendableTokenAmount')||o.spendableTokenAmount==='0'),'Invalid or replayed mixed observation');
   check(Array.isArray(o.receiptAddresses)&&o.receiptAddresses.length>0&&new Set(o.receiptAddresses).size===o.receiptAddresses.length&&o.receiptAddresses.every(a=>heads.has(a)),'Mixed receipt anchor evidence mismatch');
   const before=balances(o.balanceEvidence?.before),after=balances(o.balanceEvidence?.after);
@@ -158,7 +160,7 @@ export async function refreshMixedCursor(dir,input){
   if(priorPin!==undefined)check(typeof priorPin==='string'&&/^[a-f0-9]{64}$/.test(priorPin)&&priorPin===v.checksum,'Prior cursor checkpoint mismatch or rollback');
   check(state.records.length<2000,'Mixed review window limit; no automatic history pruning');
   const expected=expectations(requested,c,v.seen),close=await readSnapshot(c,v.checkpoint,call);
-  const r=await reviewDualPoolHistory({...s,claimScopes:c.claimScopes,anchors:v.anchors,priorWatermark:v.checkpoint.slot,...c.limits,throughSlot:close.slot,settlementReview:{source:settlementScope(c).source,opening:v.checkpoint,closing:close,expectedSettlements:expected},call});
+  const r=await reviewDualPoolHistory({...s,claimScopes:c.claimScopes,anchors:v.anchors,priorWatermark:v.checkpoint.slot,...c.limits,throughSlot:close.slot,requireSignedMessages:c.requireSignedMessages===true,settlementReview:{source:settlementScope(c).source,opening:v.checkpoint,closing:close,expectedSettlements:expected},call});
   if(r.status!=='observed-not-committed')return {...summary(v,c),status:'blocked-unclassified',cursorCommitted:false,proposedWatermark:close.slot,unclassified:r.unclassified};
   check(r.snapshotSlot===close.slot&&r.observedReceipts===r.observations.length,'Mixed scan/checkpoint mismatch');
   if(close.slot===v.checkpoint.slot){check(!r.observations.length&&!expected.length&&eq(close,v.checkpoint)&&eq(anchorList(r.candidateAnchors,close.slot),v.anchors),'Conflicting same-slot observation');return {...summary(v,c),status:'unchanged',unclassified:[]}}

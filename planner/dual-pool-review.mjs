@@ -8,7 +8,7 @@ import {inspectSelfPaidClaim,validateSelfPaidClaimScope} from './self-paid-claim
 import {inspectExpectedSettlement,prepareBalanceReview,reconcileBalanceStep,finishBalanceReview} from './expected-settlement-review.mjs';
 const check=(ok,msg)=>{if(!ok)throw Error(msg)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
-export async function reviewDualPoolHistory({network,mode,claimScopes,anchors,priorWatermark,call,pageSize=100,maxPages=10,maxReceipts=500,throughSlot,settlementReview}){
+export async function reviewDualPoolHistory({network,mode,claimScopes,anchors,priorWatermark,call,pageSize=100,maxPages=10,maxReceipts=500,throughSlot,settlementReview,requireSignedMessages=false}){
  check(network==='devnet'&&mode==='read-only'&&Array.isArray(claimScopes)&&claimScopes.length===2,'Two pinned devnet read-only pool scopes required');
  const scopes=claimScopes.map(validateSelfPaidClaimScope),dbc=scopes.find(s=>s.route==='dbc'),damm=scopes.find(s=>s.route==='damm');
  check(dbc&&damm&&dbc.mint===damm.mint&&dbc.treasury===damm.treasury&&new Set([dbc.pool,dbc.baseVault,dbc.quoteVault,damm.pool,damm.baseVault,damm.quoteVault]).size===6,'Conflicting pool/mint scopes');
@@ -21,7 +21,7 @@ export async function reviewDualPoolHistory({network,mode,claimScopes,anchors,pr
   throughSlot=balanceReview.closing.slot;required.push(scope.source);
  }
  check(nat(priorWatermark)&&Array.isArray(anchors)&&anchors.every(a=>nat(a.slot)&&a.slot<=priorWatermark)&&required.every(k=>anchors.some(a=>a.address===k)),'Missing pinned history anchors');
- const scan=await collectFinalized({network,call,anchors,pageSize,maxPages,maxReceipts,throughSlot});
+ const scan=await collectFinalized({network,call,anchors,pageSize,maxPages,maxReceipts,throughSlot,requireSignedMessages});
  check(scan.watermark>=priorWatermark,'Finalized scan watermark regressed');
  const tracked=new Set(anchors.map(a=>a.address)),unclassified=[],observations=[];
  for(const receipt of scan.receipts){
@@ -46,7 +46,7 @@ export async function reviewDualPoolHistory({network,mode,claimScopes,anchors,pr
    try{balanceEvidence=reconcileBalanceStep(balanceReview,receipt)}catch{reject('balance-continuity-mismatch');continue}
    if(expected)balanceReview.seen.add(receipt.signature);
   }
-  observations.push({...possible[0],order:receipt.order,...(balanceReview?{balanceEvidence,receiptAddresses:[...receipt.addresses].sort(),receiptDigest:createHash('sha256').update(JSON.stringify(receipt.tx)).digest('hex')}: {})});
+  observations.push({...possible[0],order:receipt.order,...(requireSignedMessages?{signedMessageDigest:receipt.signedMessageDigest}:{}),...(balanceReview?{balanceEvidence,receiptAddresses:[...receipt.addresses].sort(),receiptDigest:createHash('sha256').update(JSON.stringify(receipt.tx)).digest('hex')}: {})});
  }
  let balanceSummary=null;
  if(balanceReview){

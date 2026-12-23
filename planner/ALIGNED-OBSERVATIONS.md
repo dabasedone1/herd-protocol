@@ -199,3 +199,22 @@ The bound transition is exercised on paired synthetic observations, injected
 rollback and concurrent-reader fixtures, and a separate actual archived
 claim/buyback receipt prefix with synthetic window/account responses.
 No public endpoint, signing capability, production state or spend is enabled.
+
+### Pinned signed-message review
+
+For a fresh paired devnet rehearsal, set `requireSignedMessages: true` in **both**
+mixed and holder opening configurations and retain their opening checksums
+independently. Each newly observed finalized receipt must reconstruct an
+existing supported Solana signed message and verify every existing Ed25519
+signature before observation. Both journals retain its message digest, and
+comparison requires equality for receipts present in both. A mode mismatch
+blocks paired review. Old journals remain legacy observation-only journals;
+this option does not retroactively authenticate their observations. Unsupported
+message layouts (including address lookup tables) fail closed in strict mode.
+
+This checks signed input bytes only. RPC index membership, execution metadata,
+and completeness still require separately authenticated evidence. Even strict
+paired observations are not eligibility, spendable balances, or authorization.
+The private archive rehearsal exercises existing historical signed receipts,
+while its opening anchors, RPC adapter and closing snapshots remain fixtures.
+No signer or sender is used.
