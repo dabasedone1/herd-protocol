@@ -10,6 +10,7 @@ import {baselineFeePolicy,splitPolicyFee} from './fee-policy.mjs';
 import {MAX_RECIPIENTS,planAirdrop} from '../airdrop-plan.mjs';
 import {TESTNET} from '../analytics.mjs';
 import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
+import {reviewCombinedHistoricalReservation} from './combined-reservation-review.mjs';
 
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
@@ -155,7 +156,7 @@ function reservationInput(input){
  const guard=structuredClone(input.reservationReview);
  check(guard&&Object.keys(guard).length===3&&guard.reservation&&guard.expectedPair&&typeof guard.expectedDeliveryRevision==='string'&&/^[a-f0-9]{64}$/.test(guard.expectedDeliveryRevision)&&input.deliveryScope?.campaign===input.campaign,'Independent reservation, paired and delivery exclusion pins required');
  const paired={network:input.network,mode:input.mode,campaign:input.campaign,mixedDir:input.mixedDir,holderDir:input.holderDir};
- return {guard,read:()=>reviewReservedPairedObservations({reservation:guard.reservation,paired,expectedPair:guard.expectedPair})};
+ return {guard,paired,read:()=>reviewReservedPairedObservations({reservation:guard.reservation,paired,expectedPair:guard.expectedPair})};
 }
 export async function reviewReservedAlignedCandidateFunding(input){
  check(input?.reservationReview!==undefined,'Independent reservation coverage required');
@@ -163,7 +164,7 @@ export async function reviewReservedAlignedCandidateFunding(input){
 }
 export async function reviewAlignedCandidateFunding(input){
  check(input?.network==='devnet'&&input.mode==='read-only'&&nat(input.asOf),'Devnet aligned candidate review only');
- input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),reservationReview:structuredClone(input.reservationReview)};
+ input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),reservationReview:structuredClone(input.reservationReview),acquisitionReview:structuredClone(input.acquisitionReview)};
  const reserved=input.reservationReview===undefined?null:reservationInput(input);
  const reservation=reserved?await reserved.read():null;
  const reviewedAcquisitionSignatures=structuredClone(input.reviewedAcquisitionSignatures);
@@ -175,6 +176,17 @@ export async function reviewAlignedCandidateFunding(input){
  check(report.asOf<=input.asOf&&input.asOf-report.asOf<=300000,'Stale aligned funding observation');
  const acquisitions=mixed.observations.filter(x=>x.kind==='treasury-buyback');
  check(Array.isArray(reviewedAcquisitionSignatures)&&reviewedAcquisitionSignatures.length===acquisitions.length&&new Set(reviewedAcquisitionSignatures).size===acquisitions.length&&acquisitions.every(o=>reviewedAcquisitionSignatures.includes(o.signature)&&o.baseAccount===source&&o.wallet===treasury),'Unreviewed treasury purchase or unpinned buyback inventory');
+ // A list of known signatures is not a reviewed acquisition intent. Strict
+ // acquisition history needs the exact independent zero-signature envelope
+ // and the settlement reservation coverage against the same pair. Unsupported
+ // multi-acquisition histories fail closed rather than borrow historical funds.
+ const strict=mixed.config.requireSignedMessages===true,guard=input.acquisitionReview;
+ check(strict||guard===undefined,'Acquisition reservation requires strict paired evidence');
+ const needsAcquisition=strict&&(acquisitions.length>0||guard!==undefined);
+ if(needsAcquisition)check(acquisitions.length<=1&&reserved&&guard&&Object.keys(guard).length===3&&['manifest','expectedDigest','envelope'].every(k=>Object.hasOwn(guard,k)),'Strict funding requires independent acquisition reservation and envelope');
+ const readCombined=needsAcquisition?()=>reviewCombinedHistoricalReservation({paired:reserved.paired,expectedPair:reserved.guard.expectedPair,acquisition:guard,reservation:reserved.guard.reservation}):null;
+ const combined=readCombined?await readCombined():null;
+ if(combined)check(combined.matchedAcquisitionReceipts===acquisitions.length&&combined.reservationCampaignDigest===reservation.campaignDigest&&combined.acquisitionReservationDigest===guard.expectedDigest,'Combined funding reservation mismatch');
  const reviewed=compareObservedAcquisition({...safety,observations:mixed.observations,closingInventoryRaw:report.observedInventoryAtomic});
  const deliveryAudit=reserved?{expectedRevision:reserved.guard.expectedDeliveryRevision,observations:mixed.observations.filter(x=>x.kind==='expected-delivery'),priorDeliveredWallets:reserved.guard.reservation.descriptor.priorDeliveredWallets}:null;
  if(reservation)check(mixed.checksum===reservation.mixedChecksum&&holder.checksum===reservation.holderChecksum&&report.watermark===reservation.pairedWatermark&&report.asOf===reservation.pairedAsOf,'Reservation and acquisition observation checkpoint mismatch');
@@ -183,9 +195,21 @@ export async function reviewAlignedCandidateFunding(input){
  check(end.mixed.checksum===mixed.checksum&&end.holder.checksum===holder.checksum,'Aligned acquisition history advanced during review');
  // Candidate/receipt snapshots may change while the async journal reads run.
  if(reserved)check(JSON.stringify(await reserved.read())===JSON.stringify(reservation),'Reservation coverage changed during funding review');
+ if(readCombined)check(JSON.stringify(await readCombined())===JSON.stringify(combined),'Combined acquisition coverage changed during funding review');
  const final=compareQueue(input,reviewed,true,deliveryAudit);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
  const funding=capObservedRewardReference({...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum},compareObservedRewardReference({...safety,observations:mixed.observations}));
- return reservation?capReservationCoverage(funding,reservation):funding;
+ const capped=reservation?capReservationCoverage(funding,reservation):funding;
+ // Combined review deliberately retains full ceilings, including any surplus
+ // acquired inventory and temporary rent budget. Never use the historical
+ // accounting remainder to screen a second batch until an independent future
+ // release/reconciliation mechanism exists. This deliberately blocks even a
+ // fully observed settlement from being re-used as new planning capacity.
+ return combined?{...capped,combinedAcquisitionReview:true,acquisitionReservationDigest:combined.acquisitionReservationDigest,
+  combinedReservationStatus:combined.status,retainedCombinedNativeCeilingLamports:combined.combinedRetainedNativeLamports,
+  retainedAcquisitionCeilingLamports:combined.retainedAcquisitionLamports,protectedAcquisitionDeliveryLamports:combined.protectedDeliveryLamports,
+  observedAcquisitionSurplusRaw:combined.observedAcquisitionSurplusRaw,combinedMatchedAcquisitionReceipts:combined.matchedAcquisitionReceipts,
+  reservationCoverageStatus:'combined-acquisition-full-ceilings-retained',remainingAccountingLamports:'0',remainingObservedAcquiredRaw:'0',observationTokenCeiling:0,
+  reservationReleaseAuthorized:false,retryAuthorized:false,...safety}:capped;
 }
 
 // Exact historical operator export; opt-in local receipt exclusion import.

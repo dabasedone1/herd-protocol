@@ -75,3 +75,28 @@ This is a historical 120/140/4 allocation reference, not the launch 120/144
 allocation. The private archive test uses real signed receipt bytes with
 synthetic opening/index/closing evidence. It cannot authenticate history or
 custody, release reservations, renew expired messages or enable public feeds.
+
+### Strict private candidate funding boundary
+
+Strict signed-message paired candidate review cannot admit a treasury
+purchase from a list of transaction signatures alone. With observed
+acquisition activity, pass an independent `acquisitionReview` containing
+exactly `manifest`, `expectedDigest` and the zero-signature `envelope`, in
+addition to the separately pinned settlement campaign and delivery exclusion
+index. The combined historical reviewer must match the same pair, campaign
+and acquisition commitment. Legacy mode cannot consume this guard; strict
+multi-acquisition histories are unsupported and fail closed.
+
+The private staged candidate reviewer rechecks the combined result before
+returning count-only facts. Full native ceilings and surplus acquired inventory
+remain held pending independent release/reconciliation: even a matched
+historical acquisition and settlement cannot create a new candidate delivery
+budget. Recipient screening consequently makes zero RPC calls while these
+ceilings remain held. This is intentionally conservative and is not an
+automated inventory-release policy. The archived receipt test also verifies
+the independently retained staged CSV/exclusions and rejects missing or
+substituted acquisition guards. No candidate identities are published.
+The same archived claim and buyback are also replayed across an interrupted
+acquisition journal with both payment envelopes pending, then resumed from
+its retained checkpoint. Both unresolved stages preserve the original native
+ceiling, reject stale pair pins and leave retries disabled.

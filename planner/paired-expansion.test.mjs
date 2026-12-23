@@ -108,6 +108,14 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(priorData.data.treasury.observedClaimedLamports,'7920000');
  const priorH=await readHolderCursorEvidence(pair.holderDir,s),priorM=await readMixedCursorEvidence(pair.mixedDir,s);
  const priorPair={mixedChecksum:priorM.checksum,holderChecksum:priorH.checksum};
+ const interruptedPair={...s,mixedDir:mkdtempSync(join(root,'acquisition-interrupted-mixed-')),holderDir:mkdtempSync(join(root,'acquisition-interrupted-holder-'))};
+ writeFileSync(join(interruptedPair.mixedDir,'mixed-settlement-readonly.json'),openingMixed,{mode:0o600});
+ writeFileSync(join(interruptedPair.holderDir,'holder-cursor-readonly.json'),openingHolder,{mode:0o600});
+ const claimOnly=await refreshAlignedObservations({...interruptedPair,expectedSettlements:[],call:rpc(claim).call});
+ assert.equal(claimOnly.observedTotals.grossClaimLamports,'7920000');
+ const acquirePendingMixed=await readMixedCursorEvidence(interruptedPair.mixedDir,s),acquirePendingHolder=await readHolderCursorEvidence(interruptedPair.holderDir,s);
+ const claimPairPin={mixedChecksum:acquirePendingMixed.checksum,holderChecksum:acquirePendingHolder.checksum,watermark:claimOnly.watermark,asOf:claimOnly.asOf};
+
  // Independent stale pair fails before RPC; untrusted restored files or active
  // writer markers cannot be used to initialize an aligned private view.
  const stale=rpc(buyback);
@@ -330,6 +338,27 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const {reviewCombinedHistoricalReservation}=await import('./combined-reservation-review.mjs');
  const combinedInput={paired:pair,expectedPair:strictPair,acquisition:{manifest:buyManifest,expectedDigest:buyGuard.expectedDigest,envelope:buyEnvelope},reservation};
  const combined=await reviewCombinedHistoricalReservation(combinedInput);
+ // The actual claim is observed, but the independently retained acquisition
+ // and payment commitments are still pending. Continue the same private
+ // journals in order; neither a restart nor a buy receipt releases ceilings.
+ const pendingRound=mkdtempSync(join(root,'acquisition-pending-reservation-'));
+ const pendingCheckpoint=calculateReservedReviewCheckpoint({manifest,expectedDigest:manifestDigest,observations:[],observedAt:claimOnly.asOf,previousCheckpoint:null});
+ initializeReservedReviewJournal(pendingRound,{manifest,expectedDigest:manifestDigest,observedAt:claimOnly.asOf,expectedOpeningCheckpoint:pendingCheckpoint});
+ const pendingDescriptor={...descriptor,rounds:[{manifest,checkpoint:pendingCheckpoint}]};
+ const pendingReservation={descriptor:pendingDescriptor,expectedDigest:reservedCampaignDigest(pendingDescriptor),roundDirectories:[pendingRound],unsignedMessagesByRound:[unsignedMessages]};
+ const pendingInput={...combinedInput,paired:interruptedPair,expectedPair:claimPairPin,reservation:pendingReservation};
+ const waiting=await reviewCombinedHistoricalReservation(pendingInput);
+ assert.equal(waiting.status,'unresolved-acquisition-full-ceilings-retained');assert.equal(waiting.matchedAcquisitionReceipts,0);assert.equal(waiting.unresolvedSettlementReservations,2);assert.equal(waiting.combinedRetainedNativeLamports,'5828150');assert.equal(waiting.retryAuthorized,false);
+ assert.deepEqual(await reviewCombinedHistoricalReservation(pendingInput),waiting);
+ const resumed=await refreshAlignedObservations({...interruptedPair,expectedPriorPair:{mixedChecksum:claimPairPin.mixedChecksum,holderChecksum:claimPairPin.holderChecksum},expectedSettlements:[],call:rpc(buyback).call});
+ const resumedMixed=await readMixedCursorEvidence(interruptedPair.mixedDir,s),resumedHolder=await readHolderCursorEvidence(interruptedPair.holderDir,s);
+ const resumedPin={mixedChecksum:resumedMixed.checksum,holderChecksum:resumedHolder.checksum,watermark:resumed.watermark,asOf:resumed.asOf};
+ const resumedInput={...pendingInput,expectedPair:resumedPin};
+ const settling=await reviewCombinedHistoricalReservation(resumedInput);
+ assert.equal(settling.status,'unresolved-settlement-full-ceilings-retained');assert.equal(settling.matchedAcquisitionReceipts,1);assert.equal(settling.unresolvedSettlementReservations,2);assert.equal(settling.combinedRetainedNativeLamports,waiting.combinedRetainedNativeLamports);assert.equal(settling.reservationReleaseAuthorized,false);
+ await assert.rejects(reviewCombinedHistoricalReservation(pendingInput),/checkpoint mismatch/);
+ assert.deepEqual(await reviewCombinedHistoricalReservation(resumedInput),settling);
+
  assert.equal(combined.priorObservedClaimLamports,'7920000');
  assert.equal(combined.combinedRetainedNativeLamports,'5828150');
  assert.equal(combined.observedAcquisitionSurplusRaw,'87112777472');
@@ -409,7 +438,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  // Strict delivery exclusion index uses both the archived signed bytes and
  // exact RPC receipt digest from the independently replayed paired journals.
  const {appendObservedDeliveryReceipts,appendCheckpointBoundDeliveryObservations,auditDeliveryExclusionCoverage}=await import('./delivery-exclusion-index.mjs');
- const {reviewStagedReservedAlignedFunding}=await import('../ops/staged-candidate-bridge.mjs');
+ const {reviewStagedReservedAlignedFunding,reviewStagedReservedFundedObservation}=await import('../ops/staged-candidate-bridge.mjs');
  const strictDeliveryScope={...deliveryScope,requireSignedMessages:true},strictDeliveryPath=join(root,'strict-delivery.sqlite'),strictWitness=join(root,'strict-delivery-witness.sqlite');
  initializeDeliveryExclusions(strictDeliveryPath,strictDeliveryScope);initializeDeliveryExclusions(strictWitness,strictDeliveryScope);
  const initialPin=readDeliveryExclusions(strictWitness,strictDeliveryScope).revision;
@@ -432,9 +461,25 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
   const altered={...strictDeliveryObservation,[field]:'0'.repeat(64)};
   assert.throws(()=>auditDeliveryExclusionCoverage(strictDeliveryPath,strictDeliveryScope,{...audit,observations:[altered]}),/strict delivery digest mismatch/);
  }
- const strictInput={...candidateInput(),...pair,deliveryScope:strictDeliveryScope,deliveryPath:strictDeliveryPath,reservationReview:{reservation,expectedPair:strictPair,expectedDeliveryRevision:strictDeliveryPin}};
+ const strictInput={...candidateInput(),...pair,deliveryScope:strictDeliveryScope,deliveryPath:strictDeliveryPath,reservationReview:{reservation,expectedPair:strictPair,expectedDeliveryRevision:strictDeliveryPin},acquisitionReview:combinedInput.acquisition};
  const strictFunding=await reviewStagedReservedAlignedFunding(strictInput,transfer);
  assert.equal(strictFunding.pairedReservedAtaDerivationVerified,true);assert.equal(strictFunding.pairedUnsignedEnvelopeReview,true);assert.equal(strictFunding.pairedUnsignedPacketCount,2);assert.equal(strictFunding.observedDeliveredRaw,'10000000');assert.equal(strictFunding.missingDeliveryExclusions,0);assert.equal(strictFunding.eligibleRecipients,0);assert.equal(strictFunding.transactionsSent,0);
+ assert.equal(strictFunding.combinedAcquisitionReview,true);assert.equal(strictFunding.acquisitionReservationDigest,buyGuard.expectedDigest);
+ assert.equal(strictFunding.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(strictFunding.observedAcquisitionSurplusRaw,'87112777472');assert.equal(strictFunding.observationTokenCeiling,0);
+ assert.equal(strictFunding.reservationCoverageStatus,'combined-acquisition-full-ceilings-retained');assert.equal(strictFunding.remainingAccountingLamports,'0');assert.equal(strictFunding.remainingObservedAcquiredRaw,'0');
+ assert.deepEqual(await reviewStagedReservedAlignedFunding(strictInput,transfer),strictFunding);
+ assert(!JSON.stringify(strictFunding).includes(recipient));assert(!JSON.stringify(strictFunding).includes(inventoryPath));
+ await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:undefined},transfer),/Strict funding requires independent acquisition/);
+ const badGuard={...strictInput.acquisitionReview,expectedDigest:'0'.repeat(64)};
+ await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:badGuard},transfer),/Pinned zero-signature acquisition/);
+ const alternateGuard={...strictInput.acquisitionReview,expectedPair:strictPair};
+ await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:alternateGuard},transfer),/Strict funding requires independent acquisition/);
+ const lessDelivery={...buyManifest,deliveryReserveLamports:'760874',reviewedNativeCeilingLamports:'1621749'};
+ await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:{...strictInput.acquisitionReview,manifest:lessDelivery,expectedDigest:buybackReservationDigest(lessDelivery)}},transfer),/protected delivery reserve shortfall/);
+ let candidateCalls=0;
+ const noNewDelivery=await reviewStagedReservedFundedObservation({...strictInput,limit:1,assumedFeePerWalletLamports:'6400',clock:()=>strictInput.asOf,call:()=>{candidateCalls++;throw Error('No recipient RPC while full ceilings retained')}},transfer);
+ assert.equal(noNewDelivery.combinedAcquisitionReview,true);assert.equal(noNewDelivery.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(noNewDelivery.illustrativeWalletCeiling,0);assert.equal(noNewDelivery.readCalls,0);assert.equal(candidateCalls,0);
+ assert.equal(noNewDelivery.reservationReleaseAuthorized,false);assert.equal(noNewDelivery.retryAuthorized,false);assert.equal(noNewDelivery.paymentAuthorized,false);
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,deliveryScope,deliveryPath},transfer),/signed-message mode mismatch/);
  const tamperDb=new DatabaseSync(strictDeliveryPath);try{tamperDb.prepare('UPDATE receipts SET raw_receipt_digest=?').run('0'.repeat(64))}finally{tamperDb.close()}
  const badPin=readDeliveryExclusions(strictDeliveryPath,strictDeliveryScope).revision;assert.notEqual(badPin,strictDeliveryPin);

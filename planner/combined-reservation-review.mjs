@@ -53,7 +53,7 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
  }
  const shortfall=before===null?null:max0(inventory-before);
  await read();
- return {network:'devnet',mode:'read-only',status:!buy?'unresolved-acquisition-full-ceilings-retained':s.unresolvedReservationCount?'unresolved-settlement-full-ceilings-retained':'historical-combined-ceilings-covered-not-authorization',...p,
+ return {network:'devnet',mode:'read-only',status:!buy?'unresolved-acquisition-full-ceilings-retained':s.unresolvedReservationCount?'unresolved-settlement-full-ceilings-retained':'historical-combined-ceilings-covered-not-authorization',...p,acquisitionReservationDigest:a.reservationDigest,reservationCampaignDigest:s.campaignDigest,
   priorClaimCount:claimCount,priorObservedClaimLamports:String(gross),priorClaimNetworkFeesLamports:String(claimFees),historicalGrowthReferenceLamports:String(priorGrowth),historicalRewardReferenceLamports:String(rewards),historicalReserveReferenceLamports:String(reserve),
   retainedAcquisitionLamports:String(acquisitionHeld),protectedDeliveryLamports:String(protectedDelivery),reservedDeliveryLamports:String(delivery),retainedRewardPrincipalLamports:String(reward),retainedRewardFeeLamports:String(rewardFee),combinedRetainedNativeLamports:String(totalHold),
   reservedInventoryRaw:String(inventory),observedAcquisitionCreditRaw:String(credit),observedDeliveredRaw:String(delivered),observedAcquisitionSurplusRaw:String(max0(credit-delivered)),observedPreAcquisitionInventoryRaw:before===null?null:String(before),observedInventoryShortfallRaw:shortfall===null?null:String(shortfall),inventoryAlreadyCovered:shortfall===null?null:shortfall===0n,
