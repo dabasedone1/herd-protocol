@@ -13,6 +13,7 @@ import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
 import {reviewCombinedHistoricalReservation} from './combined-reservation-review.mjs';
 import {reviewCombinedProgress} from './combined-progress-review.mjs';
 import {readCombinedProgressStore} from './combined-progress-store.mjs';
+import {readLaunchCandidateGuard,capLaunchCandidateCoverage} from './launch-candidate-coverage.mjs';
 
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
@@ -166,7 +167,7 @@ export async function reviewReservedAlignedCandidateFunding(input){
 }
 export async function reviewAlignedCandidateFunding(input){
  check(input?.network==='devnet'&&input.mode==='read-only'&&nat(input.asOf),'Devnet aligned candidate review only');
- input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),reservationReview:structuredClone(input.reservationReview),acquisitionReview:structuredClone(input.acquisitionReview),combinedProgressReview:structuredClone(input.combinedProgressReview),combinedProgressStore:structuredClone(input.combinedProgressStore)};
+ input={...input,candidateCheckpoint:structuredClone(input.candidateCheckpoint),reservationReview:structuredClone(input.reservationReview),acquisitionReview:structuredClone(input.acquisitionReview),combinedProgressReview:structuredClone(input.combinedProgressReview),combinedProgressStore:structuredClone(input.combinedProgressStore),launchBudgetProgressStore:structuredClone(input.launchBudgetProgressStore)};
  const reserved=input.reservationReview===undefined?null:reservationInput(input);
  const reservation=reserved?await reserved.read():null;
  const reviewedAcquisitionSignatures=structuredClone(input.reviewedAcquisitionSignatures);
@@ -176,6 +177,10 @@ export async function reviewAlignedCandidateFunding(input){
  check(mixed.config.requireSignedMessages===d.requireSignedMessages,'Paired delivery signed-message mode mismatch');
  if(mixed.config.requireSignedMessages)check(reserved,'Strict delivery coverage requires independent reservation and exclusion pins');
  check(report.asOf<=input.asOf&&input.asOf-report.asOf<=300000,'Stale aligned funding observation');
+ const launchGuard=input.launchBudgetProgressStore;
+ if(launchGuard!==undefined)check(mixed.config.requireSignedMessages===true&&reserved,'Launch budget candidate guard requires strict paired reservation coverage');
+ const readLaunch=launchGuard===undefined?null:()=>readLaunchCandidateGuard({guard:launchGuard,paired:reserved.paired,expectedPair:reserved.guard.expectedPair});
+ const launchBudget=readLaunch?await readLaunch():null;
  const acquisitions=mixed.observations.filter(x=>x.kind==='treasury-buyback');
  check(Array.isArray(reviewedAcquisitionSignatures)&&reviewedAcquisitionSignatures.length===acquisitions.length&&new Set(reviewedAcquisitionSignatures).size===acquisitions.length&&acquisitions.every(o=>reviewedAcquisitionSignatures.includes(o.signature)&&o.baseAccount===source&&o.wallet===treasury),'Unreviewed treasury purchase or unpinned buyback inventory');
  // A list of known signatures is not a reviewed acquisition intent. Strict
@@ -211,6 +216,7 @@ export async function reviewAlignedCandidateFunding(input){
  // Candidate/receipt snapshots may change while the async journal reads run.
  if(reserved)check(JSON.stringify(await reserved.read())===JSON.stringify(reservation),'Reservation coverage changed during funding review');
  if(readCombined)check(JSON.stringify(await readCombined())===JSON.stringify(combined),'Combined acquisition coverage changed during funding review');
+ if(readLaunch)check(JSON.stringify(await readLaunch())===JSON.stringify(launchBudget),'Launch budget progress changed during funding review');
  const final=compareQueue(input,reviewed,true,deliveryAudit);check(JSON.stringify(result)===JSON.stringify(final),'Candidate funding review changed');
  const funding=capObservedRewardReference({...result,status:'aligned-acquisition-observations-not-authorization',watermark:report.watermark,asOf:report.asOf,observedTreasuryLamports:report.observedTreasuryLamports,observedSupplyAtomic:mixed.config.supplyAtomic,mixedChecksum:mixed.checksum,holderChecksum:holder.checksum},compareObservedRewardReference({...safety,observations:mixed.observations}));
  const capped=reservation?capReservationCoverage(funding,reservation):funding;
@@ -219,12 +225,13 @@ export async function reviewAlignedCandidateFunding(input){
  // accounting remainder to screen a second batch until an independent future
  // release/reconciliation mechanism exists. This deliberately blocks even a
  // fully observed settlement from being re-used as new planning capacity.
- return combined?{...capped,combinedAcquisitionReview:true,acquisitionReservationDigest:combined.acquisitionReservationDigest,
+ const combinedCapped=combined?{...capped,combinedAcquisitionReview:true,acquisitionReservationDigest:combined.acquisitionReservationDigest,
   combinedReservationStatus:combined.status,retainedCombinedNativeCeilingLamports:combined.combinedRetainedNativeLamports,
   retainedAcquisitionCeilingLamports:combined.retainedAcquisitionLamports,protectedAcquisitionDeliveryLamports:combined.protectedDeliveryLamports,
   observedAcquisitionSurplusRaw:combined.observedAcquisitionSurplusRaw,combinedMatchedAcquisitionReceipts:combined.matchedAcquisitionReceipts,combinedSettlementWindowCount:combined.settlementWindowCount,combinedCompletedSettlementWindowCount:combined.completedSettlementWindowCount,combinedRewardCohort:combined.rewardCohort,combinedLaunchReference:combined.launchReference,...(combined.combinedProgressDigest?{combinedProgressDigest:combined.combinedProgressDigest,combinedProgressPlanDigest:combined.combinedProgressPlanDigest,combinedProgressStoreVerified:combined.combinedProgressStoreVerified===true}:{}),
   reservationCoverageStatus:'combined-acquisition-full-ceilings-retained',remainingAccountingLamports:'0',remainingObservedAcquiredRaw:'0',observationTokenCeiling:0,
   reservationReleaseAuthorized:false,retryAuthorized:false,...safety}:capped;
+ return launchBudget?capLaunchCandidateCoverage({funding:combinedCapped,progress:launchBudget,expectedCurrentDigest:launchGuard.expectedCurrentDigest}):combinedCapped;
 }
 
 // Exact historical operator export; opt-in local receipt exclusion import.
