@@ -52,3 +52,16 @@ synthetic, not a production policy authorization path.
 
 No changes to a live policy are made. No liquidity executor exists, and
 actual activation requires operator approval and independent security review.
+
+## Private claim-time scenario comparison
+
+The paired devnet replay can compare preserved historical per-claim splits
+against a separately pinned hypothetical launch schedule, including prospective
+version boundaries and a pre-activation bucket. It excludes non-claim custody
+credits and checks exact gross/net/network-fee conservation. The scenario
+digest and expected paired mixed/holder checkpoints must be supplied separately.
+The comparison uses claim recognition time, not underlying fee accrual time;
+it neither reclassifies actual receipts nor establishes policy entitlement,
+spendable funds, recipient eligibility or public feed data. Paired archive
+tests use replay evidence; the boundary/negative tests are synthetic. Receipt
+source authentication and history completeness remain separate review gates.

@@ -295,6 +295,16 @@ export async function derivePairedSequenceObservationPin(proposal,windows,expect
 // Do not accept externally supplied journal paths or use the just-derived
 // pair pin as an expected pin. The downstream review validates its separate
 // reservation commitment and every exact observed payment against the pair.
+// Private, counterfactual fee comparison over an independently pinned
+// replay. The actual receipt and reservation journals are never reallocated.
+export async function reviewClaimAllocationPairedSequence(proposal,windows,expectedSequenceDigest,input){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest),scenario=structuredClone(input);
+ check(scenario&&Object.keys(scenario).length===3&&['proposal','expectedDigest','expectedPair'].every(k=>Object.hasOwn(scenario,k)),'Explicit pinned claim allocation scenario required');
+ const {reviewPairedClaimAllocationScenario}=await import('./claim-allocation-scenario.mjs');
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({
+  ...await reviewPairedClaimAllocationScenario({...pair,...scenario}),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length
+ }));
+}
 export async function reviewReservedPairedSequence(proposal,windows,expectedSequenceDigest,input){
  check(input&&Object.keys(input).length===2&&input.reservation&&input.expectedPair,'Explicit independent reservation and paired pins required');
  const guard=structuredClone(input),fixed=pinSequence(proposal,windows,expectedSequenceDigest);

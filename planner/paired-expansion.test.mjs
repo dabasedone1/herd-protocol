@@ -250,6 +250,18 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  chain.push(lastTranscript);
  const sequenceDigest=pairedTranscriptSequenceDigest(chain),{expectedPair}=await derivePairedSequenceObservationPin(proposal,chain,sequenceDigest);
  assert.equal(expectedPair.watermark,reward.slot);assert.equal(lastTranscript.summary.observedTotals.deliveredAtomic,'10000000');assert.equal(lastTranscript.summary.observedTotals.rewardPaidLamports,'4200000');
+ const {claimAllocationScenarioDigest}=await import('./claim-allocation-scenario.mjs');
+ const {reviewClaimAllocationPairedSequence}=await import('./validate-live-pair.mjs');
+ const boundary=Math.floor(claim.time/900000)*900000;
+ const scenario={network:'devnet',mode:'hypothetical-claim-time',campaign:s.campaign,mint,treasury,pools:[dbc.pool,damm.pool],launchAt:boundary-900000,announcements:[{announcedAt:boundary-900000,policy:{version:2,effectiveAt:boundary,airdrop:60,reward:144,liquidity:60,reserve:0}}]};
+ const scenarioInput={proposal:scenario,expectedDigest:claimAllocationScenarioDigest(scenario),expectedPair};
+ const allocation=await reviewClaimAllocationPairedSequence(proposal,chain,sequenceDigest,scenarioInput);
+ assert.equal(allocation.historicalPerClaimReference.gross,'7920000');assert.equal(allocation.historicalPerClaimReference.reward,'4200000');
+ assert.equal(allocation.hypotheticalLaunchAllocation.airdrop,'1800000');assert.equal(allocation.hypotheticalLaunchAllocation.liquidity,'1800000');assert.equal(allocation.hypotheticalLaunchAllocation.reward,'4320000');
+ assert.equal(allocation.actualObservedRewardPaidLamports,'4200000');assert.equal(allocation.spendableLamports,'0');assert.equal(allocation.transactionsSent,0);assert.equal(allocation.actualAllocationVerified,false);
+ assert.equal(allocation.versions[0].amounts.claims,0);assert.equal(allocation.versions[1].amounts.claims,1);
+ await assert.rejects(reviewClaimAllocationPairedSequence(proposal,chain,sequenceDigest,{...scenarioInput,expectedDigest:'0'.repeat(64)}),/Pinned scenario/);
+ await assert.rejects(reviewClaimAllocationPairedSequence(proposal,chain,sequenceDigest,{...scenarioInput,expectedPair:{...expectedPair,mixedChecksum:'0'.repeat(64)}}),/checkpoint mismatch/);
  const {reservedCampaignDigest}=await import('./reserved-campaign-review.mjs');
  const {reservedSettlementManifestDigest}=await import('./reserved-settlement-review.mjs');
  const {calculateReservedReviewCheckpoint,initializeReservedReviewJournal,appendReservedReviewObservations}=await import('./reserved-settlement-checkpoint.mjs');
