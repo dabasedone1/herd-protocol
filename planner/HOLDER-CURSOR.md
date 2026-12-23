@@ -59,3 +59,26 @@ quietly replacing the earlier reviewed state. This does not turn the two
 files into one atomic transaction; partial read-only observation advance
 still requires reconciliation, and a locally derived pin is not an
 independent authenticated checkpoint. No payment eligibility is granted.
+
+### Private whole-cohort reward batch comparison
+
+The separate `reviewRewardDistributionPairedSequence` replay requires an exact
+sequence digest and independently retained pair checkpoint. It examines all
+tracked owners immediately before each observed reward receipt, including
+owners not paid in that batch, and compares observed principal to a
+hypothetical largest-remainder division by observed self-funded weight.
+It preserves actual receipts, excludes sponsored/unaged amounts from weight,
+accounts separately for paid recipients outside the tracked cohort, and
+does not calculate a reference at all when any paid recipient is untracked
+or observed weight is zero. Principal and transaction fees reconcile to the
+paired ledger; no private addresses leave the aggregate review.
+
+A batch is not a round, and the observed cohort is not the full population.
+Prior liabilities, payout thresholds, original round pot/boundary, policy
+entitlement, complete account history and RPC authenticity are unverified.
+A match or difference is therefore an accounting comparison only, not a
+validity verdict, a payment instruction, or permission to release reserves.
+The archive test replays the original 4,200,000-lamport reward and identifies
+zero observed self-funded weight in its bounded cohort. This does not prove
+that the historical payment was invalid. Its surrounding index/snapshot
+adapter is synthetic; no funds are moved.

@@ -250,6 +250,12 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  chain.push(lastTranscript);
  const sequenceDigest=pairedTranscriptSequenceDigest(chain),{expectedPair}=await derivePairedSequenceObservationPin(proposal,chain,sequenceDigest);
  assert.equal(expectedPair.watermark,reward.slot);assert.equal(lastTranscript.summary.observedTotals.deliveredAtomic,'10000000');assert.equal(lastTranscript.summary.observedTotals.rewardPaidLamports,'4200000');
+ const {reviewRewardDistributionPairedSequence}=await import('./validate-live-pair.mjs');
+ const distribution=await reviewRewardDistributionPairedSequence(proposal,chain,sequenceDigest,expectedPair);
+ assert.equal(distribution.observedBatches,1);assert.equal(distribution.observedPaidLamports,'4200000');assert.equal(distribution.observedFeeLamports,'6400');
+ assert.equal(distribution.zeroObservedWeightPaidLamports,'4200000');assert.equal(distribution.untrackedPaidLamports,'0');assert.equal(distribution.comparisonBatches,0);
+ assert.equal(distribution.zeroWeightBatches,1);assert.equal(distribution.holderEntitlementVerified,false);assert.equal(distribution.spendableLamports,'0');assert.equal(distribution.transactionsSent,0);
+ await assert.rejects(reviewRewardDistributionPairedSequence(proposal,chain,sequenceDigest,{...expectedPair,holderChecksum:'0'.repeat(64)}),/checkpoint mismatch/);
  const {claimAllocationScenarioDigest}=await import('./claim-allocation-scenario.mjs');
  const {reviewClaimAllocationPairedSequence}=await import('./validate-live-pair.mjs');
  const boundary=Math.floor(claim.time/900000)*900000;

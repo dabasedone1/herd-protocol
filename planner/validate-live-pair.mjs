@@ -292,9 +292,15 @@ export async function derivePairedSequenceObservationPin(proposal,windows,expect
   return {sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,expectedPair:{mixedChecksum:mixed.checksum,holderChecksum:holder.checksum,watermark:report.watermark,asOf:report.asOf},...indexSafety};
  });
 }
-// Do not accept externally supplied journal paths or use the just-derived
-// pair pin as an expected pin. The downstream review validates its separate
-// reservation commitment and every exact observed payment against the pair.
+// Compare actual batch principal against a bounded receipt-time cohort without
+// allocating new obligations or changing the paired records.
+export async function reviewRewardDistributionPairedSequence(proposal,windows,expectedSequenceDigest,expectedPair){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest),pin=structuredClone(expectedPair);
+ const {reviewPairedRewardDistribution}=await import('./reward-distribution-review.mjs');
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({
+  ...await reviewPairedRewardDistribution({paired:pair,expectedPair:pin}),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length
+ }));
+}
 // Private, counterfactual fee comparison over an independently pinned
 // replay. The actual receipt and reservation journals are never reallocated.
 export async function reviewClaimAllocationPairedSequence(proposal,windows,expectedSequenceDigest,input){
@@ -305,6 +311,9 @@ export async function reviewClaimAllocationPairedSequence(proposal,windows,expec
   ...await reviewPairedClaimAllocationScenario({...pair,...scenario}),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length
  }));
 }
+// Do not accept externally supplied journal paths or use the just-derived
+// pair pin as an expected pin. The downstream review validates its separate
+// reservation commitment and every exact observed payment against the pair.
 export async function reviewReservedPairedSequence(proposal,windows,expectedSequenceDigest,input){
  check(input&&Object.keys(input).length===2&&input.reservation&&input.expectedPair,'Explicit independent reservation and paired pins required');
  const guard=structuredClone(input),fixed=pinSequence(proposal,windows,expectedSequenceDigest);
