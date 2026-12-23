@@ -3,6 +3,7 @@
 // revenue for an earlier acquisition. No signer, quote, retry or payment API.
 import {reviewPairedBuybackReservation} from './buyback-reservation-review.mjs';
 import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
+import {reservedCampaignDigest} from './reserved-campaign-review.mjs';
 import {readAlignedObservationEvidence} from './aligned-observation-review.mjs';
 import {baselineFeePolicy,splitPolicyFee} from './fee-policy.mjs';
 const check=(ok,msg)=>{if(!ok)throw Error(msg)};
@@ -10,15 +11,30 @@ const amount=s=>{check(typeof s==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(s)&&Bi
 const max0=n=>n>0n?n:0n;
 
 // Only called with the two reservation reviewers and a pinned mixed journal.
-// One acquisition and one settlement round; further rounds need their own
-// independently reconciled opening and protection against reuse of claims.
+// One isolated acquisition and a bounded sequence of settlement packet windows.
+// Every ceiling across the sequence is charged to the same prior claim pool;
+// no fresh funding, release, duplicate reward or second acquisition is implied.
 export async function reviewCombinedHistoricalReservation({paired,expectedPair,acquisition,reservation}){
  const input=structuredClone({paired,expectedPair,acquisition,reservation});
  const p=input.expectedPair,m=input.acquisition.manifest,d=input.reservation.descriptor;
- check(d.rounds.length===1&&d.priorReceiptSignatures.length===0&&d.priorDeliveredWallets.length===0&&d.openingAt<=m.notBefore,'Single isolated acquisition and settlement round required');
+ check(Array.isArray(d.rounds)&&d.rounds.length>0&&d.rounds.length<=128&&d.priorReceiptSignatures.length===0&&d.priorDeliveredWallets.length===0&&d.openingAt<=m.notBefore,'Isolated acquisition and bounded settlement windows required');
+ check(reservedCampaignDigest(d)===input.reservation.expectedDigest,'Independent campaign descriptor pin mismatch');
+ // These are packet windows for ONE funded cohort, not new recurring reward
+ // entitlements. The campaign validator already checks full separate budgets,
+ // per-window 5000 bound, delivery history, exact receipts and window ordering.
+ // Additionally reject cross-window reward repetitions or unsigned message
+ // reuse even under a different expected signature and a freshly pinned plan.
+ const messages=new Set([m.expectedMessageDigest]),rewardWallets=new Set();
+ for(const {manifest} of d.rounds)for(const r of manifest.reservations){
+  check(r.expectation.notBefore>=m.expiresAt,'Settlement reservation starts before isolated acquisition window closes');
+  check(!messages.has(r.expectedMessageDigest),'Repeated unsigned message across acquisition settlement windows');messages.add(r.expectedMessageDigest);
+  if(r.expectation.kind==='reward')for(const payment of r.expectation.payments){
+   check(!rewardWallets.has(payment.wallet),'Repeated reward recipient across one funded settlement cohort');rewardWallets.add(payment.wallet);
+  }
+ }
  const a=await reviewPairedBuybackReservation({...input.acquisition,paired:input.paired,expectedPair:p});
  const s=await reviewReservedPairedObservations({reservation:input.reservation,paired:input.paired,expectedPair:p});
- check(s.pairedUnsignedEnvelopeReview&&s.reservedDeliveryRecipients>0&&s.reservedDeliveryRecipients<=5000,'Full unsigned delivery reservations required');
+ check(s.pairedUnsignedEnvelopeReview&&s.reservedDeliveryRecipients>0&&s.reservedDeliveryRecipients<=5000,'Full unsigned delivery reservations within the 5000-recipient cohort cap required');
  const {reserved:r}=s,inventory=amount(r.inventoryRaw),delivery=amount(r.airdropDeliveryLamports),reward=amount(r.rewardPrincipalLamports),rewardFee=amount(r.rewardFeeLamports);
  const acquisitionHeld=amount(a.retainedFullCeilingLamports),protectedDelivery=amount(a.protectedDeliveryReserveLamports);
  check(inventory===10000000n*BigInt(s.reservedDeliveryRecipients)&&delivery<=protectedDelivery,'Inventory shape or protected delivery reserve shortfall');
@@ -33,7 +49,7 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
  const prior=rows.filter(o=>o.time<m.notBefore);
  const payment=o=>o.kind==='expected-delivery'||o.kind==='expected-reward';
  check(!(buy?rows.slice(0,position):rows).some(payment),'Settlement precedes acquisition or acquisition unresolved');
- check(!rows.some(o=>payment(o)&&o.time<d.openingAt),'Prior settlement not covered by isolated round');
+ check(!rows.some(o=>payment(o)&&o.time<d.openingAt),'Prior settlement not covered by isolated acquisition campaign');
  let gross=0n,air=0n,rewards=0n,reserve=0n,claimFees=0n,claimCount=0;
  for(const o of prior)if(o.kind==='self-paid-claim'){
   const n=amount(o.observedFeeLamports),fee=amount(o.transactionFeeLamports);
@@ -49,7 +65,7 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
  const before=buy?amount(buy.balanceEvidence.before.inventoryRaw):null,credit=amount(a.observedTokenCredit),delivered=amount(s.observed.inventoryRaw);
  if(buy){
   check(amount(buy.balanceEvidence.before.treasuryLamports)>=totalHold,'Observed prior native custody below combined full ceilings');
-  check(before+credit>=inventory&&credit>=delivered,'Acquisition credit or observed inventory insufficient for reserved delivery');
+  check(credit>=inventory&&credit>=delivered,'Observed acquisition credit insufficient for full reserved delivery inventory');
  }
  const shortfall=before===null?null:max0(inventory-before);
  await read();
@@ -57,6 +73,6 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
   priorClaimCount:claimCount,priorObservedClaimLamports:String(gross),priorClaimNetworkFeesLamports:String(claimFees),historicalGrowthReferenceLamports:String(priorGrowth),historicalRewardReferenceLamports:String(rewards),historicalReserveReferenceLamports:String(reserve),
   retainedAcquisitionLamports:String(acquisitionHeld),protectedDeliveryLamports:String(protectedDelivery),reservedDeliveryLamports:String(delivery),retainedRewardPrincipalLamports:String(reward),retainedRewardFeeLamports:String(rewardFee),combinedRetainedNativeLamports:String(totalHold),
   reservedInventoryRaw:String(inventory),observedAcquisitionCreditRaw:String(credit),observedDeliveredRaw:String(delivered),observedAcquisitionSurplusRaw:String(max0(credit-delivered)),observedPreAcquisitionInventoryRaw:before===null?null:String(before),observedInventoryShortfallRaw:shortfall===null?null:String(shortfall),inventoryAlreadyCovered:shortfall===null?null:shortfall===0n,
-  matchedAcquisitionReceipts:a.matchedReceiptCount,matchedSettlementReceipts:s.pairedMatchedPaymentReceipts,unresolvedSettlementReservations:s.unresolvedReservationCount,
+  matchedAcquisitionReceipts:a.matchedReceiptCount,matchedSettlementReceipts:s.pairedMatchedPaymentReceipts,settlementWindowCount:s.roundCount,completedSettlementWindowCount:s.completedRoundCount,uniqueReservedRewardRecipients:rewardWallets.size,reservedDeliveryRecipients:s.reservedDeliveryRecipients,unresolvedSettlementReservations:s.unresolvedReservationCount,
   fundingProvenanceVerified:false,inventoryFirstPurchaseVerified:false,holderEntitlementVerified:false,feeQuoteVerified:false,blockhashFreshnessVerified:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,publicFeedEligible:false,reservationReleaseAuthorized:false,retryAuthorized:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
 }

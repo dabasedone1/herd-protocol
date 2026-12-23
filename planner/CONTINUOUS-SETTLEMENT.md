@@ -61,12 +61,12 @@ mainnet authorization or transaction construction is implied.
 ### Combined historical acquisition and settlement ceiling review
 
 `reviewCombinedHistoricalReservation` joins the strict isolated DBC
-acquisition envelope and one settlement round against the same independently
+acquisition envelope and a bounded sequence of settlement packet windows against the same independently
 retained mixed/holder checkpoint. It compares the full original acquisition
 ceiling plus protected delivery reserve (counted once), reward principal and
 reward fee reserve with **prior** observed historical claim allocations.
 Claim fees reduce the historical growth reference; later claims and external
-credits cannot supply prior funding. The isolated round rejects earlier
+credits cannot supply prior funding. The isolated campaign rejects earlier
 settlements, unmatched acquisition followed by payment, insufficient inventory,
 delivery outside the protected ceiling, and mismatched checkpoints. Actual
 pre-acquisition inventory and post-delivery acquisition surplus are reported
@@ -100,3 +100,27 @@ The same archived claim and buyback are also replayed across an interrupted
 acquisition journal with both payment envelopes pending, then resumed from
 its retained checkpoint. Both unresolved stages preserve the original native
 ceiling, reject stale pair pins and leave retries disabled.
+
+
+### One acquisition, multiple settlement packet windows
+
+The combined historical review now admits multiple ordered, independently
+pinned packet windows (up to the existing 128-window campaign limit).
+All windows consume the **same prior claim allocation**, the same acquisition
+credit and the full original native ceilings. A settlement window cannot
+start before the isolated acquisition window closes. No second buy or claim
+allocation is introduced by splitting packets. The single funded cohort retains its aggregate 5,000-delivery-recipient limit
+across all packet windows, in addition to existing per-window bounds. Global unsigned message reuse and repeated
+reward recipients across one funded cohort are rejected, including attempts
+with a different expected signature or a new message digest. Separate
+recurring reward cohorts and multiple acquisitions still require independent
+funding/settlement admission; this does not implement them.
+
+The private archive test separates the actual historical delivery and reward
+into two windows, replays a delivery-complete/reward-pending interruption,
+then checks the completed review and downstream staged candidate accounting.
+Synthetic overlapping and duplicate packet reservations are rejected. No
+opening token inventory is counted as acquired credit; the entire delivery
+inventory ceiling must be covered by the observed acquisition credit. This
+is a deliberately conservative source-specific historical comparison, not
+a live inventory-first quote or authority to spend previously held assets.

@@ -358,6 +358,55 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(settling.status,'unresolved-settlement-full-ceilings-retained');assert.equal(settling.matchedAcquisitionReceipts,1);assert.equal(settling.unresolvedSettlementReservations,2);assert.equal(settling.combinedRetainedNativeLamports,waiting.combinedRetainedNativeLamports);assert.equal(settling.reservationReleaseAuthorized,false);
  await assert.rejects(reviewCombinedHistoricalReservation(pendingInput),/checkpoint mismatch/);
  assert.deepEqual(await reviewCombinedHistoricalReservation(resumedInput),settling);
+ // Split the same real settlement into two isolated packet windows, without
+ // charging a new acquisition or creating a second payout obligation.
+ const dropManifest={...manifest,windowId:'archive-delivery-window',reservations:[manifest.reservations[0]]};
+ const rewardManifest={...manifest,windowId:'archive-reward-window',opening:{...budget,airdropDeliveryLamports:'0',inventoryRaw:'0'},priorReceiptSignatures:[drop.signature],priorDeliveredWallets:[recipient],reservations:[manifest.reservations[1]]};
+ function splitJournal(m,initialAt,obs){
+  const dir=mkdtempSync(join(root,'archive-split-')),digest=reservedSettlementManifestDigest(m);
+  const initial=calculateReservedReviewCheckpoint({manifest:m,expectedDigest:digest,observations:[],observedAt:initialAt,previousCheckpoint:null});
+  initializeReservedReviewJournal(dir,{manifest:m,expectedDigest:digest,observedAt:initialAt,expectedOpeningCheckpoint:initial});
+  let current=initial;
+  if(obs){current=calculateReservedReviewCheckpoint({manifest:m,expectedDigest:digest,observations:[obs],observedAt:obs.tx.blockTime*1000,previousCheckpoint:initial});
+   appendReservedReviewObservations(dir,{manifest:m,expectedDigest:digest,expectedCurrentCheckpoint:initial,expectedNextCheckpoint:current,observedAt:obs.tx.blockTime*1000,addedObservations:[obs]});}
+  return {dir,digest,initial,current,manifest:m};
+ }
+ const splitDrop=splitJournal(dropManifest,drop.time,observations[0]),splitReward=splitJournal(rewardManifest,delivery.expiresAt);
+ const splitReservation=()=>{const descriptor={...pendingDescriptor,rounds:[splitDrop,splitReward].map(j=>({manifest:j.manifest,checkpoint:j.current}))};
+  return {descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[splitDrop.dir,splitReward.dir],unsignedMessagesByRound:[[unsignedMessages[0]],[unsignedMessages[1]]]};};
+ const during=await refreshAlignedObservations({...interruptedPair,expectedPriorPair:{mixedChecksum:resumedPin.mixedChecksum,holderChecksum:resumedPin.holderChecksum},expectedSettlements:[delivery],expandedAccounts:expansion,call:rpc(conversion).call});
+ const duringM=await readMixedCursorEvidence(interruptedPair.mixedDir,s),duringH=await readHolderCursorEvidence(interruptedPair.holderDir,s);
+ const duringPin={mixedChecksum:duringM.checksum,holderChecksum:duringH.checksum,watermark:during.watermark,asOf:during.asOf};
+ const splitInput={...combinedInput,paired:interruptedPair,expectedPair:duringPin,reservation:splitReservation()};
+ const splitPending=await reviewCombinedHistoricalReservation(splitInput);
+ assert.equal(splitPending.status,'unresolved-settlement-full-ceilings-retained');assert.equal(splitPending.settlementWindowCount,2);assert.equal(splitPending.completedSettlementWindowCount,1);assert.equal(splitPending.matchedAcquisitionReceipts,1);assert.equal(splitPending.matchedSettlementReceipts,1);assert.equal(splitPending.unresolvedSettlementReservations,1);assert.equal(splitPending.combinedRetainedNativeLamports,'5828150');assert.equal(splitPending.reservationReleaseAuthorized,false);
+ assert.deepEqual(await reviewCombinedHistoricalReservation(splitInput),splitPending);
+ splitReward.current=calculateReservedReviewCheckpoint({manifest:rewardManifest,expectedDigest:splitReward.digest,observations:[observations[1]],observedAt:reward.time,previousCheckpoint:splitReward.initial});
+ appendReservedReviewObservations(splitReward.dir,{manifest:rewardManifest,expectedDigest:splitReward.digest,expectedCurrentCheckpoint:splitReward.initial,expectedNextCheckpoint:splitReward.current,observedAt:reward.time,addedObservations:[observations[1]]});
+ const finished=await reviewCombinedHistoricalReservation({...combinedInput,reservation:splitReservation()});
+ assert.equal(finished.settlementWindowCount,2);assert.equal(finished.completedSettlementWindowCount,2);assert.equal(finished.uniqueReservedRewardRecipients,1);assert.equal(finished.matchedAcquisitionReceipts,1);assert.equal(finished.matchedSettlementReceipts,2);assert.equal(finished.combinedRetainedNativeLamports,combined.combinedRetainedNativeLamports);
+ await assert.rejects(reviewCombinedHistoricalReservation(splitInput),/checkpoint mismatch or rollback/);
+ // A fresh descriptor/checkpoint cannot make a second payment obligation
+ // out of the same reward wallet, nor move a settlement into the buy window.
+ const doubled={...budget,rewardPrincipalLamports:'8400000',rewardFeeLamports:'12800'};
+ const dupDrop=splitJournal({...dropManifest,opening:doubled},drop.time,observations[0]);
+ const dupReward=splitJournal({...rewardManifest,opening:{...doubled,airdropDeliveryLamports:'0',inventoryRaw:'0'}},delivery.expiresAt,observations[1]);
+ const duplicateEnvelope=structuredClone(unsignedMessages[1]);
+ duplicateEnvelope.reservationId='duplicate-reward';
+ const duplicatePacket={...manifest.reservations[1],id:duplicateEnvelope.reservationId,expectation:{...payment,signature:'1'.repeat(63)+'2',notBefore:payment.expiresAt,expiresAt:payment.expiresAt+1000}};
+ const dupManifest={...rewardManifest,windowId:'archive-duplicate-reward',opening:{...budget,airdropDeliveryLamports:'0',inventoryRaw:'0'},priorReceiptSignatures:[drop.signature,reward.signature],reservations:[duplicatePacket]};
+ const duplicateInput=(j)=>{const rounds=[dupDrop,dupReward,j],descriptor={...pendingDescriptor,opening:doubled,rounds:rounds.map(r=>({manifest:r.manifest,checkpoint:r.current}))};
+  return {...combinedInput,reservation:{descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:rounds.map(r=>r.dir),unsignedMessagesByRound:[[unsignedMessages[0]],[unsignedMessages[1]],[duplicateEnvelope]]}};};
+ await assert.rejects(reviewCombinedHistoricalReservation(duplicateInput(splitJournal(dupManifest,payment.expiresAt))),/Repeated unsigned message/);
+ duplicateEnvelope.envelope.transaction.message.recentBlockhash='1'.repeat(32);
+ duplicatePacket.expectedMessageDigest=measureParsedUnsignedMessage(duplicateEnvelope.envelope).messageDigest;
+ await assert.rejects(reviewCombinedHistoricalReservation(duplicateInput(splitJournal(dupManifest,payment.expiresAt))),/Repeated reward recipient/);
+ const overlapped={...manifest,reservations:[{...manifest.reservations[0],expectation:{...delivery,notBefore:buyManifest.notBefore}},manifest.reservations[1]]};
+ const overlap=splitJournal(overlapped,claimOnly.asOf);
+ const overlapDescriptor={...descriptor,rounds:[{manifest:overlapped,checkpoint:overlap.current}]};
+ await assert.rejects(reviewCombinedHistoricalReservation({...combinedInput,reservation:{descriptor:overlapDescriptor,expectedDigest:reservedCampaignDigest(overlapDescriptor),roundDirectories:[overlap.dir],unsignedMessagesByRound:[unsignedMessages]}}),/starts before isolated acquisition/);
+
+
 
  assert.equal(combined.priorObservedClaimLamports,'7920000');
  assert.equal(combined.combinedRetainedNativeLamports,'5828150');
@@ -468,6 +517,9 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(strictFunding.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(strictFunding.observedAcquisitionSurplusRaw,'87112777472');assert.equal(strictFunding.observationTokenCeiling,0);
  assert.equal(strictFunding.reservationCoverageStatus,'combined-acquisition-full-ceilings-retained');assert.equal(strictFunding.remainingAccountingLamports,'0');assert.equal(strictFunding.remainingObservedAcquiredRaw,'0');
  assert.deepEqual(await reviewStagedReservedAlignedFunding(strictInput,transfer),strictFunding);
+ const splitFunding=await reviewStagedReservedAlignedFunding({...strictInput,reservationReview:{...strictInput.reservationReview,reservation:splitReservation()}},transfer);
+ assert.equal(splitFunding.combinedSettlementWindowCount,2);assert.equal(splitFunding.combinedCompletedSettlementWindowCount,2);assert.equal(splitFunding.observationTokenCeiling,0);assert.equal(splitFunding.retainedCombinedNativeCeilingLamports,strictFunding.retainedCombinedNativeCeilingLamports);
+
  assert(!JSON.stringify(strictFunding).includes(recipient));assert(!JSON.stringify(strictFunding).includes(inventoryPath));
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:undefined},transfer),/Strict funding requires independent acquisition/);
  const badGuard={...strictInput.acquisitionReview,expectedDigest:'0'.repeat(64)};
