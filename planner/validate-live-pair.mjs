@@ -292,6 +292,15 @@ export async function derivePairedSequenceObservationPin(proposal,windows,expect
   return {sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,expectedPair:{mixedChecksum:mixed.checksum,holderChecksum:holder.checksum,watermark:report.watermark,asOf:report.asOf},...indexSafety};
  });
 }
+// Read-only acquisition envelope and receipt join at the exact paired pin.
+export async function reviewBuybackReservationPairedSequence(proposal,windows,expectedSequenceDigest,input){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest),guard=structuredClone(input);
+ check(guard&&Object.keys(guard).length===4&&['manifest','expectedDigest','envelope','expectedPair'].every(k=>Object.hasOwn(guard,k)),'Explicit paired acquisition reservation required');
+ const {reviewPairedBuybackReservation}=await import('./buyback-reservation-review.mjs');
+ return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({
+  ...await reviewPairedBuybackReservation({...guard,paired:pair}),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length
+ }));
+}
 // Compare actual batch principal against a bounded receipt-time cohort without
 // allocating new obligations or changing the paired records.
 export async function reviewRewardDistributionPairedSequence(proposal,windows,expectedSequenceDigest,expectedPair){

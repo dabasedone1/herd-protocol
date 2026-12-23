@@ -250,6 +250,40 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  chain.push(lastTranscript);
  const sequenceDigest=pairedTranscriptSequenceDigest(chain),{expectedPair}=await derivePairedSequenceObservationPin(proposal,chain,sequenceDigest);
  assert.equal(expectedPair.watermark,reward.slot);assert.equal(lastTranscript.summary.observedTotals.deliveredAtomic,'10000000');assert.equal(lastTranscript.summary.observedTotals.rewardPaidLamports,'4200000');
+ const {reviewBuybackReservationPairedSequence}=await import('./validate-live-pair.mjs');
+ const {buybackReservationDigest,compareBuybackReservation,reviewPairedBuybackReservation,reviewBuybackUnsignedEnvelope}=await import('./buyback-reservation-review.mjs');
+ const buyWire=verifyParsedSignedMessage(buyback.tx),buyEnvelope={version:buyback.tx.version,transaction:{signatures:['1'.repeat(64)],message:structuredClone(buyback.tx.transaction.message)}};
+ const buyManifest={network:'devnet',mode:'read-only',campaign:s.campaign,mint,treasury,pool:dbc.pool,source,openingSlot:proposal.mixed.opening.slot,notBefore:buyback.time,expiresAt:buyback.time+1000,exactInputLamports:'100000',minimumOutputAtomic:'86251549697',maxFeeLamports:'6400',maxWrappedRentLamports:'754475',deliveryReserveLamports:'760875',reviewedNativeCeilingLamports:'1621750',maxPacketBytes:buyWire.packetBytes,expectedMessageDigest:buyWire.messageDigest};
+ const buyGuard={manifest:buyManifest,expectedDigest:buybackReservationDigest(buyManifest),envelope:buyEnvelope,expectedPair};
+ const strictBuyMixed=await readMixedCursorEvidence(pair.mixedDir,s),strictBuyHolder=await readHolderCursorEvidence(pair.holderDir,s);
+ const buyPair={...expectedPair,mixedChecksum:strictBuyMixed.checksum,holderChecksum:strictBuyHolder.checksum};
+ const buyReview=await reviewPairedBuybackReservation({...buyGuard,paired:pair,expectedPair:buyPair});
+ await assert.rejects(reviewBuybackReservationPairedSequence(proposal,chain,sequenceDigest,buyGuard),/Strict paired acquisition scope mismatch/);
+ assert.equal(buyReview.matchedReceiptCount,1);assert.equal(buyReview.observedNetDebitLamports,'106400');assert.equal(buyReview.observedTokenCredit,'87122777472');
+ assert.equal(buyReview.retainedFullCeilingLamports,'860875');assert.equal(buyReview.protectedDeliveryReserveLamports,'760875');assert.equal(buyReview.spendableLamports,'0');assert.equal(buyReview.transactionsSent,0);
+ // Re-pin changed fields to test independent shape and funding checks.
+ assert.throws(()=>buybackReservationDigest({...buyManifest,reviewedNativeCeilingLamports:'1621749'}),/protected delivery reserve/);
+ for(const edit of [
+  m=>{m.minimumOutputAtomic='86251549698'},m=>{m.exactInputLamports='99999'},m=>{m.maxPacketBytes--}
+ ]){
+  const manifest=structuredClone(buyManifest);edit(manifest);
+  assert.throws(()=>reviewBuybackUnsignedEnvelope({manifest,expectedDigest:buybackReservationDigest(manifest),envelope:buyEnvelope}));
+ }
+ const {measureParsedUnsignedMessage}=await import('./signed-message-audit.mjs');
+ const wrong=structuredClone(buyEnvelope);wrong.transaction.message.instructions.at(-1).parsed.info.destination=dbc.baseReceiver;
+ const wrongManifest={...buyManifest,expectedMessageDigest:measureParsedUnsignedMessage(wrong).messageDigest};
+ assert.throws(()=>reviewBuybackUnsignedEnvelope({manifest:wrongManifest,expectedDigest:buybackReservationDigest(wrongManifest),envelope:wrong}),/Unexpected acquisition instruction/);
+ const buyRows=strictBuyMixed.observations,observedBuy=buyRows.find(x=>x.kind==='treasury-buyback');
+ for(const edit of [
+  o=>o.tokenCredit='1',o=>o.transactionFeeLamports='6401',o=>o.wrappedAccountFundingLamports='754476',o=>o.signedMessageDigest='0'.repeat(64),o=>o.time=buyManifest.expiresAt
+ ]){
+  const observations=structuredClone(buyRows);edit(observations.find(x=>x.signature===observedBuy.signature));
+  assert.throws(()=>compareBuybackReservation({...buyGuard,observations,watermark:expectedPair.watermark,asOf:expectedPair.asOf}));
+ }
+ assert.throws(()=>compareBuybackReservation({...buyGuard,observations:[...buyRows,observedBuy],watermark:expectedPair.watermark,asOf:expectedPair.asOf}),/Duplicate/);
+ const noReceipt=compareBuybackReservation({...buyGuard,observations:[],watermark:expectedPair.watermark,asOf:expectedPair.asOf});
+ assert.equal(noReceipt.status,'unresolved-acquisition-reservation-retained');assert.equal(noReceipt.retainedFullCeilingLamports,'860875');assert.equal(noReceipt.retryAuthorized,false);
+ await assert.rejects(reviewBuybackReservationPairedSequence(proposal,chain,sequenceDigest,{...buyGuard,expectedPair:{...expectedPair,mixedChecksum:'0'.repeat(64)}}),/checkpoint mismatch/);
  const {reviewRewardDistributionPairedSequence}=await import('./validate-live-pair.mjs');
  const distribution=await reviewRewardDistributionPairedSequence(proposal,chain,sequenceDigest,expectedPair);
  assert.equal(distribution.observedBatches,1);assert.equal(distribution.observedPaidLamports,'4200000');assert.equal(distribution.observedFeeLamports,'6400');

@@ -35,3 +35,25 @@ checkpoints and RPC receipts remain caller-supplied evidence; complete archive
 coverage, independently authenticated account state, holder eligibility and
 funding provenance are not established. No signing or broadcast path is
 present; all returned spendable amounts and transactions sent remain zero.
+
+### Isolated acquisition reservation (existing classic-token DBC inventory)
+
+The private `reviewPairedBuybackReservation` requires separately retained
+manifest and paired journal pins and the exact zero-signature message
+envelope. It verifies packet size, sole treasury signer, canonical wrapped
+and receiving ATAs, scoped DBC exact-in/minimum-output bytes, native wrapping,
+compute fee ceiling and returning wrapped rent to treasury. Only the
+historically observed **existing receiving ATA**, no combined packet and
+no sponsorship, is supported. The manifest sets an independent illustrative
+native ceiling protecting the entire delivery reserve plus temporary
+wrapped rent, swap input and fee. This is not a live quote or funding proof.
+
+A matched observed buyback must have the same exact signed message digest,
+paired holder receipt, token credit, slot/time, rent and net treasury debit.
+An absent, duplicate, substituted, expired or out-of-bounds observation never
+releases the reservation or authorizes retry. The aggregate retains the full
+ceiling even on receipt match. The strict paired-sequence wrapper rejects
+legacy transcript mode; the historical integration uses actual existing
+signed receipt bytes with synthetic opening and RPC index/snapshot evidence.
+No execution metadata authentication, blockhash freshness, full history,
+mainnet authorization or transaction construction is implied.
