@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {compareObservedRewardBatch} from './reward-distribution-review.mjs';
+import {compareObservedRewardBatch,compareReservedRewardCohort} from './reward-distribution-review.mjs';
 const A='A'.repeat(32),B='B'.repeat(32),C='C'.repeat(32),D='D'.repeat(32);
 const state=(wallet,own,weight,sponsored=0n,unaged=0n)=>({wallet,observedHolderAtPayment:{observedBalanceAtomic:String(own+sponsored+unaged),observedSelfFundedAtomic:String(own),observedSponsoredAtomic:String(sponsored),unagedAtomic:String(unaged),observedSelfFundedWeightTimes100:String(weight),holdingAgeVerified:false,eligibleWeight:'0'}});
 const row=(wallet,lamports)=>({wallet,lamports:String(lamports)});
@@ -38,4 +38,37 @@ test('invalid payment principal, duplicate recipient, missing cohort or inconsis
   f=>f.receiptState.wallets[0].observedHolderAtPayment.observedSelfFundedWeightTimes100='4001',
   f=>f.receiptState.wallets[0].observedHolderAtPayment.eligibleWeight='1'
  ]){const f=structuredClone(valid);edit(f);assert.throws(()=>compareObservedRewardBatch(f))}
+});
+
+const expected=(signature,payments,notBefore=900000)=>({kind:'reward',signature,payments,notBefore,expiresAt:notBefore+900000,maxFeeLamports:'6000'});
+const firstId='S'.repeat(64),secondId='T'.repeat(64);
+const splitInput=()=>{
+ const first=expected(firstId,[row(A,3)]),second=expected(secondId,[row(B,2)],1800000);
+ return {expectations:[first,second],payments:[payment(first.payments),{...payment(second.payments),signature:secondId,slot:6,time:1800000}],cohort:[A,B],firstReceiptState:{signature:firstId,wallets:[state(A,10n,1000n),state(B,10n,1000n)]}};
+};
+test('one frozen reference for split reward envelope principal; partial receipt does not change the reference or release ceilings',()=>{
+ const input=splitInput(),full=compareReservedRewardCohort(input);
+ assert.equal(full.reservedPrincipalLamports,'5');assert.equal(full.observedPaidLamports,'5');assert.equal(full.retainedFeeCeilingLamports,'12000');assert.equal(full.observedFeesLamports,'10000');
+ assert.equal(full.comparison.reference.matchesReference,true);assert.equal(full.comparison.reference.referencePrincipalLamports,'5');
+ // Per-receipt comparison would report two different incomplete allocations.
+ for(const p of input.payments)assert.equal(compareObservedRewardBatch({payment:p,cohort:input.cohort,receiptState:{...input.firstReceiptState,signature:p.signature}}).reference.matchesReference,false);
+ const partial=compareReservedRewardCohort({...input,payments:input.payments.slice(0,1)});
+ assert.equal(partial.pendingPackets,1);assert.equal(partial.unmatchedRecipients,1);assert.equal(partial.unmatchedReservedPrincipalLamports,'2');assert.deepEqual(partial.comparison,full.comparison);assert.equal(partial.retainedFeeCeilingLamports,'12000');
+ const pending=compareReservedRewardCohort({...input,payments:[],firstReceiptState:null});
+ assert.equal(pending.pendingPackets,2);assert.equal(pending.unmatchedReservedPrincipalLamports,'5');assert.equal(pending.comparison,null);assert.equal(pending.referenceStatus,'no-observed-reward-reference-position');
+ for(const r of [full,partial,pending]){assert.equal(r.entitlementVerified,false);assert.equal(r.reservationReleaseAuthorized,false);assert.equal(r.transactionsSent,0)}
+});
+test('untracked planned recipient blocks reference even before that packet settles; duplicate and altered receipts reject',()=>{
+ const input=splitInput();input.expectations[1].payments[0].wallet=D;input.payments=input.payments.slice(0,1);
+ const r=compareReservedRewardCohort(input);assert.equal(r.referenceStatus,'untracked-payment-recipient');assert.equal(r.comparison.untrackedReservedPrincipalLamports,'2');assert.equal(r.comparison.reference,null);
+ for(const edit of [
+  x=>x.expectations[1].payments[0].wallet=A,
+  x=>x.payments[1].signature=firstId,
+  x=>x.payments[1].payments[0].lamports='3',
+  x=>x.payments[1].paidLamports='3',
+  x=>x.payments[1].transactionFeeLamports='6001',
+  x=>x.payments.reverse(),
+  x=>x.firstReceiptState.signature=secondId,
+  x=>x.payments[1].time=900000
+ ]){const x=splitInput();edit(x);assert.throws(()=>compareReservedRewardCohort(x))}
 });

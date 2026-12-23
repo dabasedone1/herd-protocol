@@ -5,6 +5,7 @@ import {reviewPairedBuybackReservation} from './buyback-reservation-review.mjs';
 import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
 import {reservedCampaignDigest} from './reserved-campaign-review.mjs';
 import {readAlignedObservationEvidence} from './aligned-observation-review.mjs';
+import {reviewCombinedRewardCohort} from './reward-distribution-review.mjs';
 import {baselineFeePolicy,splitPolicyFee} from './fee-policy.mjs';
 const check=(ok,msg)=>{if(!ok)throw Error(msg)};
 const amount=s=>{check(typeof s==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(s)&&BigInt(s)<2n**64n,'Invalid combined amount');return BigInt(s)};
@@ -43,7 +44,7 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
   check(out.mixed.checksum===p.mixedChecksum&&out.holder.checksum===p.holderChecksum&&out.report.watermark===p.watermark&&out.report.asOf===p.asOf,'Combined reservation checkpoint changed');
   return out;
  };
- const {mixed}=await read(),rows=mixed.observations,buy=rows.find(o=>o.kind==='treasury-buyback'),position=buy?rows.indexOf(buy):-1;
+ const {mixed,holder}=await read(),rows=mixed.observations,buy=rows.find(o=>o.kind==='treasury-buyback'),position=buy?rows.indexOf(buy):-1;
  // Require funding before the reservation starts, not merely before the
  // eventual buy. Same-time claims cannot prove prior reservation funding.
  const prior=rows.filter(o=>o.time<m.notBefore);
@@ -68,11 +69,13 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
   check(credit>=inventory&&credit>=delivered,'Observed acquisition credit insufficient for full reserved delivery inventory');
  }
  const shortfall=before===null?null:max0(inventory-before);
+ const rewardCohort=reviewCombinedRewardCohort({descriptor:d,mixed,holder});
+ check(rewardCohort.reservedPrincipalLamports===r.rewardPrincipalLamports&&rewardCohort.retainedFeeCeilingLamports===r.rewardFeeLamports&&rewardCohort.observedPaidLamports===s.observed.rewardPrincipalLamports&&rewardCohort.observedFeesLamports===s.observed.rewardFeeLamports,'Reward cohort and reservation totals mismatch');
  await read();
  return {network:'devnet',mode:'read-only',status:!buy?'unresolved-acquisition-full-ceilings-retained':s.unresolvedReservationCount?'unresolved-settlement-full-ceilings-retained':'historical-combined-ceilings-covered-not-authorization',...p,acquisitionReservationDigest:a.reservationDigest,reservationCampaignDigest:s.campaignDigest,
   priorClaimCount:claimCount,priorObservedClaimLamports:String(gross),priorClaimNetworkFeesLamports:String(claimFees),historicalGrowthReferenceLamports:String(priorGrowth),historicalRewardReferenceLamports:String(rewards),historicalReserveReferenceLamports:String(reserve),
   retainedAcquisitionLamports:String(acquisitionHeld),protectedDeliveryLamports:String(protectedDelivery),reservedDeliveryLamports:String(delivery),retainedRewardPrincipalLamports:String(reward),retainedRewardFeeLamports:String(rewardFee),combinedRetainedNativeLamports:String(totalHold),
   reservedInventoryRaw:String(inventory),observedAcquisitionCreditRaw:String(credit),observedDeliveredRaw:String(delivered),observedAcquisitionSurplusRaw:String(max0(credit-delivered)),observedPreAcquisitionInventoryRaw:before===null?null:String(before),observedInventoryShortfallRaw:shortfall===null?null:String(shortfall),inventoryAlreadyCovered:shortfall===null?null:shortfall===0n,
   matchedAcquisitionReceipts:a.matchedReceiptCount,matchedSettlementReceipts:s.pairedMatchedPaymentReceipts,settlementWindowCount:s.roundCount,completedSettlementWindowCount:s.completedRoundCount,uniqueReservedRewardRecipients:rewardWallets.size,reservedDeliveryRecipients:s.reservedDeliveryRecipients,unresolvedSettlementReservations:s.unresolvedReservationCount,
-  fundingProvenanceVerified:false,inventoryFirstPurchaseVerified:false,holderEntitlementVerified:false,feeQuoteVerified:false,blockhashFreshnessVerified:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,publicFeedEligible:false,reservationReleaseAuthorized:false,retryAuthorized:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+  rewardCohort, fundingProvenanceVerified:false,inventoryFirstPurchaseVerified:false,holderEntitlementVerified:false,feeQuoteVerified:false,blockhashFreshnessVerified:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,publicFeedEligible:false,reservationReleaseAuthorized:false,retryAuthorized:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
 }

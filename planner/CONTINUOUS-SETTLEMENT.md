@@ -124,3 +124,22 @@ opening token inventory is counted as acquired credit; the entire delivery
 inventory ceiling must be covered by the observed acquisition credit. This
 is a deliberately conservative source-specific historical comparison, not
 a live inventory-first quote or authority to spend previously held assets.
+
+### Cohort-wide reward packet reconciliation
+
+The combined review now compares the complete pinned reward principal across
+all reward packet windows, separately from the exact principal observed in
+matched receipts and the unmatched reserved principal. It retains each full
+fee ceiling. When at least one reward is observed, it uses the paired holder
+journal immediately before the **first observed reward receipt** as a single
+historical reference for the entire reserved cohort, rather than separately
+reallocating a partial payment's amount across the whole cohort. The reference
+includes pending recipients; if any planned recipient is untracked or no
+self-funded weight is observed, no proportional allocation is calculated.
+Without a reward receipt there is no reference position. This position is not
+proof of the original allocation boundary, complete holder history, age,
+eligibility or entitlement. Count-only results propagate to private candidate
+review without releasing inventory, principal or fees. Synthetic two-packet
+tests cover partial/restarted accounting, duplicate and mismatched receipts;
+the archived signed reward shows zero observed self-funded weight, not that
+its original historical payment was illegitimate.
