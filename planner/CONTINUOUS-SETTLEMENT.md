@@ -143,3 +143,21 @@ review without releasing inventory, principal or fees. Synthetic two-packet
 tests cover partial/restarted accounting, duplicate and mismatched receipts;
 the archived signed reward shows zero observed self-funded weight, not that
 its original historical payment was illegitimate.
+
+### Prospective launch ceilings versus historical receipt accounting
+
+Each combined review also compares the original retained acquisition,
+delivery, reward principal and reward fee ceilings with the 330/66/120/144
+launch split on **only** the observed claims before the acquisition
+reservation. This is a counterfactual calculation, not a change of policy.
+The comparison conservatively subtracts claim network fees from growth,
+protects the entire liquidity allocation and reports the separate reward
+network fee funding requirement, since the launch allocation has no
+dedicated reserve. An apparently adequate aggregate balance cannot cure
+a funding gap in a protected bucket. This does not choose a live fee funding
+source. An optional independently pinned `launchScenario` (proposal and
+expected digest) applies versioned claim-time policies; claims before its
+activation are excluded from that scenario budget, and future claims never
+cover an earlier reservation. The original historical admission rules and
+all ceilings remain unchanged. The default comparison is count-only in
+the candidate reviews. No scenario authorizes a policy or payment.

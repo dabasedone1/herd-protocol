@@ -58,6 +58,27 @@ export function compareClaimAllocationScenario({proposal,expectedDigest,observat
   historicalPerClaimReference:strings(historical),beforeHypotheticalLaunch:strings(preActivation),hypotheticalLaunchAllocation:strings(launch),versions:versions.map(v=>({policy:v.policy,amounts:strings(v.amounts)})),
   underlyingFeeAccrualTimeVerified:false,actualAllocationVerified:false,policyChangeAuthorized:false,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,publicFeedEligible:false,eligibleRecipients:0,spendableLamports:'0',transactionsSent:0};
 }
+// Prospective comparison only. Keep the 144 bp reward principal and any
+// liquidity allocation separate from growth. Launch has no dedicated fee
+// reserve; do not silently fund reward fees from either bucket. Charge claim
+// network fees against growth for this conservative reference and explicitly
+// report any uncovered fee, even when the aggregate balance would suffice.
+export function compareLaunchReservationCeilings({allocation,ceilings}){
+ check(allocation&&ceilings&&nat(allocation.claims)&&keys(ceilings,['acquisitionLamports','protectedDeliveryLamports','rewardPrincipalLamports','rewardFeeLamports']),'Explicit launch allocation and held ceilings required');
+ const {gross,fee,net,airdrop,reward,liquidity,reserve}=Object.fromEntries(['gross','fee','net','airdrop','reward','liquidity','reserve'].map(k=>[k,amount(allocation[k])]));
+ check(gross===fee+net&&gross===airdrop+reward+liquidity&&reserve===0n,'Invalid launch allocation conservation');
+ const acquisition=amount(ceilings.acquisitionLamports),delivery=amount(ceilings.protectedDeliveryLamports),principal=amount(ceilings.rewardPrincipalLamports),rewardFee=amount(ceilings.rewardFeeLamports);
+ const growth=acquisition+delivery,total=growth+principal+rewardFee;
+ const max0=n=>n>0n?n:0n;
+ const growthAvailable=max0(airdrop-fee),claimFeeGap=max0(fee-airdrop),growthGap=max0(growth-growthAvailable),principalGap=max0(principal-reward),feeGap=rewardFee;
+ const netGap=max0(total+liquidity-net);
+ return {network:'devnet',mode:'hypothetical-claim-time',status:'launch-ceilings-comparison-not-authorization',claimCount:allocation.claims,
+  launchGrossLamports:String(gross),launchNetLamports:String(net),claimFeeLamports:String(fee),launchGrowthLamports:String(airdrop),growthAfterClaimFeesLamports:String(growthAvailable),launchRewardLamports:String(reward),protectedLiquidityLamports:String(liquidity),
+  retainedGrowthCeilingLamports:String(growth),retainedRewardPrincipalLamports:String(principal),retainedRewardFeeLamports:String(rewardFee),retainedTotalNativeLamports:String(total),
+  growthShortfallLamports:String(growthGap),claimFeeShortfallLamports:String(claimFeeGap),rewardPrincipalShortfallLamports:String(principalGap),separateRewardFeeFundingRequiredLamports:String(feeGap),netCustodyReferenceShortfallLamports:String(netGap),
+  allReferenceCeilingsCovered:growthGap===0n&&claimFeeGap===0n&&principalGap===0n&&feeGap===0n&&netGap===0n,feeFundingSourceVerified:false,actualAllocationVerified:false,policyChangeAuthorized:false,reservationReleaseAuthorized:false,eligibleRecipients:0,spendableLamports:'0',transactionsSent:0};
+}
+
 export async function reviewPairedClaimAllocationScenario(input){
  const proposal=structuredClone(input.proposal),expectedPair=structuredClone(input.expectedPair),expectedDigest=input.expectedDigest;
  check(keys(expectedPair,['mixedChecksum','holderChecksum','watermark','asOf'])&&hex(expectedPair.mixedChecksum)&&hex(expectedPair.holderChecksum)&&nat(expectedPair.watermark)&&nat(expectedPair.asOf),'Independent paired observation checkpoint required');

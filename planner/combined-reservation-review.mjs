@@ -6,7 +6,8 @@ import {reviewReservedPairedObservations} from './reserved-paired-review.mjs';
 import {reservedCampaignDigest} from './reserved-campaign-review.mjs';
 import {readAlignedObservationEvidence} from './aligned-observation-review.mjs';
 import {reviewCombinedRewardCohort} from './reward-distribution-review.mjs';
-import {baselineFeePolicy,splitPolicyFee} from './fee-policy.mjs';
+import {compareClaimAllocationScenario,compareLaunchReservationCeilings} from './claim-allocation-scenario.mjs';
+import {baselineFeePolicy,launchFeePolicy,splitPolicyFee} from './fee-policy.mjs';
 const check=(ok,msg)=>{if(!ok)throw Error(msg)};
 const amount=s=>{check(typeof s==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(s)&&BigInt(s)<2n**64n,'Invalid combined amount');return BigInt(s)};
 const max0=n=>n>0n?n:0n;
@@ -15,8 +16,8 @@ const max0=n=>n>0n?n:0n;
 // One isolated acquisition and a bounded sequence of settlement packet windows.
 // Every ceiling across the sequence is charged to the same prior claim pool;
 // no fresh funding, release, duplicate reward or second acquisition is implied.
-export async function reviewCombinedHistoricalReservation({paired,expectedPair,acquisition,reservation}){
- const input=structuredClone({paired,expectedPair,acquisition,reservation});
+export async function reviewCombinedHistoricalReservation({paired,expectedPair,acquisition,reservation,launchScenario}){
+ const input=structuredClone({paired,expectedPair,acquisition,reservation,launchScenario});
  const p=input.expectedPair,m=input.acquisition.manifest,d=input.reservation.descriptor;
  check(Array.isArray(d.rounds)&&d.rounds.length>0&&d.rounds.length<=128&&d.priorReceiptSignatures.length===0&&d.priorDeliveredWallets.length===0&&d.openingAt<=m.notBefore,'Isolated acquisition and bounded settlement windows required');
  check(reservedCampaignDigest(d)===input.reservation.expectedDigest,'Independent campaign descriptor pin mismatch');
@@ -51,11 +52,12 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
  const payment=o=>o.kind==='expected-delivery'||o.kind==='expected-reward';
  check(!(buy?rows.slice(0,position):rows).some(payment),'Settlement precedes acquisition or acquisition unresolved');
  check(!rows.some(o=>payment(o)&&o.time<d.openingAt),'Prior settlement not covered by isolated acquisition campaign');
- let gross=0n,air=0n,rewards=0n,reserve=0n,claimFees=0n,claimCount=0;
+ let gross=0n,air=0n,rewards=0n,reserve=0n,claimFees=0n,claimCount=0,launchGrowth=0n,launchReward=0n;
  for(const o of prior)if(o.kind==='self-paid-claim'){
   const n=amount(o.observedFeeLamports),fee=amount(o.transactionFeeLamports);
   check(n>0n&&fee>0n&&amount(o.observedNetTreasuryIncreaseLamports)===n-fee,'Invalid prior claim accounting');
   const split=splitPolicyFee(String(n),baselineFeePolicy(0));
+  const launch=splitPolicyFee(String(n),launchFeePolicy(0));launchGrowth+=amount(launch.airdrop);launchReward+=amount(launch.reward);
   gross+=n;air+=amount(split.airdrop);rewards+=amount(split.reward);reserve+=amount(split.reserve);claimFees+=fee;claimCount++;
  }
  // Delivery is inside the acquisition review's protected growth ceiling,
@@ -69,6 +71,18 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
   check(credit>=inventory&&credit>=delivered,'Observed acquisition credit insufficient for full reserved delivery inventory');
  }
  const shortfall=before===null?null:max0(inventory-before);
+ // Compare the same held ceilings with the user-defined launch split without
+ // reclassifying any historical receipt or treating later claims as funding.
+ const ceilings={acquisitionLamports:String(acquisitionHeld),protectedDeliveryLamports:String(protectedDelivery),rewardPrincipalLamports:String(reward),rewardFeeLamports:String(rewardFee)};
+ const launchReference=compareLaunchReservationCeilings({ceilings,allocation:{claims:claimCount,gross:String(gross),fee:String(claimFees),net:String(gross-claimFees),airdrop:String(launchGrowth),reward:String(launchReward),liquidity:'0',reserve:'0'}});
+ let launchScenarioReference=null;
+ if(input.launchScenario!==undefined){
+  const q=input.launchScenario;
+  check(q&&Object.keys(q).length===2&&Object.hasOwn(q,'proposal')&&Object.hasOwn(q,'expectedDigest')&&q.proposal?.campaign===mixed.config.campaign&&q.proposal.mint===holder.config.mint&&q.proposal.treasury===holder.config.treasury&&JSON.stringify([...q.proposal.pools].sort())===JSON.stringify(mixed.config.claimScopes.map(s=>s.pool).sort()),'Pinned launch scenario scope mismatch');
+  const scenario=compareClaimAllocationScenario({...q,observations:prior,openingSlot:mixed.config.opening.slot,throughSlot:p.watermark,asOf:Math.min(p.asOf,m.notBefore-1)});
+  check(scenario.historicalPerClaimReference.gross===String(gross)&&scenario.historicalPerClaimReference.fee===String(claimFees),'Prior scenario claim accounting mismatch');
+  launchScenarioReference={scenarioDigest:scenario.scenarioDigest,observationDigest:scenario.observationDigest,excludedPreLaunchClaims:scenario.beforeHypotheticalLaunch.claims,versions:scenario.versions,coverage:compareLaunchReservationCeilings({allocation:scenario.hypotheticalLaunchAllocation,ceilings})};
+ }
  const rewardCohort=reviewCombinedRewardCohort({descriptor:d,mixed,holder});
  check(rewardCohort.reservedPrincipalLamports===r.rewardPrincipalLamports&&rewardCohort.retainedFeeCeilingLamports===r.rewardFeeLamports&&rewardCohort.observedPaidLamports===s.observed.rewardPrincipalLamports&&rewardCohort.observedFeesLamports===s.observed.rewardFeeLamports,'Reward cohort and reservation totals mismatch');
  await read();
@@ -77,5 +91,5 @@ export async function reviewCombinedHistoricalReservation({paired,expectedPair,a
   retainedAcquisitionLamports:String(acquisitionHeld),protectedDeliveryLamports:String(protectedDelivery),reservedDeliveryLamports:String(delivery),retainedRewardPrincipalLamports:String(reward),retainedRewardFeeLamports:String(rewardFee),combinedRetainedNativeLamports:String(totalHold),
   reservedInventoryRaw:String(inventory),observedAcquisitionCreditRaw:String(credit),observedDeliveredRaw:String(delivered),observedAcquisitionSurplusRaw:String(max0(credit-delivered)),observedPreAcquisitionInventoryRaw:before===null?null:String(before),observedInventoryShortfallRaw:shortfall===null?null:String(shortfall),inventoryAlreadyCovered:shortfall===null?null:shortfall===0n,
   matchedAcquisitionReceipts:a.matchedReceiptCount,matchedSettlementReceipts:s.pairedMatchedPaymentReceipts,settlementWindowCount:s.roundCount,completedSettlementWindowCount:s.completedRoundCount,uniqueReservedRewardRecipients:rewardWallets.size,reservedDeliveryRecipients:s.reservedDeliveryRecipients,unresolvedSettlementReservations:s.unresolvedReservationCount,
-  rewardCohort, fundingProvenanceVerified:false,inventoryFirstPurchaseVerified:false,holderEntitlementVerified:false,feeQuoteVerified:false,blockhashFreshnessVerified:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,publicFeedEligible:false,reservationReleaseAuthorized:false,retryAuthorized:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+  rewardCohort, launchReference, launchScenarioReference, fundingProvenanceVerified:false,inventoryFirstPurchaseVerified:false,holderEntitlementVerified:false,feeQuoteVerified:false,blockhashFreshnessVerified:false,rawReceiptSourceAuthenticated:false,finalityIndependentlyVerified:false,completeHistoryVerified:false,publicFeedEligible:false,reservationReleaseAuthorized:false,retryAuthorized:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
 }

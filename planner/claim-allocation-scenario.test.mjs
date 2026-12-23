@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {TESTNET} from '../analytics.mjs';
-import {claimAllocationScenarioDigest,compareClaimAllocationScenario} from './claim-allocation-scenario.mjs';
+import {claimAllocationScenarioDigest,compareClaimAllocationScenario,compareLaunchReservationCeilings} from './claim-allocation-scenario.mjs';
 const I=900000;
 const scenario={network:'devnet',mode:'hypothetical-claim-time',campaign:'synthetic',mint:TESTNET.mint,treasury:TESTNET.treasury,pools:[TESTNET.dbc,TESTNET.damm],launchAt:I,announcements:[{announcedAt:I,policy:{version:2,effectiveAt:2*I,airdrop:60,reward:144,liquidity:60,reserve:0}}]};
 const claim=(slot,time)=>({kind:'self-paid-claim',signature:'fixture-'+slot,slot,order:0,time,transactionsSent:0,observedFeeLamports:'2640000',transactionFeeLamports:'5000',observedNetTreasuryIncreaseLamports:'2635000',receiptDigest:'a'.repeat(64)});
@@ -30,4 +30,25 @@ test('scope, replay, order, amount and policy chronology fail closed',()=>{
  assert.throws(()=>claimAllocationScenarioDigest({...scenario,pools:[TESTNET.dbc,TESTNET.dbc]}));
  assert.throws(()=>claimAllocationScenarioDigest({...scenario,announcements:[{...scenario.announcements[0],announcedAt:3*I}]}));
  assert.throws(()=>claimAllocationScenarioDigest({...scenario,announcements:[{announcedAt:I,policy:{version:2,effectiveAt:2*I,airdrop:120,reward:140,liquidity:0,reserve:4}}]}));
+});
+
+test('launch coverage keeps liquidity inert and identifies the separate reward network fee deficit',()=>{
+ const a=compareClaimAllocationScenario(input);
+ const ceilings={acquisitionLamports:'1000000',protectedDeliveryLamports:'600000',rewardPrincipalLamports:'2800000',rewardFeeLamports:'10000'};
+ const x=compareLaunchReservationCeilings({allocation:a.hypotheticalLaunchAllocation,ceilings});
+ assert.equal(x.growthAfterClaimFeesLamports,'1790000');assert.equal(x.protectedLiquidityLamports,'600000');
+ assert.equal(x.growthShortfallLamports,'0');assert.equal(x.rewardPrincipalShortfallLamports,'0');assert.equal(x.separateRewardFeeFundingRequiredLamports,'10000');assert.equal(x.netCustodyReferenceShortfallLamports,'0');assert.equal(x.allReferenceCeilingsCovered,false);
+ const more=compareLaunchReservationCeilings({allocation:a.hypotheticalLaunchAllocation,ceilings:{...ceilings,protectedDeliveryLamports:'900000',rewardPrincipalLamports:'3000000'}});
+ assert.equal(more.growthShortfallLamports,'110000');assert.equal(more.rewardPrincipalShortfallLamports,'120000');assert.equal(more.netCustodyReferenceShortfallLamports,'240000');
+ assert.equal(more.spendableLamports,'0');assert.equal(more.transactionsSent,0);assert.equal(more.actualAllocationVerified,false);assert.equal(more.reservationReleaseAuthorized,false);
+ assert.throws(()=>compareLaunchReservationCeilings({allocation:{...a.hypotheticalLaunchAllocation,reserve:'1'},ceilings}),/conservation/);
+ assert.throws(()=>compareLaunchReservationCeilings({allocation:{...a.hypotheticalLaunchAllocation,net:'1'},ceilings}),/conservation/);
+});
+test('no pre-launch receipts or liquidity can offset a missing growth allocation',()=>{
+ const allocation={claims:1,gross:'264',fee:'100',net:'164',airdrop:'0',reward:'144',liquidity:'120',reserve:'0'};
+ const ceilings={acquisitionLamports:'1',protectedDeliveryLamports:'1',rewardPrincipalLamports:'144',rewardFeeLamports:'1'};
+ const r=compareLaunchReservationCeilings({allocation,ceilings});
+ assert.equal(r.claimFeeShortfallLamports,'100');assert.equal(r.growthShortfallLamports,'2');assert.equal(r.netCustodyReferenceShortfallLamports,'103');assert.equal(r.feeFundingSourceVerified,false);
+ const empty=compareLaunchReservationCeilings({allocation:{claims:0,gross:'0',fee:'0',net:'0',airdrop:'0',reward:'0',liquidity:'0',reserve:'0'},ceilings});
+ assert.equal(empty.growthShortfallLamports,'2');assert.equal(empty.rewardPrincipalShortfallLamports,'144');
 });

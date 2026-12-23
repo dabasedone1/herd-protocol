@@ -338,6 +338,16 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const {reviewCombinedHistoricalReservation}=await import('./combined-reservation-review.mjs');
  const combinedInput={paired:pair,expectedPair:strictPair,acquisition:{manifest:buyManifest,expectedDigest:buyGuard.expectedDigest,envelope:buyEnvelope},reservation};
  const combined=await reviewCombinedHistoricalReservation(combinedInput);
+ assert.equal(combined.launchReference.launchGrowthLamports,'3600000');assert.equal(combined.launchReference.launchRewardLamports,'4320000');
+ assert.equal(combined.launchReference.separateRewardFeeFundingRequiredLamports,'6400');assert.equal(combined.launchReference.allReferenceCeilingsCovered,false);
+ const scenarioCombined=await reviewCombinedHistoricalReservation({...combinedInput,launchScenario:{proposal:scenario,expectedDigest:scenarioInput.expectedDigest}});
+ assert.equal(scenarioCombined.launchScenarioReference.coverage.launchGrowthLamports,'1800000');assert.equal(scenarioCombined.launchScenarioReference.coverage.protectedLiquidityLamports,'1800000');
+ assert.equal(scenarioCombined.launchScenarioReference.coverage.launchRewardLamports,'4320000');assert.equal(scenarioCombined.combinedRetainedNativeLamports,combined.combinedRetainedNativeLamports);assert.deepEqual(scenarioCombined.launchReference,combined.launchReference);
+ await assert.rejects(reviewCombinedHistoricalReservation({...combinedInput,launchScenario:{proposal:scenario,expectedDigest:'0'.repeat(64)}}),/Pinned scenario/);
+ const futureScenario={...scenario,launchAt:boundary+900000,announcements:[]};
+ const futurePolicyReview=await reviewCombinedHistoricalReservation({...combinedInput,launchScenario:{proposal:futureScenario,expectedDigest:claimAllocationScenarioDigest(futureScenario)}});
+ assert.equal(futurePolicyReview.launchScenarioReference.excludedPreLaunchClaims,1);assert.equal(futurePolicyReview.launchScenarioReference.coverage.launchGrossLamports,'0');assert.equal(futurePolicyReview.launchScenarioReference.coverage.growthShortfallLamports,'1621750');
+
  // The actual claim is observed, but the independently retained acquisition
  // and payment commitments are still pending. Continue the same private
  // journals in order; neither a restart nor a buy receipt releases ceilings.
@@ -520,7 +530,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(strictFunding.reservationCoverageStatus,'combined-acquisition-full-ceilings-retained');assert.equal(strictFunding.remainingAccountingLamports,'0');assert.equal(strictFunding.remainingObservedAcquiredRaw,'0');
  assert.deepEqual(await reviewStagedReservedAlignedFunding(strictInput,transfer),strictFunding);
  const splitFunding=await reviewStagedReservedAlignedFunding({...strictInput,reservationReview:{...strictInput.reservationReview,reservation:splitReservation()}},transfer);
- assert.deepEqual(splitFunding.combinedRewardCohort,finished.rewardCohort);assert.equal(splitFunding.combinedSettlementWindowCount,2);assert.equal(splitFunding.combinedCompletedSettlementWindowCount,2);assert.equal(splitFunding.observationTokenCeiling,0);assert.equal(splitFunding.retainedCombinedNativeCeilingLamports,strictFunding.retainedCombinedNativeCeilingLamports);
+ assert.deepEqual(splitFunding.combinedRewardCohort,finished.rewardCohort);assert.deepEqual(splitFunding.combinedLaunchReference,finished.launchReference);assert.equal(splitFunding.combinedSettlementWindowCount,2);assert.equal(splitFunding.combinedCompletedSettlementWindowCount,2);assert.equal(splitFunding.observationTokenCeiling,0);assert.equal(splitFunding.retainedCombinedNativeCeilingLamports,strictFunding.retainedCombinedNativeCeilingLamports);
 
  assert(!JSON.stringify(strictFunding).includes(recipient));assert(!JSON.stringify(strictFunding).includes(inventoryPath));
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:undefined},transfer),/Strict funding requires independent acquisition/);
@@ -532,7 +542,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:{...strictInput.acquisitionReview,manifest:lessDelivery,expectedDigest:buybackReservationDigest(lessDelivery)}},transfer),/protected delivery reserve shortfall/);
  let candidateCalls=0;
  const noNewDelivery=await reviewStagedReservedFundedObservation({...strictInput,limit:1,assumedFeePerWalletLamports:'6400',clock:()=>strictInput.asOf,call:()=>{candidateCalls++;throw Error('No recipient RPC while full ceilings retained')}},transfer);
- assert.deepEqual(noNewDelivery.combinedRewardCohort,combined.rewardCohort);assert.equal(noNewDelivery.combinedAcquisitionReview,true);assert.equal(noNewDelivery.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(noNewDelivery.illustrativeWalletCeiling,0);assert.equal(noNewDelivery.readCalls,0);assert.equal(candidateCalls,0);
+ assert.deepEqual(noNewDelivery.combinedRewardCohort,combined.rewardCohort);assert.deepEqual(noNewDelivery.combinedLaunchReference,combined.launchReference);assert.equal(noNewDelivery.combinedAcquisitionReview,true);assert.equal(noNewDelivery.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(noNewDelivery.illustrativeWalletCeiling,0);assert.equal(noNewDelivery.readCalls,0);assert.equal(candidateCalls,0);
  assert.equal(noNewDelivery.reservationReleaseAuthorized,false);assert.equal(noNewDelivery.retryAuthorized,false);assert.equal(noNewDelivery.paymentAuthorized,false);
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,deliveryScope,deliveryPath},transfer),/signed-message mode mismatch/);
  const tamperDb=new DatabaseSync(strictDeliveryPath);try{tamperDb.prepare('UPDATE receipts SET raw_receipt_digest=?').run('0'.repeat(64))}finally{tamperDb.close()}
