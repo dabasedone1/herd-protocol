@@ -47,3 +47,24 @@ performed and the discovery pin is not evaluated. The tests use 60,000
 synthetic wallets (120,000 source memberships), an isolated synthetic
 discovery witness and archived actual claim/buyback receipts. No new
 independent live trader evidence or authorization is established.
+
+### Opt-in strict signed-message discovery
+
+Set `requireSignedMessages: true` on a new read-only discovery configuration.
+The new private schema 2 binds each admitted transaction to its independently
+reconstructed existing signed-message digest and includes a digest of all
+reviewed signed receipts in the window fingerprint, even if all are excluded.
+Both persisted source scope and transcript replay retain the mode; a legacy
+opening cannot be substituted. The full-index commitment includes the signed
+message digest of each indexed trade; cross-source attribution must agree on
+it, and strict ranking re-audits the index. No automatic migration or
+retroactive upgrade of schema 1 is attempted.
+
+The fixed archive includes sponsored DAMM purchases, not independently
+self-funded trader discoveries. Its strict replay verifies their existing
+message bytes and excludes both from the ranking using fixture RPC index and
+account responses. A separate synthetic positive storage test checks digest
+conflicts, checkpoint rollback and cross-source deduplication; it is not a
+verified signed self-funded trade. Signed bytes do not prove RPC metadata,
+current identity, completeness or independent finality. No eligibility or
+transaction permission results.

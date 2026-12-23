@@ -15,6 +15,8 @@ const str=x=>JSON.stringify(x);
 const base58=(x,min,max)=>typeof x==='string'&&x.length>=min&&x.length<=max&&/^[1-9A-HJ-NP-Za-km-z]+$/.test(x);
 function config(input){
  check(input?.network==='devnet'&&['fixture-only','read-only'].includes(input.mode)&&Array.isArray(input.sources)&&input.sources.length>0&&input.sources.length<=128,'Devnet discovery configuration required');
+ const strict=Object.hasOwn(input,'requireSignedMessages');
+ check(!strict||input.requireSignedMessages===true&&input.mode==='read-only','Invalid discovery signed-message mode');
  const sources=input.sources.map(s=>{
   check(ident(s.id)&&uint(s.watermark),'Invalid discovery source');
   if(input.mode==='fixture-only'){check(s.scope===undefined&&s.anchors===undefined,'Fixtures must not contain live scope');return {id:s.id,watermark:s.watermark,scope:null,anchors:[]}}
@@ -23,14 +25,14 @@ function config(input){
  }).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
  check(new Set(sources.map(s=>s.id)).size===sources.length,'Duplicate source');
  if(input.mode==='read-only')check(new Set(sources.map(s=>s.scope.pool)).size===sources.length,'Duplicate pool');
- return {network:'devnet',mode:input.mode,sources};
+ return {network:'devnet',mode:input.mode,sources,...(strict?{requireSignedMessages:true}:{})};
 }
 function open(path){
  const f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&(f.mode&0o077)===0,'Private regular index file required');
  const db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');return db;
 }
 function tx(db,write,fn){db.exec(write?'BEGIN IMMEDIATE':'BEGIN');try{const r=fn();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
-function use(path,input,fn){const c=config(input),db=open(path);try{const row=db.prepare('SELECT version, config_hash FROM metadata').get();check(row?.version===1&&row.config_hash===hash(c),'Index configuration mismatch');return fn(db,c)}finally{db.close()}}
+function use(path,input,fn){const c=config(input),db=open(path);try{const row=db.prepare('SELECT version, config_hash FROM metadata').get();check(row?.version===(c.requireSignedMessages?2:1)&&row.config_hash===hash(c),'Index configuration mismatch');return fn(db,c)}finally{db.close()}}
 export function initializeDiscoveryIndex(path,input){
  const c=config(input);const fd=openSync(path,'wx',0o600);closeSync(fd);
  const db=open(path);try{
@@ -39,12 +41,12 @@ export function initializeDiscoveryIndex(path,input){
    db.exec(`
     CREATE TABLE metadata(version INTEGER NOT NULL, config_hash TEXT NOT NULL, mode TEXT NOT NULL);
     CREATE TABLE sources(id TEXT PRIMARY KEY, watermark INTEGER NOT NULL, anchors TEXT NOT NULL, observed_at INTEGER);
-    CREATE TABLE trades(signature TEXT PRIMARY KEY, wallet TEXT NOT NULL, slot INTEGER NOT NULL, time INTEGER NOT NULL, position INTEGER NOT NULL);
+    CREATE TABLE trades(signature TEXT PRIMARY KEY, wallet TEXT NOT NULL, slot INTEGER NOT NULL, time INTEGER NOT NULL, position INTEGER NOT NULL${c.requireSignedMessages?', signed_message_digest TEXT NOT NULL':''});
     CREATE INDEX trade_time_wallet ON trades(time,wallet);
     CREATE TABLE trade_sources(signature TEXT NOT NULL REFERENCES trades(signature),source_id TEXT NOT NULL REFERENCES sources(id),PRIMARY KEY(signature,source_id));
     CREATE TABLE windows(source_id TEXT NOT NULL REFERENCES sources(id), prior INTEGER NOT NULL, watermark INTEGER NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(source_id,prior,watermark));
    `);
-   db.prepare('INSERT INTO metadata VALUES(1,?,?)').run(hash(c),c.mode);
+   db.prepare('INSERT INTO metadata VALUES(?,?,?)').run(c.requireSignedMessages?2:1,hash(c),c.mode);
    const ins=db.prepare('INSERT INTO sources VALUES(?,?,?,NULL)');for(const s of c.sources)ins.run(s.id,s.watermark,str(s.anchors));
   });
  }finally{db.close()}
@@ -53,13 +55,15 @@ function readSource(db,id){const s=db.prepare('SELECT * FROM sources WHERE id=?'
 function normalize(c,sourceId,w){
  const source=c.sources.find(s=>s.id===sourceId);check(source,'Unknown discovery source');
  check(uint(w.priorWatermark)&&uint(w.proposedWatermark)&&w.proposedWatermark>=w.priorWatermark&&uint(w.asOf)&&w.asOf>=90*DAY&&Array.isArray(w.observations)&&w.observations.length<=5000,'Invalid bounded discovery window');
+ check(c.requireSignedMessages?w.signedMessageReviewMode===true&&uint(w.signedMessagesVerified)&&w.signedMessagesVerified>=w.observations.length&&w.signedMessagesVerified<=5000&&hex(w.signedEvidenceDigest):!Object.hasOwn(w,'signedMessageReviewMode'),'Missing or unexpected signed discovery window evidence');
  const anchors=c.mode==='fixture-only'?[]:validateDiscoveryAnchors(source.scope,w.candidateAnchors,w.proposedWatermark);
  const rows=w.observations.map(r=>{
   check((c.mode==='fixture-only'?ident(r.signature)&&ident(r.wallet):base58(r.signature,64,88)&&base58(r.wallet,32,44)&&r.kind==='self-funded-buy'&&r.route===source.scope.route&&r.pool===source.scope.pool)&&uint(r.slot)&&r.slot>w.priorWatermark&&r.slot<=w.proposedWatermark&&uint(r.time)&&r.time<=w.asOf&&r.time>=w.asOf-90*DAY&&uint(r.order),'Invalid trade observation');
-  return {signature:r.signature,wallet:r.wallet,slot:r.slot,time:r.time,order:r.order};
+  check(c.requireSignedMessages?hex(r.signedMessageDigest):!Object.hasOwn(r,'signedMessageDigest'),'Missing or unexpected discovery message digest');
+  return {signature:r.signature,wallet:r.wallet,slot:r.slot,time:r.time,order:r.order,...(c.requireSignedMessages?{signedMessageDigest:r.signedMessageDigest}:{})};
  }).sort((a,b)=>a.signature<b.signature?-1:a.signature>b.signature?1:0);
  check(new Set(rows.map(r=>r.signature)).size===rows.length,'Duplicate within discovery window');
- return {priorWatermark:w.priorWatermark,proposedWatermark:w.proposedWatermark,asOf:w.asOf,anchors,rows};
+ return {priorWatermark:w.priorWatermark,proposedWatermark:w.proposedWatermark,asOf:w.asOf,anchors,rows,...(c.requireSignedMessages?{signedMessagesVerified:w.signedMessagesVerified,signedEvidenceDigest:w.signedEvidenceDigest}:{})};
 }
 function commitWindow(db,c,sourceId,window,expected){
   const w=normalize(c,sourceId,window),fp=hash(w),current=readSource(db,sourceId);
@@ -68,12 +72,12 @@ function commitWindow(db,c,sourceId,window,expected){
   check(current.watermark===w.priorWatermark&&(!expected||str(current)===str(expected))&&(current.observedAt===null||w.asOf>=current.observedAt),'Stale discovery checkpoint');
   if(w.proposedWatermark===w.priorWatermark)return {status:'no-new-finalized-slot',inserted:0,watermark:current.watermark,eligibleRecipients:0,transactionsSent:0};
   if(c.mode==='read-only')for(const [i,a] of w.anchors.entries())check(a.slot>=current.anchors[i].slot&&(a.slot!==current.anchors[i].slot||a.signature===current.anchors[i].signature),'Anchor regressed or changed within slot');
-  const get=db.prepare('SELECT * FROM trades WHERE signature=?'),add=db.prepare('INSERT INTO trades VALUES(?,?,?,?,?)'),link=db.prepare('INSERT INTO trade_sources VALUES(?,?)');
+  const get=db.prepare('SELECT * FROM trades WHERE signature=?'),add=db.prepare(c.requireSignedMessages?'INSERT INTO trades VALUES(?,?,?,?,?,?)':'INSERT INTO trades VALUES(?,?,?,?,?)'),link=db.prepare('INSERT INTO trade_sources VALUES(?,?)');
   let inserted=0;
   for(const r of w.rows){
    const old=get.get(r.signature);
-   if(old)check(old.wallet===r.wallet&&old.slot===r.slot&&old.time===r.time&&old.position===r.order,'Conflicting transaction attribution');
-   else{add.run(r.signature,r.wallet,r.slot,r.time,r.order);inserted++}
+   if(old)check(old.wallet===r.wallet&&old.slot===r.slot&&old.time===r.time&&old.position===r.order&&(!c.requireSignedMessages||old.signed_message_digest===r.signedMessageDigest),'Conflicting transaction attribution');
+   else{add.run(r.signature,r.wallet,r.slot,r.time,r.order,...(c.requireSignedMessages?[r.signedMessageDigest]:[]));inserted++}
    link.run(r.signature,sourceId);
   }
   db.prepare('INSERT INTO windows VALUES(?,?,?,?)').run(sourceId,w.priorWatermark,w.proposedWatermark,fp);
@@ -102,7 +106,7 @@ function applyWindows(path,input,opening,windows,guard){
  check(byId.size===start.sources.length,'Duplicate discovery window source');
  return use(path,input,(db,c)=>tx(db,true,()=>{
   const prior=checkpoint(db,c);if(guard)matchCheckpoint(prior,guard.prior);
-  check(c.sources.length===start.sources.length,'Discovery source scope changed');
+  check(c.sources.length===start.sources.length&&c.requireSignedMessages===start.requireSignedMessages,'Discovery source scope or signed-message mode changed');
   const results=[];
   for(const source of start.sources){
    const original=c.sources.find(s=>s.id===source.id),current=readSource(db,source.id),w=byId.get(source.id);
@@ -132,8 +136,8 @@ export function ingestDiscoveryFixture(path,input,sourceId,window){
 }
 export async function refreshDevnetDiscovery(path,input,sourceId,options){
  check(input?.mode==='read-only','Read-only source required');
- const start=use(path,input,(db,c)=>({source:c.sources.find(s=>s.id===sourceId),checkpoint:readSource(db,sourceId)}));
- const r=await scanDevnetTraderWindow({...options,scope:start.source.scope,anchors:start.checkpoint.anchors,priorWatermark:start.checkpoint.watermark});
+ const start=use(path,input,(db,c)=>({source:c.sources.find(s=>s.id===sourceId),checkpoint:readSource(db,sourceId),strict:c.requireSignedMessages===true}));
+ const r=await scanDevnetTraderWindow({...options,scope:start.source.scope,anchors:start.checkpoint.anchors,priorWatermark:start.checkpoint.watermark,requireSignedMessages:start.strict});
  if(r.status!=='observed-not-committed')return r;
  return {...r,index:commit(path,input,sourceId,r,start.checkpoint)};
 }
@@ -149,7 +153,7 @@ function transitionPins(pins){
 }
 function checkpoint(db,c){
  const meta=db.prepare('SELECT version,config_hash,mode FROM metadata LIMIT 2').all();
- check(meta.length===1&&meta[0].version===1&&meta[0].config_hash===hash(c)&&meta[0].mode===c.mode,'Discovery metadata mismatch');
+ check(meta.length===1&&meta[0].version===(c.requireSignedMessages?2:1)&&meta[0].config_hash===hash(c)&&meta[0].mode===c.mode,'Discovery metadata mismatch');
  const digest=createHash('sha256');
  const add=(kind,row)=>digest.update(JSON.stringify([kind,row])+'\n');
  add('config',c);
@@ -175,9 +179,10 @@ function checkpoint(db,c){
  // one known source, and source-specific position lies inside its window
  // lineage; original window fingerprints are also committed (v1 does not
  // store historical raw RPC windows, so no independent authenticity claim).
- for(const r of db.prepare('SELECT signature,wallet,slot,time,position FROM trades ORDER BY signature').iterate()){
+ for(const r of db.prepare('SELECT signature,wallet,slot,time,position'+(c.requireSignedMessages?',signed_message_digest':'')+' FROM trades ORDER BY signature').iterate()){
   check(++tradeCount<=MAX_INDEX_TRADES&&(c.mode==='fixture-only'?ident(r.signature)&&ident(r.wallet):base58(r.signature,64,88)&&base58(r.wallet,32,44))&&uint(r.slot)&&uint(r.time)&&uint(r.position),'Invalid discovery trade or work limit');
-  add('trade',[r.signature,r.wallet,r.slot,r.time,r.position]);
+  if(c.requireSignedMessages)check(hex(r.signed_message_digest),'Invalid stored signed discovery digest');
+  add('trade',[r.signature,r.wallet,r.slot,r.time,r.position,...(c.requireSignedMessages?[r.signed_message_digest]:[])]);
  }
  let linkedTrades=0,previous=null;
  for(const r of db.prepare('SELECT l.signature,l.source_id,t.slot,t.time FROM trade_sources l LEFT JOIN trades t ON t.signature=l.signature ORDER BY l.signature,l.source_id').iterate()){
@@ -187,7 +192,7 @@ function checkpoint(db,c){
   add('link',[r.signature,r.source_id]);
  }
  check(linkedTrades===tradeCount,'Unlinked discovery trade');
- return {schema:1,network:'devnet',mode:c.mode,scopeDigest:hash(c),sourceCount:sources.length,windowCount,tradeCount,linkCount,contentDigest:digest.digest('hex'),completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,transactionsSent:0};
+ return {schema:c.requireSignedMessages?2:1,network:'devnet',mode:c.mode,...(c.requireSignedMessages?{signedMessageReviewMode:true}:{}),scopeDigest:hash(c),sourceCount:sources.length,windowCount,tradeCount,linkCount,contentDigest:digest.digest('hex'),completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,transactionsSent:0};
 }
 export function deriveDiscoveryIndexCheckpoint(path,input){
  return use(path,input,(db,c)=>tx(db,false,()=>checkpoint(db,c)));
@@ -205,17 +210,17 @@ export async function refreshCheckpointBoundDevnetDiscovery(path,input,sourceId,
  const start=use(path,input,(db,c)=>tx(db,false,()=>{
   matchCheckpoint(checkpoint(db,c),guard.prior);
   const source=c.sources.find(s=>s.id===sourceId);check(source,'Unknown discovery source');
-  return {source,checkpoint:readSource(db,sourceId)};
+  return {source,checkpoint:readSource(db,sourceId),strict:c.requireSignedMessages===true};
  }));
- const r=await scanDevnetTraderWindow({...options,scope:start.source.scope,anchors:start.checkpoint.anchors,priorWatermark:start.checkpoint.watermark});
+ const r=await scanDevnetTraderWindow({...options,scope:start.source.scope,anchors:start.checkpoint.anchors,priorWatermark:start.checkpoint.watermark,requireSignedMessages:start.strict});
  if(r.status!=='observed-not-committed')return r;
  return {...r,index:commit(path,input,sourceId,r,start.checkpoint,guard)};
 }
 export function readDiscoveryRanking(path,input,{asOf,excludedWallets=[],expectedCheckpoint}){
  check(uint(asOf)&&asOf>=90*DAY&&Array.isArray(excludedWallets)&&excludedWallets.every(ident),'Invalid ranking inputs');
  return use(path,input,(db,c)=>tx(db,false,()=>{
-  const indexCheckpoint=expectedCheckpoint===undefined?null:checkpoint(db,c);
-  if(indexCheckpoint)matchCheckpoint(indexCheckpoint,expectedCheckpoint);
+  const indexCheckpoint=expectedCheckpoint===undefined&&!c.requireSignedMessages?null:checkpoint(db,c);
+  if(expectedCheckpoint!==undefined)matchCheckpoint(indexCheckpoint,expectedCheckpoint);
   const checkpoints=db.prepare('SELECT id,watermark,observed_at FROM sources ORDER BY id').all();
   check(checkpoints.every(s=>s.observed_at===null||s.observed_at<=asOf),'Ranking precedes indexed observations');
   const rows=db.prepare('SELECT wallet,COUNT(*) AS swaps90d,MAX(time) AS lastSwapAt FROM trades WHERE time BETWEEN ? AND ? GROUP BY wallet ORDER BY lastSwapAt DESC, swaps90d DESC,wallet ASC LIMIT 200001').all(asOf-90*DAY,asOf);

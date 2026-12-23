@@ -1,4 +1,5 @@
 // Narrow finalized devnet buy observations; not a complete trader list or payment authorization.
+import {createHash} from 'node:crypto';
 import {collectFinalized} from './receipt-scan.mjs';
 import {inspectDbcBuyEvidence,inspectDammBuyEvidence} from './dbc-buy-evidence.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -22,10 +23,10 @@ export function inspectDiscoveryBuy(receipt,scope){
  const buy=(s.route==='dbc'?inspectDbcBuyEvidence:inspectDammBuyEvidence)(receipt,s);
  return {kind:buy.kind,wallet:buy.wallet,signature:buy.signature,slot:buy.slot,time:buy.time,order:receipt.order,route:s.route,pool:s.pool};
 }
-export async function scanDevnetTraderWindow({scope,anchors,priorWatermark,asOf,call,pageSize=100,maxPages=10,maxReceipts=500,throughSlot}){
+export async function scanDevnetTraderWindow({scope,anchors,priorWatermark,asOf,call,pageSize=100,maxPages=10,maxReceipts=500,throughSlot,requireSignedMessages=false}){
  const s=validateDiscoveryScope(scope),reviewed=validateDiscoveryAnchors(s,anchors,priorWatermark);
  check(uint(asOf)&&asOf>=90*DAY,'Invalid discovery time');
- const scan=await collectFinalized({network:'devnet',call,anchors:reviewed,pageSize,maxPages,maxReceipts,throughSlot});
+ const scan=await collectFinalized({network:'devnet',call,anchors:reviewed,pageSize,maxPages,maxReceipts,throughSlot,requireSignedMessages});
  check(scan.watermark>=priorWatermark,'Discovery watermark regressed');
  const observations=[],unclassified=[],ignored={failed:0,sponsored:0,treasury:0,expired:0};
  for(const r of scan.receipts){
@@ -38,8 +39,8 @@ export async function scanDevnetTraderWindow({scope,anchors,priorWatermark,asOf,
   if(buy.kind==='sponsored-buy'){ignored.sponsored++;continue}
   if(buy.kind==='treasury-buyback'){ignored.treasury++;continue}
   if(buy.time<asOf-90*DAY){ignored.expired++;continue}
-  observations.push(buy);
+  observations.push({...buy,...(requireSignedMessages?{signedMessageDigest:r.signedMessageDigest}:{})});
  }
- const common={network:'devnet',mode:'read-only',priorWatermark,proposedWatermark:scan.watermark,asOf,observedReceipts:scan.receipts.length,unclassified,ignored,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
+ const common={network:'devnet',mode:'read-only',priorWatermark,proposedWatermark:scan.watermark,asOf,observedReceipts:scan.receipts.length,...(requireSignedMessages?{signedMessageReviewMode:true,signedMessagesVerified:scan.receipts.length,signedEvidenceDigest:createHash('sha256').update(JSON.stringify(scan.receipts.map(r=>[r.signature,r.slot,r.order,r.signedMessageDigest]))).digest('hex')}:{}),unclassified,ignored,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
  return unclassified.length?{...common,status:'blocked-unclassified',observations:[],candidateAnchors:[]}:{...common,status:'observed-not-committed',observations,candidateAnchors:scan.candidateAnchors};
 }

@@ -25,6 +25,7 @@ export function fixedDiscoveryValidationInput(){
 }
 function normalize(input){
  check(input?.network==='devnet'&&input.mode==='read-only'&&Array.isArray(input.sources)&&input.sources.length>0&&input.sources.length<=4,'One to four reviewed devnet sources required');
+ const strict=Object.hasOwn(input,'requireSignedMessages');check(!strict||input.requireSignedMessages===true,'Invalid discovery signed-message mode');
  const sources=input.sources.map(s=>{
   check(typeof s.id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(s.id),'Invalid source identifier');
   const scope=validateDiscoveryScope(s.scope);
@@ -32,7 +33,7 @@ function normalize(input){
  });
  check(new Set(sources.map(s=>s.id)).size===sources.length&&new Set(sources.map(s=>s.scope.pool)).size===sources.length,'Duplicate source or pool');
  check(Array.isArray(input.excludedWallets)&&input.excludedWallets.length<=10000&&input.excludedWallets.every(addr),'Invalid external exclusions');
- return {network:'devnet',mode:'read-only',sources,excludedWallets:[...new Set(input.excludedWallets)].sort()};
+ return {network:'devnet',mode:'read-only',sources,excludedWallets:[...new Set(input.excludedWallets)].sort(),...(strict?{requireSignedMessages:true}:{})};
 }
 export async function runDiscoveryValidation(input,options){return runValidation(input,options)}
 async function runValidation(input,{call,clock},witness){
@@ -53,7 +54,7 @@ async function runValidation(input,{call,clock},witness){
   const windows=[];
   for(const source of config.sources){
    const result=await refreshDevnetDiscovery(path,config,source.id,{asOf,throughSlot:slot,call,pageSize:100,maxPages:4,maxReceipts:200});
-   windows.push({source:source.id,status:result.status,receipts:result.observedReceipts,unclassified:result.unclassified.length,ignored:result.ignored,observedSelfFundedBuys:result.observations.length});
+   windows.push({source:source.id,status:result.status,receipts:result.observedReceipts,unclassified:result.unclassified.length,ignored:result.ignored,observedSelfFundedBuys:result.observations.length,...(config.requireSignedMessages?{signedMessagesVerified:result.signedMessagesVerified}:{})});
    if(result.status==='observed-not-committed'&&witness)witness.windows.push({sourceId:source.id,window:result});
    if(result.status!=='observed-not-committed')return {...common,status:'blocked-unclassified',snapshotSlot:slot,asOf,windows,uniqueObservedWallets:0,screenedWallets:0};
   }

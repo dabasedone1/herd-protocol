@@ -86,7 +86,7 @@ export async function observeRankedDevnetWallets(path,config,{asOf,excludedWalle
  const wallets=start.queue.slice(0,limit).map(r=>r.wallet),priorWatermark=Math.max(...start.checkpoints.map(r=>r.watermark));
  const out=await observeDevnetWalletBalances({network:'devnet',mode:'read-only',asOf,priorWatermark,wallets,minimumBalanceLamports,call,clock});
  const end=rank();
- check(JSON.stringify(start.checkpoints)===JSON.stringify(end.checkpoints)&&JSON.stringify(start.queue.slice(0,limit))===JSON.stringify(end.queue.slice(0,limit)),'Discovery changed during observation; discard results');
+ check(JSON.stringify(start.indexCheckpoint)===JSON.stringify(end.indexCheckpoint)&&JSON.stringify(start.checkpoints)===JSON.stringify(end.checkpoints)&&JSON.stringify(start.queue.slice(0,limit))===JSON.stringify(end.queue.slice(0,limit)),'Discovery changed during observation; discard results');
  return {...out,rankedObservations:start.queue.length,deferredObservations:start.queue.length-wallets.length,sourceCheckpoints:start.checkpoints};
 }
 
