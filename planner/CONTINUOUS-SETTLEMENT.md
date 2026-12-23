@@ -180,3 +180,25 @@ delivery/reward replay tests exercise the pending-to-complete transition.
 The caller must retain the plan/witness pins separately; this local review
 does not independently authenticate their source, prove complete history,
 or authorize signing or production use.
+
+The optional durable progress store uses a dedicated private directory
+outside the repository and the receipt journals. Initialize with a separately
+retained expected opening digest; advance under an exclusive local writer
+lock with both separately retained current and next digests. Committed
+bytes are retained on rejected transitions and an interrupted temporary
+write blocks read/advance. An uncertain commit is idempotent only when the
+stored checkpoint is the exact expected next digest, linked to the requested
+prior digest, and still matches a fresh review of the paired receipt sources.
+A duplicate writer cannot append another transition. This is a local
+read-only witness, not a signer/process lock for the production engine.
+
+Private candidate funding and delivery can consume that store using
+`combinedProgressStore: {directory, expectedPlanDigest, expectedCurrentDigest}`
+instead of the in-memory progress guard. They re-review the exact stored
+checkpoint and report only its digests and count-only accounting; the path
+and receipt rows do not leave the private review. Both forms cannot be used
+together. No capacity is released and no recipient RPC is made when ceilings
+remain held. The historical paired test verifies private-file restart,
+concurrent writers, stale/incorrect pins, restored bytes, hard links and
+interrupted writes, using actual signed historical receipts and synthetic
+RPC opening/index/snapshot evidence.

@@ -32,13 +32,14 @@ export function combinedProgressPlanDigest(input){
  return hash({schema:1,acquisitionDigest,opening,manifests:rounds.map(r=>reservedSettlementManifestDigest(r.manifest)),scenarioDigest});
 }
 const witnessKeys=['schema','network','mode','planDigest','previousDigest','pair','mixed','holder','rounds','matchedAcquisitionReceipts','matchedSettlementReceipts','retainedNativeLamports','reservedInventoryRaw','digest'];
-function validatedPrior(p,expected){
+export function validateCombinedProgressWitness(p,expected){
  check(keys(p,witnessKeys)&&p.schema===1&&p.network==='devnet'&&p.mode==='read-only'&&hex(p.planDigest)&&(p.previousDigest===null||hex(p.previousDigest))&&hex(expected)&&p.digest===expected,'Independent prior combined progress witness required');
  const {digest,...body}=p;
  check(hash(body)===digest,'Prior combined progress digest mismatch');
  check(keys(p.pair,['mixedChecksum','holderChecksum','watermark','asOf'])&&hex(p.pair.mixedChecksum)&&hex(p.pair.holderChecksum)&&nat(p.pair.watermark)&&nat(p.pair.asOf),'Invalid prior pair checkpoint');
  for(const x of [p.mixed,p.holder])check(keys(x,['configDigest','receiptCount','receiptPrefixDigest'])&&hex(x.configDigest)&&nat(x.receiptCount)&&x.receiptCount<=10000&&hex(x.receiptPrefixDigest),'Invalid prior receipt prefix');
  check(Array.isArray(p.rounds)&&p.rounds.length>0&&p.rounds.length<=128&&p.rounds.every(r=>keys(r,['manifestDigest','digest','previousDigest','observedAt','matchedReceiptCount'])&&hex(r.manifestDigest)&&hex(r.digest)&&(r.previousDigest===null||hex(r.previousDigest))&&nat(r.observedAt)&&nat(r.matchedReceiptCount)),'Invalid prior window checkpoints');
+ check([p.retainedNativeLamports,p.reservedInventoryRaw].every(n=>typeof n==='string'&&/^(0|[1-9][0-9]{0,24})$/.test(n)),'Invalid retained witness amounts');
  check(nat(p.matchedAcquisitionReceipts)&&p.matchedAcquisitionReceipts<=1&&nat(p.matchedSettlementReceipts)&&p.matchedSettlementReceipts===p.rounds.reduce((n,r)=>n+r.matchedReceiptCount,0),'Invalid prior matched receipt counts');
  return p;
 }
@@ -51,7 +52,7 @@ function roundCheckpoint({checkpoint:c}){return {manifestDigest:c.manifestDigest
 export async function reviewCombinedProgress({reviewInput,expectedPlanDigest,prior=null,expectedPriorDigest=null}){
  const input=structuredClone(reviewInput),old=structuredClone(prior);
  check(hex(expectedPlanDigest)&&combinedProgressPlanDigest(input)===expectedPlanDigest,'Independent fixed combined plan pin mismatch');
- if(old!==null){validatedPrior(old,expectedPriorDigest);check(old.planDigest===expectedPlanDigest,'Combined cohort plan changed across restart')}
+ if(old!==null){validateCombinedProgressWitness(old,expectedPriorDigest);check(old.planDigest===expectedPlanDigest,'Combined cohort plan changed across restart')}
  else check(expectedPriorDigest===null,'Missing prior progress witness');
  const review=await reviewCombinedHistoricalReservation(input),{mixed,holder,report}=await readAlignedObservationEvidence(input.paired),pair=input.expectedPair;
  check(mixed.checksum===pair.mixedChecksum&&holder.checksum===pair.holderChecksum&&report.watermark===pair.watermark&&report.asOf===pair.asOf,'Combined progress paired checkpoint changed');

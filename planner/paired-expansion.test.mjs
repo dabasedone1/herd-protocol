@@ -2,7 +2,7 @@
 // placeholder DAMM account, anchor rows and closing snapshots are fixtures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync,writeFileSync,linkSync,unlinkSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,writeFileSync,linkSync,unlinkSync,existsSync,statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TESTNET,TEST_RECEIPTS} from '../analytics.mjs';
@@ -399,6 +399,18 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const priorProgress={expectedPlanDigest:fixedPlan,prior:progressOpening.witness,expectedPriorDigest:progressOpening.witness.digest};
  assert.equal((await reviewCombinedProgress({reviewInput:splitInput,...priorProgress})).replayed,true);
  await assert.rejects(reviewCombinedProgress({reviewInput:splitInput,...priorProgress,expectedPriorDigest:'0'.repeat(64)}),/Independent prior/);
+ const {initializeCombinedProgressStore,readCombinedProgressStore,advanceCombinedProgressStore}=await import('./combined-progress-store.mjs');
+ const progressDir=mkdtempSync(join(root,'combined-progress-')),progressFile=join(progressDir,'combined-progress-readonly.json');
+ const openingPins={reviewInput:splitInput,expectedPlanDigest:fixedPlan,expectedOpeningDigest:progressOpening.witness.digest};
+ await assert.rejects(initializeCombinedProgressStore(progressDir,{...openingPins,expectedOpeningDigest:'0'.repeat(64)}),/opening combined progress digest mismatch/);
+ assert(!existsSync(progressFile));
+ await assert.rejects(initializeCombinedProgressStore(splitInput.paired.mixedDir,openingPins),/separate from source journals/);
+ const durableOpening=await initializeCombinedProgressStore(progressDir,openingPins);
+ assert.deepEqual(durableOpening.witness,progressOpening.witness);assert.equal(statSync(progressFile).mode&0o777,0o600);
+ await assert.rejects(initializeCombinedProgressStore(progressDir,openingPins),/already exists/);
+ const openingBytes=readFileSync(progressFile);
+ assert.equal((await readCombinedProgressStore(progressDir,{reviewInput:splitInput,expectedPlanDigest:fixedPlan,expectedCurrentDigest:progressOpening.witness.digest})).replayed,true);
+
 
  splitReward.current=calculateReservedReviewCheckpoint({manifest:rewardManifest,expectedDigest:splitReward.digest,observations:[observations[1]],observedAt:reward.time,previousCheckpoint:splitReward.initial});
  appendReservedReviewObservations(splitReward.dir,{manifest:rewardManifest,expectedDigest:splitReward.digest,expectedCurrentCheckpoint:splitReward.initial,expectedNextCheckpoint:splitReward.current,observedAt:reward.time,addedObservations:[observations[1]]});
@@ -409,6 +421,27 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(completedProgress.witness.previousDigest,progressOpening.witness.digest);assert.equal(completedProgress.witness.matchedSettlementReceipts,2);assert.equal(completedProgress.witness.retainedNativeLamports,progressOpening.witness.retainedNativeLamports);assert.equal(completedProgress.retryAuthorized,false);
  const completedPins={expectedPlanDigest:fixedPlan,prior:completedProgress.witness,expectedPriorDigest:completedProgress.witness.digest};
  assert.equal((await reviewCombinedProgress({reviewInput:finishedInput,...completedPins})).replayed,true);
+ const advancePins={reviewInput:finishedInput,expectedPlanDigest:fixedPlan,expectedCurrentDigest:progressOpening.witness.digest,expectedNextDigest:completedProgress.witness.digest};
+ await assert.rejects(advanceCombinedProgressStore(progressDir,{...advancePins,expectedNextDigest:'0'.repeat(64)}),/next combined progress digest mismatch/);
+ assert.deepEqual(readFileSync(progressFile),openingBytes);
+ const concurrent=await Promise.allSettled([advanceCombinedProgressStore(progressDir,advancePins),advanceCombinedProgressStore(progressDir,advancePins)]);
+ assert.equal(concurrent.filter(r=>r.status==='fulfilled'&&!r.value.replayed).length,1);
+ for(const result of concurrent)if(result.status==='rejected')assert.equal(result.reason.code,'EEXIST');
+ const durableBytes=readFileSync(progressFile),currentStorePins={reviewInput:finishedInput,expectedPlanDigest:fixedPlan,expectedCurrentDigest:completedProgress.witness.digest};
+ assert.equal((await advanceCombinedProgressStore(progressDir,advancePins)).replayed,true);assert.deepEqual(readFileSync(progressFile),durableBytes);
+ await assert.rejects(readCombinedProgressStore(progressDir,{...currentStorePins,expectedCurrentDigest:progressOpening.witness.digest}),/Independent prior/);
+ writeFileSync(progressFile,openingBytes);
+ await assert.rejects(readCombinedProgressStore(progressDir,currentStorePins),/Independent prior/);
+ writeFileSync(progressFile,durableBytes);
+ linkSync(progressFile,progressFile+'.alias');
+ await assert.rejects(readCombinedProgressStore(progressDir,currentStorePins),/unlinked cursor journal/);
+ unlinkSync(progressFile+'.alias');
+ writeFileSync(progressFile+'.tmp','interrupted',{mode:0o600});
+ await assert.rejects(readCombinedProgressStore(progressDir,currentStorePins),/Interrupted/);
+ await assert.rejects(advanceCombinedProgressStore(progressDir,advancePins),/Interrupted/);
+ assert.deepEqual(readFileSync(progressFile),durableBytes);unlinkSync(progressFile+'.tmp');
+ assert.deepEqual((await readCombinedProgressStore(progressDir,currentStorePins)).witness,completedProgress.witness);
+
  await assert.rejects(reviewCombinedProgress({reviewInput:splitInput,...completedPins}),/checkpoint mismatch or rollback/);
  // Even an independently re-pinned replacement plan is not the continuation.
  const alternative=combinedProgressPlanDigest(combinedInput);
@@ -568,6 +601,13 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const progressGuard={...priorProgress,expectedCurrentDigest:completedProgress.witness.digest};
  const splitFundingInput={...strictInput,reservationReview:{...strictInput.reservationReview,reservation:splitReservation()},combinedProgressReview:progressGuard};
  const splitFunding=await reviewStagedReservedAlignedFunding(splitFundingInput,transfer);
+ const storeGuard={directory:progressDir,expectedPlanDigest:fixedPlan,expectedCurrentDigest:completedProgress.witness.digest};
+ const storedFundingInput={...splitFundingInput,combinedProgressReview:undefined,combinedProgressStore:storeGuard};
+ const storedFunding=await reviewStagedReservedAlignedFunding(storedFundingInput,transfer);
+ assert.equal(storedFunding.combinedProgressStoreVerified,true);assert.equal(storedFunding.combinedProgressDigest,completedProgress.witness.digest);assert.equal(storedFunding.observationTokenCeiling,0);assert(!JSON.stringify(storedFunding).includes(progressDir));
+ await assert.rejects(reviewStagedReservedAlignedFunding({...storedFundingInput,combinedProgressStore:{...storeGuard,expectedCurrentDigest:progressOpening.witness.digest}},transfer),/Independent prior/);
+ await assert.rejects(reviewStagedReservedAlignedFunding({...storedFundingInput,combinedProgressReview:progressGuard},transfer),/do not mix progress guard forms/);
+
  assert.equal(splitFunding.combinedProgressDigest,completedProgress.witness.digest);assert.equal(splitFunding.combinedProgressPlanDigest,fixedPlan);
  await assert.rejects(reviewStagedReservedAlignedFunding({...splitFundingInput,combinedProgressReview:{...progressGuard,expectedCurrentDigest:'0'.repeat(64)}},transfer),/current combined progress digest mismatch/);
  assert.deepEqual(splitFunding.combinedRewardCohort,finished.rewardCohort);assert.deepEqual(splitFunding.combinedLaunchReference,finished.launchReference);assert.equal(splitFunding.combinedSettlementWindowCount,2);assert.equal(splitFunding.combinedCompletedSettlementWindowCount,2);assert.equal(splitFunding.observationTokenCeiling,0);assert.equal(splitFunding.retainedCombinedNativeCeilingLamports,strictFunding.retainedCombinedNativeCeilingLamports);
@@ -581,8 +621,8 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const lessDelivery={...buyManifest,deliveryReserveLamports:'760874',reviewedNativeCeilingLamports:'1621749'};
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,acquisitionReview:{...strictInput.acquisitionReview,manifest:lessDelivery,expectedDigest:buybackReservationDigest(lessDelivery)}},transfer),/protected delivery reserve shortfall/);
  let candidateCalls=0;
- const noNewDelivery=await reviewStagedReservedFundedObservation({...splitFundingInput,limit:1,assumedFeePerWalletLamports:'6400',clock:()=>strictInput.asOf,call:()=>{candidateCalls++;throw Error('No recipient RPC while full ceilings retained')}},transfer);
- assert.equal(noNewDelivery.combinedProgressDigest,completedProgress.witness.digest);assert.deepEqual(noNewDelivery.combinedRewardCohort,combined.rewardCohort);assert.deepEqual(noNewDelivery.combinedLaunchReference,combined.launchReference);assert.equal(noNewDelivery.combinedAcquisitionReview,true);assert.equal(noNewDelivery.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(noNewDelivery.illustrativeWalletCeiling,0);assert.equal(noNewDelivery.readCalls,0);assert.equal(candidateCalls,0);
+ const noNewDelivery=await reviewStagedReservedFundedObservation({...storedFundingInput,limit:1,assumedFeePerWalletLamports:'6400',clock:()=>strictInput.asOf,call:()=>{candidateCalls++;throw Error('No recipient RPC while full ceilings retained')}},transfer);
+ assert.equal(noNewDelivery.combinedProgressStoreVerified,true);assert.equal(noNewDelivery.combinedProgressDigest,completedProgress.witness.digest);assert.deepEqual(noNewDelivery.combinedRewardCohort,combined.rewardCohort);assert.deepEqual(noNewDelivery.combinedLaunchReference,combined.launchReference);assert.equal(noNewDelivery.combinedAcquisitionReview,true);assert.equal(noNewDelivery.retainedCombinedNativeCeilingLamports,'5828150');assert.equal(noNewDelivery.illustrativeWalletCeiling,0);assert.equal(noNewDelivery.readCalls,0);assert.equal(candidateCalls,0);
  assert.equal(noNewDelivery.reservationReleaseAuthorized,false);assert.equal(noNewDelivery.retryAuthorized,false);assert.equal(noNewDelivery.paymentAuthorized,false);
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,deliveryScope,deliveryPath},transfer),/signed-message mode mismatch/);
  const tamperDb=new DatabaseSync(strictDeliveryPath);try{tamperDb.prepare('UPDATE receipts SET raw_receipt_digest=?').run('0'.repeat(64))}finally{tamperDb.close()}
