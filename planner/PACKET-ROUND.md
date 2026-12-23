@@ -174,5 +174,24 @@ message digests. It tests altered amounts, unexpected instructions, account
 flags, fee ceiling, duplicate envelopes, stale pins and partial durable
 journal restart. It uses archived signature references as identifiers;
 this is not a mechanism to assign new signatures or authorize future
-payments. ATA derivation, fresh blockhash, real recipient eligibility,
-actual fees, complete history and independent finality remain unverified.
+payments. Fresh blockhash, real recipient eligibility, actual fees, complete
+history and independent finality remain unverified. See below for the narrow
+offline ATA comparison.
+
+### Offline canonical destination comparison
+
+Pinned delivery envelopes and their matching receipt shapes now independently
+recompute classic SPL Token associated addresses from the wallet, token
+program, mint and canonical program-derived-address bump. A different
+destination does not pass even when the manifest and wire digest are
+recomputed together. Strict delivery exclusion admission additionally
+checks those addresses before writing new observations. This is a narrow
+read-only implementation with no SDK or signer dependency; noncanonical
+or exceptional curve encodings stop review. It does not cover Token-2022
+or non-ATA delivery modes. Previous receipt-only manifests are unchanged.
+The test compares the calculation with 26 classic-token ATA creates in the
+historical signed operator export plus a separate modular square-root
+reference over deterministic synthetic point encodings. No new transaction
+is constructed. The aggregate paired funding flag refers only to reserved
+envelope destinations, not new candidate accounts, rent, eligibility, blockhash
+freshness, RPC completeness, authenticated custody, or independent review.

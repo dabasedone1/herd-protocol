@@ -59,7 +59,7 @@ function reviewCampaignEnvelopes(input,strict){
   const r=reviewReservedUnsignedMessages({manifest,expectedDigest:reservedSettlementManifestDigest(manifest),messages});
   packets+=r.reservationCount;deliveries+=r.deliveryRecipients;rewards+=r.rewardRecipients;maxBytes=Math.max(maxBytes,r.maxPacketBytes);
  }
- return {pairedUnsignedEnvelopeReview:true,pairedUnsignedPacketCount:packets,pairedUnsignedDeliveryRecipients:deliveries,pairedUnsignedRewardRecipients:rewards,pairedUnsignedMaxPacketBytes:maxBytes,feeQuoteVerified:false,blockhashFreshnessVerified:false,ataDerivationVerified:false};
+ return {pairedUnsignedEnvelopeReview:true,pairedUnsignedPacketCount:packets,pairedUnsignedDeliveryRecipients:deliveries,pairedUnsignedRewardRecipients:rewards,pairedUnsignedMaxPacketBytes:maxBytes,feeQuoteVerified:false,blockhashFreshnessVerified:false,pairedReservedAtaDerivationVerified:deliveries>0};
 }
 export async function reviewReservedPairedObservations({reservation,paired,expectedPair}){
  const input=structuredClone(reservation),scope=structuredClone(paired),pin=structuredClone(expectedPair);

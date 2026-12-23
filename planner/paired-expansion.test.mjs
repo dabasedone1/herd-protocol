@@ -276,7 +276,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const strictPair={mixedChecksum:strictM.checksum,holderChecksum:strictH.checksum,watermark:third.watermark,asOf:third.asOf};
  const strictReview=await reviewReservedPairedObservations({reservation,paired:pair,expectedPair:strictPair});
  assert.equal(strictReview.pairedSignedPaymentReceipts,2);assert.equal(strictReview.pairedUnsignedPacketCount,2);assert.equal(strictReview.pairedUnsignedMaxPacketBytes,439);
- assert.equal(strictReview.feeQuoteVerified,false);assert.equal(strictReview.blockhashFreshnessVerified,false);
+ assert.equal(strictReview.pairedReservedAtaDerivationVerified,true);assert.equal(strictReview.feeQuoteVerified,false);assert.equal(strictReview.blockhashFreshnessVerified,false);
  for(const groups of [undefined,null,[],[[]],[[unsignedMessages[0],unsignedMessages[0]]]]){
   await assert.rejects(reviewReservedPairedObservations({reservation:{...reservation,unsignedMessagesByRound:groups},paired:pair,expectedPair:strictPair}),/Complete|repeated/);
  }
@@ -366,7 +366,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  }
  const strictInput={...candidateInput(),...pair,deliveryScope:strictDeliveryScope,deliveryPath:strictDeliveryPath,reservationReview:{reservation,expectedPair:strictPair,expectedDeliveryRevision:strictDeliveryPin}};
  const strictFunding=await reviewStagedReservedAlignedFunding(strictInput,transfer);
- assert.equal(strictFunding.pairedUnsignedEnvelopeReview,true);assert.equal(strictFunding.pairedUnsignedPacketCount,2);assert.equal(strictFunding.observedDeliveredRaw,'10000000');assert.equal(strictFunding.missingDeliveryExclusions,0);assert.equal(strictFunding.eligibleRecipients,0);assert.equal(strictFunding.transactionsSent,0);
+ assert.equal(strictFunding.pairedReservedAtaDerivationVerified,true);assert.equal(strictFunding.pairedUnsignedEnvelopeReview,true);assert.equal(strictFunding.pairedUnsignedPacketCount,2);assert.equal(strictFunding.observedDeliveredRaw,'10000000');assert.equal(strictFunding.missingDeliveryExclusions,0);assert.equal(strictFunding.eligibleRecipients,0);assert.equal(strictFunding.transactionsSent,0);
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,deliveryScope,deliveryPath},transfer),/signed-message mode mismatch/);
  const tamperDb=new DatabaseSync(strictDeliveryPath);try{tamperDb.prepare('UPDATE receipts SET raw_receipt_digest=?').run('0'.repeat(64))}finally{tamperDb.close()}
  const badPin=readDeliveryExclusions(strictDeliveryPath,strictDeliveryScope).revision;assert.notEqual(badPin,strictDeliveryPin);

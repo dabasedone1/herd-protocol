@@ -1,6 +1,7 @@
 // Offline shape comparison only, shared between unsigned and existing signed
 // settlement observations. The caller must separately validate canonical wire
 // encoding and pin the reservation. Not instructions for a signer.
+import {assertCanonicalTokenAta} from './canonical-ata.mjs';
 const SYSTEM='11111111111111111111111111111111',TOKEN='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',ATA='ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',CB='ComputeBudget111111111111111111111111111111';
 const B58='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -19,7 +20,7 @@ export function checkSettlementMessageShape(msg,scope,e){
  check(Array.isArray(msg?.accountKeys)&&Array.isArray(msg.instructions),'Missing settlement message');
  const expected=new Map([[treasury,true],[SYSTEM,false]]),add=(k,w)=>{check(!expected.has(k),'Aliased settlement message account');expected.set(k,w)};
  let count=0;const seen=new Set(),created=new Set(),compute=new Map();
- if(drop){add(TOKEN,false);add(ATA,false);add(mint,false);add(source,true);for(const r of e.recipients){add(r.wallet,false);add(r.destination,true)}}
+ if(drop){add(TOKEN,false);add(ATA,false);add(mint,false);add(source,true);for(const r of e.recipients){assertCanonicalTokenAta(r.wallet,mint,r.destination);add(r.wallet,false);add(r.destination,true)}}
  else for(const r of e.payments)add(r.wallet,true);
  const destinations=new Map((drop?e.recipients:e.payments).map(r=>[drop?r.destination:r.wallet,r]));
  for(const ix of msg.instructions){

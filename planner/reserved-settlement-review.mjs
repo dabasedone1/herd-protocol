@@ -122,5 +122,5 @@ export function reviewReservedUnsignedMessages({manifest,expectedDigest,messages
   if(r.expectation.kind==='delivery')deliveries+=n;else rewards+=n;
   seen.add(r.id);maxPacketBytes=Math.max(maxPacketBytes,wire.packetBytes);
  }
- return {network:'devnet',mode:'read-only',status:'pinned-unsigned-message-shapes-matched-not-authorization',reservationCount:seen.size,deliveryRecipients:deliveries,rewardRecipients:rewards,maxPacketBytes,feeQuoteVerified:false,ataDerivationVerified:false,blockhashFreshnessVerified:false,eligibleRecipients:0,paymentAuthorized:false,spendableLamports:'0',transactionsSent:0};
+ return {network:'devnet',mode:'read-only',status:'pinned-unsigned-message-shapes-matched-not-authorization',reservationCount:seen.size,deliveryRecipients:deliveries,rewardRecipients:rewards,maxPacketBytes,feeQuoteVerified:false,ataDerivationVerified:deliveries>0,blockhashFreshnessVerified:false,eligibleRecipients:0,paymentAuthorized:false,spendableLamports:'0',transactionsSent:0};
 }

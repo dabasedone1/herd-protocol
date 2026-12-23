@@ -363,5 +363,6 @@ The paired join checks the complete envelope shape and size and separately
 reconciles extant signed receipts; the funding comparison carries only the
 aggregate packet count and maximum size. These are offline reviews of
 archived/fixture envelopes, not authenticated current fee quotes, blockhash
-freshness, ATA derivation, signatures or eligibility. Unknown reservations
+freshness, prospective signatures or eligibility. Classic-token ATA
+derivation is checked locally for the reserved envelope addresses only. Unknown reservations
 remain held in full. Keep all envelope contents private.

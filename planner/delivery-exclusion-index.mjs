@@ -4,6 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {openSync,closeSync,lstatSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {verifyParsedSignedMessage} from './signed-message-audit.mjs';
+import {assertCanonicalTokenAta} from './canonical-ata.mjs';
 import {auditDropPacket} from './drop-receipt-evidence.mjs';
 import {readFixedDeliveryObservation} from './buyback-delivery-evidence.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -59,6 +60,7 @@ export function reviewDeliveryObservation(input,r,sourceKind){
   const destination=ix.parsed?.info?.destination,owner=byIndex.get(positions.get(destination))?.owner;
   check(valid(destination)&&valid(owner),'Missing delivery destination/owner');return {wallet:owner,destination};
  });
+ if(s.requireSignedMessages)for(const r of recipients)assertCanonicalTokenAta(r.wallet,s.mint,r.destination);
  const audit=auditDropPacket({network:'devnet',receipt:t,scope:{payer:s.payer,treasury:s.treasury,source:s.source,mint:s.mint,recipients}});
  check(audit.recipientCount===recipients.length,'Delivery count mismatch');
  return {signature:r.signature,slot:r.slot,time:r.time,sourceKind,recipients:recipients.sort((a,b)=>sort(a.wallet,b.wallet)),feeLamports:audit.feeLamports,rentLamports:audit.rentLamports,receiptFingerprint:hash(t),...(signed?{signedMessageDigest:signed.messageDigest,rawReceiptDigest:createHash('sha256').update(JSON.stringify(t)).digest('hex')}:{}),rawReceiptSourceAuthenticated:false,transactionsSent:0};

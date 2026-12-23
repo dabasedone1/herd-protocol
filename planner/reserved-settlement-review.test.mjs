@@ -63,7 +63,7 @@ test('archived delivery and reward unsigned envelopes bind exact account flags, 
   return {reservationId:r.id,envelope:{version:x.tx.version,transaction:{message:structuredClone(x.tx.transaction.message),signatures:['1'.repeat(64)]}}};
  });
  const pin=reservedSettlementManifestDigest(m),review=(manifest=m,rows=messages,expectedDigest=pin)=>reviewReservedUnsignedMessages({manifest,messages:rows,expectedDigest});
- assert.deepEqual(review(),{network:'devnet',mode:'read-only',status:'pinned-unsigned-message-shapes-matched-not-authorization',reservationCount:2,deliveryRecipients:1,rewardRecipients:1,maxPacketBytes:439,feeQuoteVerified:false,ataDerivationVerified:false,blockhashFreshnessVerified:false,eligibleRecipients:0,paymentAuthorized:false,spendableLamports:'0',transactionsSent:0});
+ assert.deepEqual(review(),{network:'devnet',mode:'read-only',status:'pinned-unsigned-message-shapes-matched-not-authorization',reservationCount:2,deliveryRecipients:1,rewardRecipients:1,maxPacketBytes:439,feeQuoteVerified:false,ataDerivationVerified:true,blockhashFreshnessVerified:false,eligibleRecipients:0,paymentAuthorized:false,spendableLamports:'0',transactionsSent:0});
  assert.equal(audit(m,o,pin).matchedReceiptCount,2);
  const bad=structuredClone(m);bad.reservations[0].expectedMessageDigest='a'.repeat(64);assert.throws(()=>audit(bad,o),/pinned unsigned envelope/);assert.throws(()=>review(bad),/manifest pin/);
  assert.throws(()=>review(m,messages.slice(0,1)),/Complete/);assert.throws(()=>review(m,[messages[0],messages[0]]),/repeated/);
@@ -83,5 +83,14 @@ test('archived delivery and reward unsigned envelopes bind exact account flags, 
   const n=structuredClone(m),rows=structuredClone(messages);mutate(rows[i].envelope.transaction);
   assert.throws(()=>{const wire=measureParsedUnsignedMessage(rows[i].envelope);n.reservations[i].expectedMessageDigest=wire.messageDigest;n.reservations[i].maxPacketBytes=wire.packetBytes;review(n,rows,reservedSettlementManifestDigest(n))});
  }
+ // Even when a wrong destination and its altered message are re-pinned
+ // together, an independently computed canonical ATA comparison rejects it.
+ const wrong=structuredClone(m),rows=structuredClone(messages),old=wrong.reservations[0].expectation.recipients[0].destination,replacement='1'.repeat(31)+'2';
+ wrong.reservations[0].expectation.recipients[0].destination=replacement;
+ const msg=rows[0].envelope.transaction.message;
+ msg.accountKeys.find(k=>k.pubkey===old).pubkey=replacement;
+ for(const ix of msg.instructions){const i=ix.parsed?.info;if(i?.account===old)i.account=replacement;if(i?.destination===old)i.destination=replacement;}
+ const wire=measureParsedUnsignedMessage(rows[0].envelope);wrong.reservations[0].expectedMessageDigest=wire.messageDigest;
+ assert.throws(()=>review(wrong,rows,reservedSettlementManifestDigest(wrong)),/canonical classic-token associated account/);
  const low=structuredClone(m);low.reservations[0].expectation.maxFeeLamports='1400';assert.throws(()=>review(low,messages,reservedSettlementManifestDigest(low)),/priority fee/);
 });
