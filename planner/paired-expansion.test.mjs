@@ -255,6 +255,11 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const {calculateReservedReviewCheckpoint,initializeReservedReviewJournal,appendReservedReviewObservations}=await import('./reserved-settlement-checkpoint.mjs');
  const scope={network:'devnet',mode:'read-only',mint,treasury,source},budget={rewardPrincipalLamports:'4200000',rewardFeeLamports:'6400',airdropDeliveryLamports:'760875',inventoryRaw:'10000000'};
  const manifest={scope,windowId:'archive-fixture-round',opening:budget,priorReceiptSignatures:[],priorDeliveredWallets:[],reservations:[{id:'delivery',maxPacketBytes:439,expectation:delivery},{id:'reward',maxPacketBytes:269,expectation:payment}]};
+ const unsignedMessages= [drop,reward].map((o,i)=>{
+  const r=manifest.reservations[i],wire=verifyParsedSignedMessage(o.tx);
+  r.expectedMessageDigest=wire.messageDigest;r.maxPacketBytes=wire.packetBytes;
+  return {reservationId:r.id,envelope:{version:o.tx.version,transaction:{signatures:['1'.repeat(64)],message:structuredClone(o.tx.transaction.message)}}};
+ });
  const manifestDigest=reservedSettlementManifestDigest(manifest),roundDir=mkdtempSync(join(root,'archive-reservation-'));
  const empty=calculateReservedReviewCheckpoint({manifest,expectedDigest:manifestDigest,observations:[],observedAt:drop.time,previousCheckpoint:null});
  initializeReservedReviewJournal(roundDir,{manifest,expectedDigest:manifestDigest,observedAt:drop.time,expectedOpeningCheckpoint:empty});
@@ -262,7 +267,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const checkpoint=calculateReservedReviewCheckpoint({manifest,expectedDigest:manifestDigest,observations,observedAt:reward.time,previousCheckpoint:empty});
  appendReservedReviewObservations(roundDir,{manifest,expectedDigest:manifestDigest,expectedCurrentCheckpoint:empty,expectedNextCheckpoint:checkpoint,observedAt:reward.time,addedObservations:observations});
  const descriptor={scope,campaignId:s.campaign,openingAt,opening:budget,priorReceiptSignatures:[],priorDeliveredWallets:[],rounds:[{manifest,checkpoint}]};
- const reservation={descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[roundDir]};
+ const reservation={descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[roundDir],unsignedMessagesByRound:[unsignedMessages]};
  const reviewed=await reviewReservedPairedSequence(proposal,chain,sequenceDigest,{reservation,expectedPair});
  // Join the exact same already-signed reservations to the stricter live-style
  // journals (their opening and RPC adapter are still synthetic).
@@ -270,7 +275,15 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const strictM=await readMixedCursorEvidence(pair.mixedDir,s),strictH=await readHolderCursorEvidence(pair.holderDir,s);
  const strictPair={mixedChecksum:strictM.checksum,holderChecksum:strictH.checksum,watermark:third.watermark,asOf:third.asOf};
  const strictReview=await reviewReservedPairedObservations({reservation,paired:pair,expectedPair:strictPair});
- assert.equal(strictReview.pairedSignedPaymentReceipts,2);assert.equal(strictReview.pairedMatchedPaymentReceipts,2);
+ assert.equal(strictReview.pairedSignedPaymentReceipts,2);assert.equal(strictReview.pairedUnsignedPacketCount,2);assert.equal(strictReview.pairedUnsignedMaxPacketBytes,439);
+ assert.equal(strictReview.feeQuoteVerified,false);assert.equal(strictReview.blockhashFreshnessVerified,false);
+ for(const groups of [undefined,null,[],[[]],[[unsignedMessages[0],unsignedMessages[0]]]]){
+  await assert.rejects(reviewReservedPairedObservations({reservation:{...reservation,unsignedMessagesByRound:groups},paired:pair,expectedPair:strictPair}),/Complete|repeated/);
+ }
+ const alteredMessages=structuredClone(reservation.unsignedMessagesByRound);
+ alteredMessages[0][0].envelope.transaction.message.recentBlockhash='1'.repeat(32);
+ await assert.rejects(reviewReservedPairedObservations({reservation:{...reservation,unsignedMessagesByRound:alteredMessages},paired:pair,expectedPair:strictPair}),/pinned message mismatch/);
+ assert.equal(strictReview.pairedMatchedPaymentReceipts,2);
  assert.equal(strictReview.transactionsSent,0);assert.equal(strictReview.rawReceiptSourceAuthenticated,false);
  await assert.rejects(reviewReservedPairedObservations({reservation,paired:pair,expectedPair:{...strictPair,mixedChecksum:expectedPair.mixedChecksum}}),/Independent paired checkpoint mismatch/);
 
@@ -353,7 +366,7 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  }
  const strictInput={...candidateInput(),...pair,deliveryScope:strictDeliveryScope,deliveryPath:strictDeliveryPath,reservationReview:{reservation,expectedPair:strictPair,expectedDeliveryRevision:strictDeliveryPin}};
  const strictFunding=await reviewStagedReservedAlignedFunding(strictInput,transfer);
- assert.equal(strictFunding.observedDeliveredRaw,'10000000');assert.equal(strictFunding.missingDeliveryExclusions,0);assert.equal(strictFunding.eligibleRecipients,0);assert.equal(strictFunding.transactionsSent,0);
+ assert.equal(strictFunding.pairedUnsignedEnvelopeReview,true);assert.equal(strictFunding.pairedUnsignedPacketCount,2);assert.equal(strictFunding.observedDeliveredRaw,'10000000');assert.equal(strictFunding.missingDeliveryExclusions,0);assert.equal(strictFunding.eligibleRecipients,0);assert.equal(strictFunding.transactionsSent,0);
  await assert.rejects(reviewStagedReservedAlignedFunding({...strictInput,deliveryScope,deliveryPath},transfer),/signed-message mode mismatch/);
  const tamperDb=new DatabaseSync(strictDeliveryPath);try{tamperDb.prepare('UPDATE receipts SET raw_receipt_digest=?').run('0'.repeat(64))}finally{tamperDb.close()}
  const badPin=readDeliveryExclusions(strictDeliveryPath,strictDeliveryScope).revision;assert.notEqual(badPin,strictDeliveryPin);
@@ -488,12 +501,18 @@ test('fixed signed anchor transcript rehearses a no-new-receipt indexed generati
  const {reservedSettlementManifestDigest}=await import('./reserved-settlement-review.mjs');
  const {calculateReservedReviewCheckpoint,initializeReservedReviewJournal}=await import('./reserved-settlement-checkpoint.mjs');
  const manifest={scope:scopeBase,windowId:'pending-fixture',opening:descriptor.opening,priorReceiptSignatures:[],priorDeliveredWallets:[],reservations:[{id:'delivery',maxPacketBytes:439,expectation:{kind:'delivery',signature:TEST_RECEIPTS.find(x=>x[0]==='airdrop')[1],notBefore:expectedPair.asOf,expiresAt:expectedPair.asOf+15000,maxFeeLamports:'7000',maxRentLamports:'755000',recipients:[{wallet:TESTNET.holders[0],destination:'E1jSU6bDYRBmJ9XnyG8rjjXsHKNGWJJDqfVnba8sLfUF'}]}}]};
+ const {verifyParsedSignedMessage}=await import('./signed-message-audit.mjs');
+ const archivedDelivery=txs.get(manifest.reservations[0].expectation.signature),wire=verifyParsedSignedMessage(archivedDelivery);
+ manifest.reservations[0].expectedMessageDigest=wire.messageDigest;manifest.reservations[0].maxPacketBytes=wire.packetBytes;
+ const unsignedMessagesByRound=[[{reservationId:'delivery',envelope:{version:archivedDelivery.version,transaction:{signatures:['1'.repeat(64)],message:structuredClone(archivedDelivery.transaction.message)}}}]];
  const pendingDir=mkdtempSync(join(root,'pending-')),manifestDigest=reservedSettlementManifestDigest(manifest);
  const pendingCheckpoint=calculateReservedReviewCheckpoint({manifest,expectedDigest:manifestDigest,observations:[],observedAt:expectedPair.asOf,previousCheckpoint:null});
  initializeReservedReviewJournal(pendingDir,{manifest,expectedDigest:manifestDigest,observedAt:expectedPair.asOf,expectedOpeningCheckpoint:pendingCheckpoint});
- const pending={...descriptor,rounds:[{manifest,checkpoint:pendingCheckpoint}]},pendingReservation={descriptor:pending,expectedDigest:reservedCampaignDigest(pending),roundDirectories:[pendingDir]};
+ const pending={...descriptor,rounds:[{manifest,checkpoint:pendingCheckpoint}]},pendingReservation={descriptor:pending,expectedDigest:reservedCampaignDigest(pending),roundDirectories:[pendingDir],unsignedMessagesByRound};
+ await assert.rejects(reviewStagedReservedPairedSequence(p,windows,sequencePin,{...input,reservationReview:{...input.reservationReview,reservation:{...pendingReservation,unsignedMessagesByRound:undefined}}},transfer),/Complete pinned unsigned envelopes/);
  const blocked=await reviewStagedReservedPairedSequence(p,windows,sequencePin,{...input,reservationReview:{...input.reservationReview,reservation:pendingReservation}},transfer);
- assert.equal(blocked.unresolvedReservationCount,1);assert.equal(blocked.reservationCoverageStatus,'unresolved-reservations-retained');
+ assert.equal(blocked.pairedUnsignedPacketCount,1);assert.equal(blocked.unresolvedReservationCount,1);
+assert.equal(blocked.reservationCoverageStatus,'unresolved-reservations-retained');
  assert.equal(blocked.retainedDeliveryCeilingLamports,'762000');assert.equal(blocked.retainedInventoryCeilingRaw,'10000000');assert.equal(blocked.observationTokenCeiling,0);
  assert.equal(blocked.spendableTokenAmount,'0');assert.equal(blocked.transactionsSent,0);
  assert.deepEqual(readFileSync(inventoryPath),stagedBytes);

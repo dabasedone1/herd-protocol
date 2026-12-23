@@ -350,3 +350,18 @@ delivery, the holder journal. No reservation is released and no transaction
 is authorized. Existing signed input bytes do not authenticate execution
 metadata, current custody, completeness or independent finality. The fixed
 archive test still uses synthetic closing snapshots/index membership.
+
+For strict paired reservation coverage, the private reservation input also
+supplies `unsignedMessagesByRound`: one array of {reservationId, envelope}
+records in descriptor round order. All nonempty rounds require every
+zero-signature envelope and its exact message digest/packet ceiling in the
+independently pinned manifests, even when a receipt is absent or unknown.
+No receipt-only fallback is allowed in strict mode. Empty campaigns need no
+envelopes. The legacy observation mode remains available to replay historical
+receipt-only campaigns; if it is supplied envelopes they are checked too.
+The paired join checks the complete envelope shape and size and separately
+reconciles extant signed receipts; the funding comparison carries only the
+aggregate packet count and maximum size. These are offline reviews of
+archived/fixture envelopes, not authenticated current fee quotes, blockhash
+freshness, ATA derivation, signatures or eligibility. Unknown reservations
+remain held in full. Keep all envelope contents private.

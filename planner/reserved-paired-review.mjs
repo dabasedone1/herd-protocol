@@ -2,6 +2,7 @@
 // pinned mixed/holder journal pair. No entitlement, release, retry or send.
 import {inspectReservedCampaign} from './reserved-campaign-review.mjs';
 import {readAlignedObservationEvidence} from './aligned-observation-review.mjs';
+import {reservedSettlementManifestDigest,reviewReservedUnsignedMessages} from './reserved-settlement-review.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -38,6 +39,28 @@ export function compareReservedPaymentEvidence({reserved,mixed,holder,openingAt,
  check(payments.every(o=>expected.has(o.signature)),'Unreserved paired payment');
  return reserved.length;
 }
+// A signed receipt alone does not prove its message was the reviewed unsigned
+// plan. Strict paired mode must also check every reserved envelope, including
+// those with no receipt yet. Manifest pins are already part of the independent
+// campaign commitment; envelopes remain private and contain zero signatures.
+function reviewCampaignEnvelopes(input,strict){
+ const rounds=input.descriptor.rounds,groups=input.unsignedMessagesByRound;
+ if(!strict&&groups===undefined)return {};
+ const evidence=groups===undefined&&rounds.length===0?[]:groups;
+ check(Array.isArray(evidence)&&evidence.length===rounds.length,'Complete pinned unsigned envelopes for every reservation round required');
+ let packets=0,deliveries=0,rewards=0,maxBytes=0,reviewBytes=0;
+ for(let i=0;i<rounds.length;i++){
+  const {manifest}=rounds[i],messages=evidence[i];
+  check(Array.isArray(messages)&&messages.length===manifest.reservations.length,'Complete pinned unsigned envelopes for every reservation round required');
+  for(const row of messages){
+   const length=Buffer.byteLength(JSON.stringify(row)??'');
+   reviewBytes+=length;check(length<=65536&&reviewBytes<=64*1024*1024,'Bounded private unsigned envelope evidence required');
+  }
+  const r=reviewReservedUnsignedMessages({manifest,expectedDigest:reservedSettlementManifestDigest(manifest),messages});
+  packets+=r.reservationCount;deliveries+=r.deliveryRecipients;rewards+=r.rewardRecipients;maxBytes=Math.max(maxBytes,r.maxPacketBytes);
+ }
+ return {pairedUnsignedEnvelopeReview:true,pairedUnsignedPacketCount:packets,pairedUnsignedDeliveryRecipients:deliveries,pairedUnsignedRewardRecipients:rewards,pairedUnsignedMaxPacketBytes:maxBytes,feeQuoteVerified:false,blockhashFreshnessVerified:false,ataDerivationVerified:false};
+}
 export async function reviewReservedPairedObservations({reservation,paired,expectedPair}){
  const input=structuredClone(reservation),scope=structuredClone(paired),pin=structuredClone(expectedPair);
  const {descriptor}=input;
@@ -53,6 +76,7 @@ export async function reviewReservedPairedObservations({reservation,paired,expec
   return result;
  };
  const {mixed,holder}=await read();
+ const envelopeReview=reviewCampaignEnvelopes(input,mixed.config.requireSignedMessages===true);
  // The paired journal may contain history before the campaign opening. Any earlier *observed* payments must nevertheless be represented
  // by the externally pinned history exclusions; do not drop them at a time
  // boundary and treat the same signature or wallet as fresh.
@@ -64,5 +88,5 @@ export async function reviewReservedPairedObservations({reservation,paired,expec
  const matched=compareReservedPaymentEvidence({reserved:first.receipts,mixed:mixed.observations,holder:holder.observations,openingAt:descriptor.openingAt,openingSlot:mixed.config.opening.slot,watermark:pin.watermark,asOf:pin.asOf,requireSignedMessages:mixed.config.requireSignedMessages===true});
  await read();
  check(eq(first,inspectReservedCampaign(input)),'Reservation evidence changed during paired review');
- return {...first.review,status:first.review.unresolvedReservationCount?'paired-unresolved-reservations-retained':'paired-reservation-observations-matched-not-authorization',pairedMatchedPaymentReceipts:matched,...(mixed.config.requireSignedMessages?{pairedSignedPaymentReceipts:matched}:{}),pairedWatermark:pin.watermark,pairedAsOf:pin.asOf,mixedChecksum:pin.mixedChecksum,holderChecksum:pin.holderChecksum};
+ return {...first.review,...envelopeReview,status:first.review.unresolvedReservationCount?'paired-unresolved-reservations-retained':'paired-reservation-observations-matched-not-authorization',pairedMatchedPaymentReceipts:matched,...(mixed.config.requireSignedMessages?{pairedSignedPaymentReceipts:matched}:{}),pairedWatermark:pin.watermark,pairedAsOf:pin.asOf,mixedChecksum:pin.mixedChecksum,holderChecksum:pin.holderChecksum};
 }
