@@ -6,7 +6,7 @@ import {replayMintObservations} from './mint-observation-ledger.mjs';
 import {fixedSelfPaidClaimScopes} from './fixed-self-paid-claims.mjs';
 import {validateSelfPaidClaimScope} from './self-paid-claim.mjs';
 import {validateDiscoveryScope} from './trader-discovery.mjs';
-import {auditFixedSignedMessages} from './signed-message-audit.mjs';
+import {auditFixedSignedMessages,verifyParsedSignedMessage} from './signed-message-audit.mjs';
 import {TESTNET,classifyTestFunding} from '../analytics.mjs';
 import {MANIFEST} from './export-known-devnet-receipts.mjs';
 const DIGEST='dcf6bc94b32a11a83b8612d06711feed1813f08446f181db20c6f76d129fed41';
@@ -31,8 +31,9 @@ export function anchorFactsDigest(tx){
 }
 // Input is explicitly already-reviewed endpoint evidence. This function does
 // not establish correctness or completeness of an arbitrary opening ledger.
-export function proposePairedOpening({network,mode,campaign,claimScopes,accounts,supplyAtomic,trackedOwners,knownTransactions,openingSlot,openingAsOf,treasuryLamports}){
+export function proposePairedOpening({network,mode,campaign,claimScopes,accounts,supplyAtomic,trackedOwners,knownTransactions,openingSlot,openingAsOf,treasuryLamports,requireSignedMessages=false}){
  check(network==='devnet'&&mode==='read-only'&&typeof campaign==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(campaign)&&nat(openingSlot)&&nat(openingAsOf),'Devnet read-only opening proposal only');
+ check(typeof requireSignedMessages==='boolean','Invalid opening signed-message mode');
  check(Array.isArray(claimScopes)&&claimScopes.length===2&&new Set(claimScopes.map(s=>s.route)).size===2,'Two pinned claim routes required');
  const scopes=claimScopes.map(validateSelfPaidClaimScope),dbc=scopes.find(s=>s.route==='dbc'),damm=scopes.find(s=>s.route==='damm');
  check(dbc&&damm&&dbc.mint===damm.mint&&dbc.treasury===damm.treasury&&dbc.baseReceiver===damm.baseReceiver,'Mismatched opening scope');
@@ -48,7 +49,8 @@ export function proposePairedOpening({network,mode,campaign,claimScopes,accounts
  for(const tx of [...knownTransactions].sort((a,b)=>a.slot-b.slot)){
   const digest=anchorFactsDigest(tx),signature=tx.transaction.signatures[0],names=keyList(tx);
   check(tx.slot<=openingSlot&&tx.blockTime*1000<=openingAsOf&&!seen.has(signature)&&!slots.has(tx.slot),'Ambiguous or out-of-scope historical anchor');seen.add(signature);slots.add(tx.slot);bySignature.set(signature,tx);
-  for(const address of names)latest.set(address,{address,signature,slot:tx.slot,time:tx.blockTime*1000,digest});
+  const signed=requireSignedMessages?{signedMessageDigest:verifyParsedSignedMessage(tx).messageDigest}:{};
+  for(const address of names)latest.set(address,{address,signature,slot:tx.slot,time:tx.blockTime*1000,digest,...signed});
  }
  for(const a of ledger.accounts){
   const tx=bySignature.get(latest.get(a.account)?.signature);check(tx,'Missing token endpoint receipt');
@@ -59,19 +61,19 @@ export function proposePairedOpening({network,mode,campaign,claimScopes,accounts
  const union=[...new Set([...mixedAddresses,...holderAddresses])],proofs=new Map();
  for(const k of union){
   const a=latest.get(k);check(a,'Missing historical anchor');const old=proofs.get(a.signature);
-  if(old)old.addresses.push(k);else proofs.set(a.signature,{signature:a.signature,slot:a.slot,time:a.time,digest:a.digest,addresses:[k]});
+  if(old)old.addresses.push(k);else proofs.set(a.signature,{signature:a.signature,slot:a.slot,time:a.time,digest:a.digest,...(requireSignedMessages?{signedMessageDigest:a.signedMessageDigest}:{}),addresses:[k]});
  }
  const anchorProofs=[...proofs.values()].sort((a,b)=>a.slot-b.slot).map(p=>({...p,addresses:p.addresses.sort()}));
  const last=knownTransactions.find(t=>t.slot===openingSlot);
  check(last&&last.blockTime*1000===openingAsOf,'Missing endpoint receipt clock');
  const lastKeys=keyList(last),ti=lastKeys.indexOf(treasury);
  check(ti>=0&&amount(last.meta.postBalances[ti])===amount(treasuryLamports),'Opening treasury endpoint mismatch');
- const common={network,mode,campaign,supplyAtomic:ledger.supplyAtomic,limits:{pageSize:100,maxPages:4,maxReceipts:200}};
+ const common={network,mode,campaign,supplyAtomic:ledger.supplyAtomic,limits:{pageSize:100,maxPages:4,maxReceipts:200},...(requireSignedMessages?{requireSignedMessages:true}:{})};
  const mixed={...common,claimScopes:structuredClone(scopes),opening:{slot:openingSlot,treasuryLamports:amount(treasuryLamports),inventoryRaw:map.get(source).atomicAmount},anchors:anchors(mixedAddresses)};
  const holder={...common,mint,treasury,trackedOwners:[...trackedOwners],buyScopes:scopes.map(s=>validateDiscoveryScope({...s,decimals:6})),opening:{slot:openingSlot,asOf:openingAsOf,accounts:ledger.accounts},anchors:anchors(holderAddresses)};
  return {mixed,holder,anchorProofs,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,holdingAgeVerified:false,spendableLamports:'0',eligibleRecipients:0,transactionsSent:0};
 }
-export function deriveFixedPairedOpening(bundle){
+export function deriveFixedPairedOpening(bundle,{requireSignedMessages=false}={}){
  // Independently verify original signatures over the reconstructed signed input
  // bytes; metadata, history and finality remain operator-supplied.
  auditFixedSignedMessages(bundle);
@@ -85,6 +87,6 @@ export function deriveFixedPairedOpening(bundle){
  check(f.slot>last.slot&&f.blockTime>=last.blockTime&&classifyTestFunding(funding.signature,f),'Missing isolated funding boundary evidence');
  const pre=amount(f.meta.preBalances[keyList(f).indexOf(TESTNET.treasury)]),post=amount(last.meta.postBalances[keyList(last).indexOf(TESTNET.treasury)]);
  check(pre===post,'Historical treasury endpoint gap before isolated funding');
- const proposal=proposePairedOpening({network:scope.network,mode:scope.mode,campaign:'herdtest-fixed-observation',claimScopes:fixedSelfPaidClaimScopes(),accounts:ledger.accounts,supplyAtomic:scope.supplyAtomic,trackedOwners:TESTNET.holders,knownTransactions:[...analytics,f],openingSlot:f.slot,openingAsOf:f.blockTime*1000,treasuryLamports:amount(f.meta.postBalances[keyList(f).indexOf(TESTNET.treasury)])});
+ const proposal=proposePairedOpening({network:scope.network,mode:scope.mode,campaign:'herdtest-fixed-observation',claimScopes:fixedSelfPaidClaimScopes(),accounts:ledger.accounts,supplyAtomic:scope.supplyAtomic,trackedOwners:TESTNET.holders,knownTransactions:[...analytics,f],openingSlot:f.slot,openingAsOf:f.blockTime*1000,treasuryLamports:amount(f.meta.postBalances[keyList(f).indexOf(TESTNET.treasury)]),requireSignedMessages});
  return {...proposal,sourceDigest:digest,status:'operator-export-opening-proposal-not-authenticated'};
 }

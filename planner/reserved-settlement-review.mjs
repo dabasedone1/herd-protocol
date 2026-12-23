@@ -93,7 +93,7 @@ export function inspectReservedDevnetSettlements({manifest,expectedDigest,observ
    paid+=f.payments.length;actual.rewardPrincipalLamports+=amount(f.paidLamports);actual.rewardFeeLamports+=amount(f.transactionFeeLamports);
   }
   rows.push({reservationId:r.id,signature:o.signature,slot:o.slot,order:o.order,messageDigest:signed.messageDigest,packetBytes:signed.packetBytes,receiptDigest:digest(o)});
-  receipts.push({...f,order:o.order,receiptDigest:createHash('sha256').update(JSON.stringify(o.tx)).digest('hex')});
+  receipts.push({...f,order:o.order,signedMessageDigest:signed.messageDigest,receiptDigest:createHash('sha256').update(JSON.stringify(o.tx)).digest('hex')});
   seen.add(o.signature);lastSlot=o.slot;lastOrder=o.order;lastTime=time;
  }
  check(budgets.every(k=>actual[k]<=reserved[k]),'Observed receipt accounting exceeds reservation');

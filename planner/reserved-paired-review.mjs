@@ -16,7 +16,8 @@ function exact(o){
 // Internal projection comparison, only use after validating both durable sources.
 // Exact JSON RPC transaction digest is deliberately strict; a different encoding
 // or missing metadata is a mismatch requiring review, not normalized away.
-export function compareReservedPaymentEvidence({reserved,mixed,holder,openingAt,openingSlot,watermark,asOf}){
+export function compareReservedPaymentEvidence({reserved,mixed,holder,openingAt,openingSlot,watermark,asOf,requireSignedMessages=false}){
+ check(typeof requireSignedMessages==='boolean','Invalid reserved signed-message mode');
  check(nat(openingAt)&&nat(openingSlot)&&nat(watermark)&&watermark>openingSlot&&nat(asOf)&&asOf>=openingAt,'Invalid paired reservation review extent');
  const all=new Map(mixed.map(o=>[o.signature,o])),holders=new Map(holder.map(o=>[o.signature,o]));
  check(all.size===mixed.length&&holders.size===holder.length,'Duplicate paired observation');
@@ -27,9 +28,11 @@ export function compareReservedPaymentEvidence({reserved,mixed,holder,openingAt,
  for(const o of reserved){
   const m=all.get(o.signature);
   check(payment(o)&&hex(o.receiptDigest)&&o.time>=openingAt&&o.time<=asOf&&o.slot>openingSlot&&o.slot<=watermark&&m&&payment(m)&&eq(exact(o),exact(m)),'Reserved and mixed exact payment evidence mismatch');
+  if(requireSignedMessages)check(hex(o.signedMessageDigest)&&o.signedMessageDigest===m.signedMessageDigest,'Reserved and mixed signed message mismatch');
   if(o.kind==='expected-delivery'){
    const h=holders.get(o.signature);
    check(h&&['receiptDigest','slot','order','time'].every(k=>o[k]===h[k]),'Reserved delivery holder observation mismatch');
+   if(requireSignedMessages)check(h.signedMessageDigest===o.signedMessageDigest,'Reserved and holder signed message mismatch');
   }
  }
  check(payments.every(o=>expected.has(o.signature)),'Unreserved paired payment');
@@ -58,8 +61,8 @@ export async function reviewReservedPairedObservations({reservation,paired,expec
   check(priorReceipts.has(o.signature),'Prior paired payment missing from reservation history');
   if(o.kind==='expected-delivery')check(o.recipients.every(p=>priorWallets.has(p.wallet)),'Prior paired delivery missing from reservation history');
  }
- const matched=compareReservedPaymentEvidence({reserved:first.receipts,mixed:mixed.observations,holder:holder.observations,openingAt:descriptor.openingAt,openingSlot:mixed.config.opening.slot,watermark:pin.watermark,asOf:pin.asOf});
+ const matched=compareReservedPaymentEvidence({reserved:first.receipts,mixed:mixed.observations,holder:holder.observations,openingAt:descriptor.openingAt,openingSlot:mixed.config.opening.slot,watermark:pin.watermark,asOf:pin.asOf,requireSignedMessages:mixed.config.requireSignedMessages===true});
  await read();
  check(eq(first,inspectReservedCampaign(input)),'Reservation evidence changed during paired review');
- return {...first.review,status:first.review.unresolvedReservationCount?'paired-unresolved-reservations-retained':'paired-reservation-observations-matched-not-authorization',pairedMatchedPaymentReceipts:matched,pairedWatermark:pin.watermark,pairedAsOf:pin.asOf,mixedChecksum:pin.mixedChecksum,holderChecksum:pin.holderChecksum};
+ return {...first.review,status:first.review.unresolvedReservationCount?'paired-unresolved-reservations-retained':'paired-reservation-observations-matched-not-authorization',pairedMatchedPaymentReceipts:matched,...(mixed.config.requireSignedMessages?{pairedSignedPaymentReceipts:matched}:{}),pairedWatermark:pin.watermark,pairedAsOf:pin.asOf,mixedChecksum:pin.mixedChecksum,holderChecksum:pin.holderChecksum};
 }

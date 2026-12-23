@@ -1,3 +1,4 @@
+import {verifyParsedSignedMessage} from './signed-message-audit.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
@@ -88,6 +89,18 @@ test('actual historical delivery then two reward windows cross-check independent
  const holder=[{signature:mixed[0].signature,slot:mixed[0].slot,order:mixed[0].order,time:mixed[0].time,receiptDigest:mixed[0].receiptDigest}];
  const input={reserved:details.receipts,mixed,holder,openingAt,openingSlot:obs[0].slot-1,watermark:obs[2].slot,asOf:ranked.expectation.expiresAt};
  assert.equal(compareReservedPaymentEvidence(input),3);
+ const strict=structuredClone(input);strict.requireSignedMessages=true;
+ for(let i=0;i<strict.mixed.length;i++){
+  strict.mixed[i].signedMessageDigest=verifyParsedSignedMessage(obs[i].tx).messageDigest;
+  assert.equal(strict.reserved[i].signedMessageDigest,strict.mixed[i].signedMessageDigest);
+ }
+ strict.holder[0].signedMessageDigest=strict.mixed[0].signedMessageDigest;
+ assert.equal(compareReservedPaymentEvidence(strict),3);
+ for(const mutate of [
+  x=>delete x.mixed[0].signedMessageDigest,x=>x.reserved[1].signedMessageDigest='0'.repeat(64),
+  x=>delete x.holder[0].signedMessageDigest,x=>x.holder[0].signedMessageDigest='0'.repeat(64)
+ ]){const altered=structuredClone(strict);mutate(altered);assert.throws(()=>compareReservedPaymentEvidence(altered),/signed message mismatch/)}
+
  const dir=mkdtempSync(join(tmpdir(),'herd-exclusion-audit-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
  const index=join(dir,'delivery.sqlite'),deliveryScope={...scope,campaign:'historical-reservation-review',payer:scope.treasury};
  initializeDeliveryExclusions(index,deliveryScope);

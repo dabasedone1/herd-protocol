@@ -15,7 +15,7 @@ const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const address=x=>typeof x==='string'&&/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(x);
 const sum=(xs,k)=>xs.reduce((n,x)=>n+BigInt(x[k]),0n).toString();
 const decimal=raw=>{const n=BigInt(raw);check(n>=0n,'Negative observed balance');const s=n.toString().padStart(7,'0');return s.slice(0,-6)+'.'+s.slice(-6)};
-const ref=o=>({signature:o.signature,slot:o.slot,order:o.order,time:o.time,transactionUrl:devnetTransactionLink(o.signature)});
+const ref=o=>({signature:o.signature,slot:o.slot,order:o.order,time:o.time,...(o.signedMessageDigest?{signedMessageDigest:o.signedMessageDigest}:{}),transactionUrl:devnetTransactionLink(o.signature)});
 const newest=rows=>rows.sort((a,b)=>b.slot-a.slot||b.order-a.order||a.signature.localeCompare(b.signature)||String(a.wallet??'').localeCompare(String(b.wallet??'')));
 const page=rows=>readFixedDevnetPage(rows).rows;
 const FILE='private-devnet-read-model-checkpoint.json';
@@ -69,7 +69,7 @@ export async function derivePairedDevnetProjection(input){
  const totals=r.observedTotals;
  check(sum(histories.receipts,'lamports')===totals.grossClaimLamports&&sum(histories.payouts,'lamports')===totals.rewardPaidLamports&&BigInt(histories.airdrops.length)*10000000n===BigInt(totals.deliveredAtomic)&&sum(histories.custodyCredits,'lamports')===(totals.externalCustodyCreditLamports??'0')&&String(histories.observedBuys.length)===totals.buyReceipts,'Projected history total mismatch');
  for(const rows of Object.values(histories))newest(rows);
- const envelope={schemaVersion:1,network:'devnet',commitment:'finalized',mode:'private-paired-observation',campaign:r.campaign,mint:h.config.mint,pools:m.config.claimScopes.map(x=>x.pool),slot:r.watermark,observedThrough:r.asOf,openingSlot:m.config.opening.slot,updatedAt:null,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,holdingAgeVerified:false,publicFeedEligible:false,transactionsEnabled:false,transactionsSent:0};
+ const envelope={schemaVersion:1,network:'devnet',commitment:'finalized',mode:'private-paired-observation',campaign:r.campaign,mint:h.config.mint,pools:m.config.claimScopes.map(x=>x.pool),slot:r.watermark,observedThrough:r.asOf,openingSlot:m.config.opening.slot,updatedAt:null,...(r.signedMessageReviewMode?{signedMessageReviewMode:true,signedMessagesMatched:r.signedMessagesMatched}:{}),rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,holdingAgeVerified:false,publicFeedEligible:false,transactionsEnabled:false,transactionsSent:0};
  const analytics={...envelope,
   metrics:{walletsReached:null,convertedBuyers:null,conversionRate:null,retention24h:null,averageHoldMs:null,paidLamports:null,roundPot:null,walletsEarning:null,volumeLamports:null,nextRoundAt:null,rounds:null,leaderboard:null,groups:null,
    observedWalletsReached:drops.size,observedSelfFundedConversions:converted.size,observedPaidLamports:totals.rewardPaidLamports,observedSwapInputLamports:sum(histories.observedBuys,'lamports'),observedPaymentBatches:page(histories.observedPaymentBatches),activity:page(histories.ledger)},

@@ -328,3 +328,25 @@ verification and ranking occur in one SQLite read snapshot and are
 rechecked before returning; a changed row or lineage blocks rather than
 silently accepting the same selected wallet list. The pinned writer is
 development-only and not wired to any hosted process.
+
+### Strict signed-message lineage
+
+For new observation-only runs, opt in with
+`deriveFixedPairedOpening(export, {requireSignedMessages:true})` (or
+`--check-opening-strict`, `--record-strict`, `--replay-strict` on the
+existing CLI). Both opening configurations and each anchor proof now pin
+the existing signed-message digest. The replay verifies anchor message
+bytes as well as the independent parsed facts pin, then persists signed
+message digests for newly observed receipts in both journals. Generic
+reviewed opening proposals can use the same strict option; unsupported
+message formats fail closed. The legacy modes remain available to reproduce
+previous transcript fingerprints, not to upgrade prior evidence.
+
+Strict private projections retain the message digest on each observed
+transaction row, and their indexed generation commitment covers it.
+When joined to reserved settlement review, both the raw receipt digest
+and verified signed message digest must match the mixed journal and, for
+delivery, the holder journal. No reservation is released and no transaction
+is authorized. Existing signed input bytes do not authenticate execution
+metadata, current custody, completeness or independent finality. The fixed
+archive test still uses synthetic closing snapshots/index membership.

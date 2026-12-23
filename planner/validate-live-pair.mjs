@@ -30,7 +30,9 @@ async function runPairedValidationInternal(proposal,{call,clock},onReplayed){
  check(mixed?.network==='devnet'&&mixed.mode==='read-only'&&holder?.network==='devnet'&&holder.mode==='read-only'&&mixed.campaign===holder.campaign&&mixed.opening.slot===holder.opening.slot&&typeof call==='function'&&typeof clock==='function'&&Array.isArray(anchorProofs)&&anchorProofs.length>0&&anchorProofs.length<=40,'Invalid paired read-only proposal');
  const fixed=mixed.campaign==='herdtest-fixed-observation'||sourceDigest===FIXED_SIGNED_EXPORT_DIGEST;
  check(!fixed||mixed.campaign==='herdtest-fixed-observation'&&sourceDigest===FIXED_SIGNED_EXPORT_DIGEST,'Fixed paired proposal digest required');
- const verifiedMessages=new Map();
+ const strict=mixed.requireSignedMessages===true;
+ check(mixed.requireSignedMessages===holder.requireSignedMessages&&(!Object.hasOwn(mixed,'requireSignedMessages')||strict),'Paired signed-message review mode mismatch');
+ const verifyMessages=fixed||strict,verifiedMessages=new Map();
  const union=new Map();for(const a of [...mixed.anchors,...holder.anchors]){
   const old=union.get(a.address);check(!old||old.signature===a.signature&&old.slot===a.slot,'Historical anchor scope conflict');union.set(a.address,a);
  }
@@ -38,6 +40,7 @@ async function runPairedValidationInternal(proposal,{call,clock},onReplayed){
  // Before live RPC, require one exact proof for every proposed index.
  for(const p of anchorProofs){
   check(typeof p.signature==='string'&&!sigs.has(p.signature)&&nat(p.slot)&&p.slot<=mixed.opening.slot&&nat(p.time)&&p.time<=holder.opening.asOf&&/^[a-f0-9]{64}$/.test(p.digest)&&Array.isArray(p.addresses)&&p.addresses.length>0,'Malformed anchor proof');
+  check(strict?/^[a-f0-9]{64}$/.test(p.signedMessageDigest??''):!Object.hasOwn(p,'signedMessageDigest'),'Missing or unexpected pinned anchor message digest');
   sigs.add(p.signature);
   for(const k of p.addresses){const a=union.get(k);check(a&&!seen.has(k)&&a.signature===p.signature&&a.slot===p.slot,'Unmatched anchor proof');seen.add(k)}
  }
@@ -46,7 +49,7 @@ async function runPairedValidationInternal(proposal,{call,clock},onReplayed){
  const rpc=async(method,params)=>{
   check(METHODS.has(method),'Read-only paired validation RPC method required');
   const result=await call(method,params);
-  if(fixed&&method==='getTransaction'){
+  if(verifyMessages&&method==='getTransaction'){
    check(result?.transaction?.signatures?.[0]===params[0],'Fixed live signature identity mismatch');
    const verification=verifyParsedSignedMessage(result),prior=verifiedMessages.get(params[0]);
    check(!prior||prior.messageDigest===verification.messageDigest&&prior.signatureCount===verification.signatureCount,'Conflicting signed message verification');
@@ -63,6 +66,7 @@ async function runPairedValidationInternal(proposal,{call,clock},onReplayed){
   for(const p of anchorProofs){
    const tx=await rpc('getTransaction',[p.signature,{encoding:'jsonParsed',commitment:'finalized',maxSupportedTransactionVersion:0}]);
    check(tx?.slot===p.slot&&tx?.blockTime*1000===p.time&&tx?.transaction?.signatures?.[0]===p.signature&&anchorFactsDigest(tx)===p.digest&&p.addresses.every(k=>tx.transaction.message.accountKeys.some(a=>a.pubkey===k)),'Finalized anchor receipt differs from opening reference');
+   if(strict)check(verifiedMessages.get(p.signature)?.messageDigest===p.signedMessageDigest,'Pinned anchor signed message mismatch');
    const block=await rpc('getBlock',[p.slot,blockArgs]);
    check(block?.blockTime*1000===p.time&&Array.isArray(block.signatures)&&new Set(block.signatures).size===block.signatures.length&&block.signatures.includes(p.signature),'Missing finalized anchor block membership');
   }
@@ -70,7 +74,7 @@ async function runPairedValidationInternal(proposal,{call,clock},onReplayed){
   const r=await refreshAlignedObservations({...common,mixedDir,holderDir,expectedSettlements:[],call:rpc});
   const end=clock();check(nat(end)&&end>=begin&&end-begin<=MAX_AGE,'Paired validation expired');
   if(r.status.startsWith('aligned-'))check(nat(r.asOf)&&r.asOf<=end&&end-r.asOf<=MAX_AGE&&r.watermark>=finalized,'Paired closing snapshot stale or regressed');
-  const summary={...r,anchorReceiptsCorroborated:anchorProofs.length,...(fixed?{signedMessageVerifiedReceipts:verifiedMessages.size,signedMessageSignaturesVerified:[...verifiedMessages.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),openingWatermark:mixed.opening.slot,openingSourceAuthenticated:false,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
+  const summary={...r,anchorReceiptsCorroborated:anchorProofs.length,...(verifyMessages?{signedMessageVerifiedReceipts:verifiedMessages.size,signedMessageSignaturesVerified:[...verifiedMessages.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),openingWatermark:mixed.opening.slot,openingSourceAuthenticated:false,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,programEntitlementVerified:false,eligibleRecipients:0,spendableLamports:'0',spendableTokenAmount:'0',transactionsSent:0};
   return onReplayed?await onReplayed(summary,{...common,mixedDir,holderDir}):summary;
  }finally{await rm(dir,{recursive:true,force:true})}
 }
@@ -158,11 +162,11 @@ async function continueWindow(proposal,pair,prior,previousTick,d,{call,clock}){
  check(aligned(prior)&&nat(previousTick)&&typeof call==='function'&&typeof clock==='function','Aligned prior window required');
  const {expectedSettlements,expandedAccounts}=descriptors(d),begin=clock();
  check(nat(begin)&&begin>=previousTick&&begin>=prior.asOf,'Paired continuation clock regressed');
- const fixed=proposal.sourceDigest===FIXED_SIGNED_EXPORT_DIGEST,verified=new Map();
+ const verifyMessages=proposal.sourceDigest===FIXED_SIGNED_EXPORT_DIGEST||proposal.mixed.requireSignedMessages===true,verified=new Map();
  const rpc=async(method,params)=>{
   check(METHODS.has(method),'Read-only paired continuation method required');
   const result=await call(method,params);
-  if(fixed&&method==='getTransaction'){
+  if(verifyMessages&&method==='getTransaction'){
    check(result?.transaction?.signatures?.[0]===params[0],'Fixed continuation signature identity mismatch');
    const next=verifyParsedSignedMessage(result),old=verified.get(params[0]);
    check(!old||old.messageDigest===next.messageDigest&&old.signatureCount===next.signatureCount,'Conflicting continuation signed message');
@@ -177,7 +181,7 @@ async function continueWindow(proposal,pair,prior,previousTick,d,{call,clock}){
  check(nat(end)&&end>=begin&&end-begin<=MAX_AGE,'Paired continuation expired');
  check(aligned(result)&&nat(result.watermark)&&result.watermark>=finalized&&result.watermark>prior.watermark&&nat(result.asOf)&&result.asOf>=prior.asOf&&result.asOf<=end&&end-result.asOf<=MAX_AGE,'Blocked, stale or regressed paired continuation');
  return {...result,priorWatermark:prior.watermark,openingWatermark:proposal.mixed.opening.slot,
-  ...(fixed?{signedMessageVerifiedReceipts:verified.size,signedMessageSignaturesVerified:[...verified.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),
+  ...(verifyMessages?{signedMessageVerifiedReceipts:verified.size,signedMessageSignaturesVerified:[...verified.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),
   openingSourceAuthenticated:false,checkpointsSourceAuthenticated:false};
 }
 async function replaySequence(proposal,windows,afterReplay){
@@ -358,10 +362,11 @@ export async function replayStagedFundedPairedSequence(proposal,windows,sequence
 }
 async function load(path){const s=await lstat(path);check(s.isFile()&&s.size<=MAX_BYTES,'Bounded regular evidence file required');return JSON.parse(await readFile(path,'utf8'))}
 async function main(){
- const [mode,source,path,...extra]=process.argv.slice(2);
- check(source&&extra.length===0&&['--check-opening','--record','--replay'].includes(mode)&&(mode==='--check-opening'?!path:!!path),'Usage: --check-opening PRIVATE_EXPORT or --record PRIVATE_EXPORT NEW_FILE or --replay PRIVATE_EXPORT EVIDENCE_FILE');
- const proposal=deriveFixedPairedOpening(await load(source));
- if(mode==='--check-opening'){console.log(JSON.stringify({status:proposal.status,network:'devnet',openingSlot:proposal.mixed.opening.slot,holderAccounts:proposal.holder.opening.accounts.length,mixedIndexes:proposal.mixed.anchors.length,holderIndexes:proposal.holder.anchors.length,anchorReceipts:proposal.anchorProofs.length,sourceDigest:proposal.sourceDigest,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,spendableLamports:'0',transactionsSent:0},null,2));return}
+ const [requestedMode,source,path,...extra]=process.argv.slice(2);
+ const requireSignedMessages=typeof requestedMode==='string'&&requestedMode.endsWith('-strict'),mode=requireSignedMessages?requestedMode.slice(0,-7):requestedMode;
+ check(source&&extra.length===0&&['--check-opening','--record','--replay'].includes(mode)&&(mode==='--check-opening'?!path:!!path),'Usage: --check-opening PRIVATE_EXPORT or --record PRIVATE_EXPORT NEW_FILE or --replay PRIVATE_EXPORT EVIDENCE_FILE (append -strict to mode for pinned signed messages)');
+ const proposal=deriveFixedPairedOpening(await load(source),{requireSignedMessages});
+ if(mode==='--check-opening'){console.log(JSON.stringify({status:proposal.status,network:'devnet',openingSlot:proposal.mixed.opening.slot,holderAccounts:proposal.holder.opening.accounts.length,mixedIndexes:proposal.mixed.anchors.length,holderIndexes:proposal.holder.anchors.length,anchorReceipts:proposal.anchorProofs.length,...(requireSignedMessages?{signedMessageReviewMode:true}:{}),sourceDigest:proposal.sourceDigest,completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,spendableLamports:'0',transactionsSent:0},null,2));return}
  if(mode==='--replay'){console.log(JSON.stringify(await replayPairedValidation(proposal,await load(path)),null,2));return}
  try{await lstat(path);throw Object.assign(Error('Evidence file exists'),{code:'EEXIST'})}catch(e){if(e.code!=='ENOENT')throw e}
  const rpc=createDevnetReadRpc({url:process.env.HERD_DEVNET_RPC_URL||'https://api.devnet.solana.com',maxCalls:MAX_CALLS});

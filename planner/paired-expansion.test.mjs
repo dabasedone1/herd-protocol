@@ -164,6 +164,9 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  assert.equal(third.signedMessagesMatched,third.matchedReceipts);
  const next=await advanceDevnetReadModel(privateModel,pair),view=await readDevnetReadModel(privateModel,pair),analytics=view.readAnalytics();
  assert.equal(next.slot,reward.slot);assert.equal(analytics.historyCounts.airdrops,1);assert.equal(analytics.historyCounts.payouts,1);
+ assert.equal(analytics.signedMessageReviewMode,true);assert.equal(analytics.signedMessagesMatched,third.matchedReceipts);
+ assert.equal(analytics.history.airdrops[0].signedMessageDigest,verifyParsedSignedMessage(drop.tx).messageDigest);
+ assert.equal(analytics.history.payouts[0].signedMessageDigest,verifyParsedSignedMessage(reward.tx).messageDigest);
  assert.equal(analytics.treasury.observedClaimedLamports,'7920000');assert.equal(analytics.treasury.observedBuybackInputLamports,'100000');assert.equal(analytics.metrics.observedPaidLamports,'4200000');assert.equal(analytics.metrics.observedWalletsReached,1);
  // The archive's conversion purchase is sponsored, not genuine conversion.
  assert.equal(analytics.metrics.observedSelfFundedConversions,0);assert.equal(analytics.metrics.convertedBuyers,null);
@@ -261,6 +264,16 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const descriptor={scope,campaignId:s.campaign,openingAt,opening:budget,priorReceiptSignatures:[],priorDeliveredWallets:[],rounds:[{manifest,checkpoint}]};
  const reservation={descriptor,expectedDigest:reservedCampaignDigest(descriptor),roundDirectories:[roundDir]};
  const reviewed=await reviewReservedPairedSequence(proposal,chain,sequenceDigest,{reservation,expectedPair});
+ // Join the exact same already-signed reservations to the stricter live-style
+ // journals (their opening and RPC adapter are still synthetic).
+ const {reviewReservedPairedObservations}=await import('./reserved-paired-review.mjs');
+ const strictM=await readMixedCursorEvidence(pair.mixedDir,s),strictH=await readHolderCursorEvidence(pair.holderDir,s);
+ const strictPair={mixedChecksum:strictM.checksum,holderChecksum:strictH.checksum,watermark:third.watermark,asOf:third.asOf};
+ const strictReview=await reviewReservedPairedObservations({reservation,paired:pair,expectedPair:strictPair});
+ assert.equal(strictReview.pairedSignedPaymentReceipts,2);assert.equal(strictReview.pairedMatchedPaymentReceipts,2);
+ assert.equal(strictReview.transactionsSent,0);assert.equal(strictReview.rawReceiptSourceAuthenticated,false);
+ await assert.rejects(reviewReservedPairedObservations({reservation,paired:pair,expectedPair:{...strictPair,mixedChecksum:expectedPair.mixedChecksum}}),/Independent paired checkpoint mismatch/);
+
  assert.equal(reviewed.pairedMatchedPaymentReceipts,2);assert.equal(reviewed.unresolvedReservationCount,0);assert.equal(reviewed.observed.inventoryRaw,'10000000');
  assert.equal(reviewed.observed.rewardPrincipalLamports,'4200000');assert.equal(reviewed.maxObservedPacketBytes,439);assert.equal(reviewed.reservationReleaseAuthorized,false);assert.equal(reviewed.transactionsSent,0);
  assert.deepEqual(await reviewReservedPairedSequence(proposal,chain,sequenceDigest,{reservation,expectedPair}),reviewed);
@@ -325,7 +338,10 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
 test('fixed signed anchor transcript rehearses a no-new-receipt indexed generation',{skip:!process.env.HERD_PRIVATE_FIXED_EXPORT},async t=>{
  const {deriveFixedPairedOpening}=await import('./paired-opening-evidence.mjs');
  const {recordPairedValidation,pairedTranscriptDigest,derivePairedTranscriptCheckpoint,advancePairedTranscriptIndex,recordPairedContinuation,pairedTranscriptSequenceDigest,derivePairedSequenceCheckpoint,advancePairedSequenceIndex}=await import('./validate-live-pair.mjs');
- const bundle=JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8')), {txs}=inspectFixedBundle(bundle),p=deriveFixedPairedOpening(bundle);
+ const bundle=JSON.parse(readFileSync(process.env.HERD_PRIVATE_FIXED_EXPORT,'utf8')), {txs}=inspectFixedBundle(bundle),p=deriveFixedPairedOpening(bundle,{requireSignedMessages:true});
+ const legacy=deriveFixedPairedOpening(bundle);assert.equal(legacy.mixed.requireSignedMessages,undefined);
+ assert.equal(p.mixed.requireSignedMessages,true);assert.equal(p.holder.requireSignedMessages,true);
+ assert(p.anchorProofs.every(a=>/^[a-f0-9]{64}$/.test(a.signedMessageDigest)));
  let slot=p.mixed.opening.slot+1,time=p.holder.opening.asOf+1000;
  const anchors=new Map([...p.mixed.anchors,...p.holder.anchors].map(a=>[a.address,a]));
  const accounts=new Map(p.holder.opening.accounts.map(a=>[a.account,a]));
@@ -345,9 +361,22 @@ test('fixed signed anchor transcript rehearses a no-new-receipt indexed generati
   })};
   throw Error('Unexpected fixture RPC method');
  };
+ const legacyEvidence=await recordPairedValidation(legacy,{call,clock:()=>time+1});
+ assert.equal(legacyEvidence.summary.signedMessageReviewMode,undefined);
+ for(const patch of [
+  x=>delete x.holder.requireSignedMessages,
+  x=>delete x.anchorProofs[0].signedMessageDigest
+ ]){
+  const altered=structuredClone(p);patch(altered);let calls=0;
+  await assert.rejects(recordPairedValidation(altered,{call:async(...args)=>{calls++;return call(...args)},clock:()=>time+1}),/signed-message review mode mismatch|pinned anchor message digest/);
+  assert.equal(calls,0);
+ }
+ const bad=structuredClone(p);bad.anchorProofs[0].signedMessageDigest='0'.repeat(64);
+ await assert.rejects(recordPairedValidation(bad,{call,clock:()=>time+1}),/Pinned anchor signed message mismatch/);
  const evidence=await recordPairedValidation(p,{call,clock:()=>time+1});
  assert.equal(evidence.summary.status,'aligned-no-shared-receipts');
  assert.equal(evidence.summary.signedMessageVerifiedReceipts,p.anchorProofs.length);
+ assert.equal(evidence.summary.signedMessageReviewMode,true);assert.equal(evidence.summary.signedMessagesMatched,0);
  assert.equal(evidence.summary.finalityIndependentlyVerified,false);
  const pin=pairedTranscriptDigest(evidence),{checkpoint}=await derivePairedTranscriptCheckpoint(p,evidence,pin);
  const root=mkdtempSync(join(tmpdir(),'herd-fixed-transcript-index-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
@@ -367,7 +396,7 @@ test('fixed signed anchor transcript rehearses a no-new-receipt indexed generati
  const windows=[evidence],prefix=pairedTranscriptSequenceDigest(windows);
  const next=await recordPairedContinuation(p,windows,prefix,{call,clock:()=>time+1});
  assert.equal(next.summary.priorWatermark,checkpoint.slot);assert.equal(next.summary.watermark,slot);
- assert.equal(next.summary.signedMessageVerifiedReceipts,0);assert.equal(next.summary.finalityIndependentlyVerified,false);
+ assert.equal(next.summary.signedMessageReviewMode,true);assert.equal(next.summary.signedMessagesMatched,0);assert.equal(next.summary.signedMessageVerifiedReceipts,0);assert.equal(next.summary.finalityIndependentlyVerified,false);
  assert.equal(next.summary.observedTotals.grossClaimLamports,'0');
  windows.push(next);const sequencePin=pairedTranscriptSequenceDigest(windows),{checkpoint:nextCheckpoint}=await derivePairedSequenceCheckpoint(p,windows,sequencePin);
  const guard={expectedSequenceDigest:sequencePin,prior:checkpoint,next:nextCheckpoint};
