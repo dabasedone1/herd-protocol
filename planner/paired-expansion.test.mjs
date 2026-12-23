@@ -327,6 +327,22 @@ test('paired archive claim, buyback, new ATA delivery and sponsored purchase/rew
  const strictM=await readMixedCursorEvidence(pair.mixedDir,s),strictH=await readHolderCursorEvidence(pair.holderDir,s);
  const strictPair={mixedChecksum:strictM.checksum,holderChecksum:strictH.checksum,watermark:third.watermark,asOf:third.asOf};
  const strictReview=await reviewReservedPairedObservations({reservation,paired:pair,expectedPair:strictPair});
+ const {reviewCombinedHistoricalReservation}=await import('./combined-reservation-review.mjs');
+ const combinedInput={paired:pair,expectedPair:strictPair,acquisition:{manifest:buyManifest,expectedDigest:buyGuard.expectedDigest,envelope:buyEnvelope},reservation};
+ const combined=await reviewCombinedHistoricalReservation(combinedInput);
+ assert.equal(combined.priorObservedClaimLamports,'7920000');
+ assert.equal(combined.combinedRetainedNativeLamports,'5828150');
+ assert.equal(combined.observedAcquisitionSurplusRaw,'87112777472');
+ assert.equal(combined.matchedAcquisitionReceipts,1);assert.equal(combined.matchedSettlementReceipts,2);
+ assert.equal(combined.inventoryFirstPurchaseVerified,false);assert.equal(combined.spendableLamports,'0');assert.equal(combined.retryAuthorized,false);assert.equal(combined.transactionsSent,0);
+ assert.deepEqual(await reviewCombinedHistoricalReservation(combinedInput),combined);
+ for(const deliveryReserveLamports of ['760874','3600000']){
+  const manifest={...buyManifest,deliveryReserveLamports,reviewedNativeCeilingLamports:String(860875n+BigInt(deliveryReserveLamports))};
+  await assert.rejects(reviewCombinedHistoricalReservation({...combinedInput,acquisition:{...combinedInput.acquisition,manifest,expectedDigest:buybackReservationDigest(manifest)}}),/protected delivery reserve shortfall|Prior historical claim allocation/);
+ }
+ const earlyManifest={...buyManifest,notBefore:claim.time};
+ await assert.rejects(reviewCombinedHistoricalReservation({...combinedInput,acquisition:{...combinedInput.acquisition,manifest:earlyManifest,expectedDigest:buybackReservationDigest(earlyManifest)}}),/Prior historical claim allocation/);
+ await assert.rejects(reviewCombinedHistoricalReservation({...combinedInput,expectedPair:{...strictPair,holderChecksum:'0'.repeat(64)}}),/checkpoint mismatch/);
  assert.equal(strictReview.pairedSignedPaymentReceipts,2);assert.equal(strictReview.pairedUnsignedPacketCount,2);assert.equal(strictReview.pairedUnsignedMaxPacketBytes,439);
  assert.equal(strictReview.pairedReservedAtaDerivationVerified,true);assert.equal(strictReview.feeQuoteVerified,false);assert.equal(strictReview.blockhashFreshnessVerified,false);
  for(const groups of [undefined,null,[],[[]],[[unsignedMessages[0],unsignedMessages[0]]]]){

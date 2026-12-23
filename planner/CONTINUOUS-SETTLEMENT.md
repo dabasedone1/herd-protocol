@@ -57,3 +57,21 @@ legacy transcript mode; the historical integration uses actual existing
 signed receipt bytes with synthetic opening and RPC index/snapshot evidence.
 No execution metadata authentication, blockhash freshness, full history,
 mainnet authorization or transaction construction is implied.
+
+### Combined historical acquisition and settlement ceiling review
+
+`reviewCombinedHistoricalReservation` joins the strict isolated DBC
+acquisition envelope and one settlement round against the same independently
+retained mixed/holder checkpoint. It compares the full original acquisition
+ceiling plus protected delivery reserve (counted once), reward principal and
+reward fee reserve with **prior** observed historical claim allocations.
+Claim fees reduce the historical growth reference; later claims and external
+credits cannot supply prior funding. The isolated round rejects earlier
+settlements, unmatched acquisition followed by payment, insufficient inventory,
+delivery outside the protected ceiling, and mismatched checkpoints. Actual
+pre-acquisition inventory and post-delivery acquisition surplus are reported
+without certifying a shortfall purchase, quote, entitlement or spendable funds.
+This is a historical 120/140/4 allocation reference, not the launch 120/144
+allocation. The private archive test uses real signed receipt bytes with
+synthetic opening/index/closing evidence. It cannot authenticate history or
+custody, release reservations, renew expired messages or enable public feeds.
