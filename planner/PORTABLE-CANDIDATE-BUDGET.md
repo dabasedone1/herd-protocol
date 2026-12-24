@@ -39,3 +39,25 @@ the full staged join, zero coverage, no recipient RPC and repeatable capture
 and replay. Neither synthetic results nor archived signed messages
 establish complete or independently authenticated history, current funding,
 holder eligibility, a new delivery, or any permission to spend.
+
+### Operator-side count-only offline replay
+
+`node ops/audit-staged-funded-replay.mjs ABSOLUTE_PRIVATE_DESCRIPTOR SHA256`
+is an offline review entry point: it never records RPC or opens a signer.
+The SHA-256 must be separately retained from the exact descriptor file.
+Schema 1 descriptor fields are `schema, network, mode, proposal, windows,
+sequenceDigest, input, transfer, fundedBundle, fundedDigest`. Use devnet,
+read-only, strict signed-message paired and discovery captures, the complete
+portable launch budget guard with indexed archive, the exact reserved
+campaign, staged inventory and CSV/exclusion pins, discovery sequence and
+funded capture. Paths must be absolute, private, canonical and unchanged
+from the original funded capture (its fingerprint covers these inputs).
+Encode an optional bigint minimumBalanceLamports as a decimal string;
+other inputs retain their original JSON shapes and ordering. Keep the
+descriptor and all evidence outside the checkout with restrictive permissions.
+The complete descriptor is capped at 100 MiB; nested transcript limits still
+apply. The CLI emits only scalar counts, commitments and safety flags, and
+redacts rejection details. It verifies replay consistency, not RPC source
+authentication, actual full history, production staging, eligibility or
+payment permission. A new independently reviewed capture is needed if
+inputs change; there is no path relocation, retry or reservation release.
