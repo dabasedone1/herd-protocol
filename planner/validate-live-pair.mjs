@@ -247,7 +247,7 @@ function budgetSequenceInput(fixed,input){
  check(p.expectedPairs.every((pin,i)=>!i||pin.watermark>p.expectedPairs[i-1].watermark&&pin.asOf>=p.expectedPairs[i-1].asOf),'Regressed or repeated window pair pin');
  return p;
 }
-async function reconstructBudgetSequence(fixed,input,expectedProgressDigests,finish){
+async function reconstructBudgetSequence(fixed,input,expectedProgressDigests,finish,{deriveCheckpoints=true}={}){
  const scenario=budgetSequenceInput(fixed,input),scope={...indexScope(fixed.proposal),requireLaunchBudgetProgress:true};
  if(expectedProgressDigests!==null)check(Array.isArray(expectedProgressDigests)&&expectedProgressDigests.length===fixed.windows.length&&expectedProgressDigests.every(hexPin),'Independent launch budget witness pin required for every window');
  const directory=await mkdtemp(join(tmpdir(),'herd-budget-sequence-'));
@@ -255,7 +255,7 @@ async function reconstructBudgetSequence(fixed,input,expectedProgressDigests,fin
   let prior=null,source;
   const checkpoints=[],progressDigests=[];
   return await replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>{
-   check(checkpoints.length===fixed.windows.length&&source,'Incomplete budget sequence reconstruction');
+   check(progressDigests.length===fixed.windows.length&&(!deriveCheckpoints||checkpoints.length===fixed.windows.length)&&source,'Incomplete budget sequence reconstruction');
    return finish({scope,source,checkpoints,progressDigests});
   },async(_summary,pair,i)=>{
    const reviewInput={...pair,proposal:scenario.proposal,expectedDigest:scenario.expectedDigest,expectedPair:scenario.expectedPairs[i]};
@@ -268,7 +268,7 @@ async function reconstructBudgetSequence(fixed,input,expectedProgressDigests,fin
    prior=witness;
    source={...pair,launchBudgetProgressStore:{directory,reviewInput,expectedCurrentDigest:witness.digest}};
    progressDigests.push(witness.digest);
-   checkpoints.push(await deriveIndexedDevnetExpectedCheckpoint(scope,source));
+   if(deriveCheckpoints)checkpoints.push(await deriveIndexedDevnetExpectedCheckpoint(scope,source));
   });
  }finally{await rm(directory,{recursive:true,force:true})}
 }
@@ -390,6 +390,29 @@ export async function reviewReservedPairedSequence(proposal,windows,expectedSequ
   ...await reviewReservedPairedObservations({...guard,paired:pair}),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,...indexSafety
  }));
 }
+// Portable staged candidate guard. The replay reconstructs the budget
+// store itself; never include disposable journal paths in capture fingerprints
+// or use an externally supplied replacement store alongside this sequence.
+function portableLaunchGuard(fixed,input){
+ const guard=input.launchBudgetSequence;
+ if(guard===undefined)return null;
+ check(exactKeys(guard,['scenario','expectedProgressDigests'])&&!Object.hasOwn(input,'launchBudgetProgressStore'),'Explicit portable launch budget pins; do not mix store and sequence guards');
+ const scenario=budgetSequenceInput(fixed,guard.scenario);
+ check(Array.isArray(guard.expectedProgressDigests)&&guard.expectedProgressDigests.length===fixed.windows.length&&guard.expectedProgressDigests.every(hexPin),'Independent launch budget witness pin required for every window');
+ check(sameValue(scenario.expectedPairs.at(-1),input.reservationReview?.expectedPair),'Portable launch budget and reservation pair pins differ');
+ return {...guard,scenario};
+}
+async function withPortableCandidateBudget(fixed,input,finish){
+ const guard=portableLaunchGuard(fixed,input);
+ if(!guard)return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>finish({...input,...pair}));
+ const {launchBudgetSequence,...base}=input;
+ return reconstructBudgetSequence(fixed,guard.scenario,guard.expectedProgressDigests,async({source,progressDigests})=>{
+  const {launchBudgetProgressStore,...pair}=source;
+  const result=await finish({...base,...pair,launchBudgetProgressStore:{directory:launchBudgetProgressStore.directory,proposal:guard.scenario.proposal,expectedScenarioDigest:guard.scenario.expectedDigest,expectedCurrentDigest:progressDigests.at(-1)}});
+  check(result.launchBudgetProgressVerified===true&&result.launchBudgetProgressDigest===progressDigests.at(-1)&&result.launchBudgetScenarioDigest===guard.scenario.expectedDigest&&result.transactionsSent===0&&result.eligibleRecipients===0,'Portable launch budget guard not retained');
+  return {...result,launchBudgetSequenceVerified:true};
+ },{deriveCheckpoints:false});
+}
 // Candidate accounting only, no live RPC, signer, recipient selection or
 // payment. Exact transfer and CSV pins, the reservation campaign, the delivery
 // exclusion revision and the pair must all survive the same replay/review.
@@ -397,8 +420,8 @@ export async function reviewStagedReservedPairedSequence(proposal,windows,expect
  check(input?.network==='devnet'&&input.mode==='read-only'&&input.campaign===proposal?.mixed?.campaign&&input.reservationReview&&
   !Object.hasOwn(input,'mixedDir')&&!Object.hasOwn(input,'holderDir')&&!Object.hasOwn(input,'cursor')&&!Object.hasOwn(input,'call'),'Explicit unsigned sequence funding review required');
  const guard=structuredClone(input),stage=structuredClone(transfer),fixed=pinSequence(proposal,windows,expectedSequenceDigest);
- return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({
-  ...await reviewStagedReservedAlignedFunding({...guard,...pair},stage),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,...indexSafety
+ return withPortableCandidateBudget(fixed,guard,async(reviewInput)=>({
+  ...await reviewStagedReservedAlignedFunding(reviewInput,stage),sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,...indexSafety
  }));
 }
 // Keep the second, potentially private candidate RPC transcript separate
@@ -418,8 +441,8 @@ function fundedFingerprint(fixed){
 }
 async function fundedSequence(proposal,windows,sequenceDigest,fixed,options){
  const pinned=pinSequence(proposal,windows,sequenceDigest);
- return replaySequence(pinned.proposal,pinned.windows,async(_summary,pair)=>({
-  ...await reviewStagedReservedFundedObservation({...fixed.input,...pair,...options},fixed.transfer),sequenceDigest,windows:pinned.windows.length,...indexSafety
+ return withPortableCandidateBudget(pinned,fixed.input,async(reviewInput)=>({
+  ...await reviewStagedReservedFundedObservation({...reviewInput,...options},fixed.transfer),sequenceDigest,windows:pinned.windows.length,...indexSafety
  }));
 }
 export async function recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,input,transfer,{call,clock=Date.now}={}){
