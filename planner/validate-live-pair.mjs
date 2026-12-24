@@ -16,6 +16,7 @@ import {initializeDeliveryExclusions,readDeliveryExclusions,appendObservedDelive
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
 import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel} from './indexed-devnet-read-model.mjs';
+import {reviewLaunchBudgetProgress,initializeLaunchBudgetProgress,advanceLaunchBudgetProgress} from './launch-budget-progress.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
 const MAX_BYTES=32*1024*1024,MAX_CALLS=1500,MAX_AGE=300000;
@@ -184,11 +185,12 @@ async function continueWindow(proposal,pair,prior,previousTick,d,{call,clock}){
   ...(verifyMessages?{signedMessageVerifiedReceipts:verified.size,signedMessageSignaturesVerified:[...verified.values()].reduce((n,v)=>n+v.signatureCount,0),finalityIndependentlyVerified:false}:{}),
   openingSourceAuthenticated:false,checkpointsSourceAuthenticated:false};
 }
-async function replaySequence(proposal,windows,afterReplay){
+async function replaySequence(proposal,windows,afterReplay,afterWindow){
  // replayPair owns temporary directory lifetime. Any exception, including
  // a mixed-only advancement, discards that entire reconstruction.
  return replayPair(proposal,windows[0],async(first,pair)=>{
   let prior=first;
+  if(afterWindow)await afterWindow(first,pair,0);
   for(let i=1;i<windows.length;i++){
    const b=windows[i],previous=windows[i-1];
    check(b?.schema===2&&b.network==='devnet'&&b.openingFingerprint===fingerprint(proposal)&&b.priorTranscriptDigest===pairedTranscriptDigest(previous)&&b.transactionsSent===0&&Array.isArray(b.reads)&&b.reads.length<=MAX_CALLS&&Array.isArray(b.ticks)&&b.ticks.length===2,'Invalid paired continuation transcript');
@@ -198,6 +200,7 @@ async function replaySequence(proposal,windows,afterReplay){
    }});
    check(r===b.reads.length&&t===b.ticks.length&&JSON.stringify(summary)===JSON.stringify(b.summary),'Unconsumed or contradictory continuation evidence');
    prior=summary;
+   if(afterWindow)await afterWindow(summary,pair,i);
   }
   return afterReplay(prior,pair);
  });
@@ -228,6 +231,63 @@ export async function advancePairedSequenceIndex(file,proposal,windows,transitio
  check(transition&&Object.hasOwn(transition,'prior')&&Object.hasOwn(transition,'next')&&(transition.prior===null||transition.prior&&typeof transition.prior==='object')&&transition.next&&typeof transition.next==='object','Explicit independent sequence checkpoints required');
  const guard=structuredClone(transition),fixed=pinSequence(proposal,windows,guard.expectedSequenceDigest),scope=indexScope(fixed.proposal);
  return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>({...await advanceCheckpointBoundDevnetModel(file,scope,pair,{prior:guard.prior,next:guard.next}),sequenceDigest:guard.expectedSequenceDigest,windows:fixed.windows.length,...indexSafety}));
+}
+// Budget-bound archive reconstruction. All per-window pins must come from
+// outside the replay destination. The proposal phase is explicitly not a
+// trusted witness; it never reads or changes the destination SQLite file.
+const hexPin=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+const exactKeys=(x,ks)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).length===ks.length&&ks.every(k=>Object.hasOwn(x,k));
+const canonicalValue=x=>Array.isArray(x)?x.map(canonicalValue):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonicalValue(x[k])])):x;
+const sameValue=(a,b)=>JSON.stringify(canonicalValue(a))===JSON.stringify(canonicalValue(b));
+function budgetSequenceInput(fixed,input){
+ const p=structuredClone(input);
+ check(fixed.proposal.mixed?.requireSignedMessages===true&&fixed.proposal.holder?.requireSignedMessages===true,'Strict signed-message paired sequence required for budget archive');
+ check(exactKeys(p,['proposal','expectedDigest','expectedPairs'])&&p.proposal?.network==='devnet'&&p.proposal.mode==='hypothetical-claim-time'&&hexPin(p.expectedDigest)&&Array.isArray(p.expectedPairs)&&p.expectedPairs.length===fixed.windows.length,'Explicit launch scenario and one independently retained pair pin per window required');
+ for(const pin of p.expectedPairs)check(exactKeys(pin,['mixedChecksum','holderChecksum','watermark','asOf'])&&hexPin(pin.mixedChecksum)&&hexPin(pin.holderChecksum)&&nat(pin.watermark)&&nat(pin.asOf),'Invalid independent window pair pin');
+ check(p.expectedPairs.every((pin,i)=>!i||pin.watermark>p.expectedPairs[i-1].watermark&&pin.asOf>=p.expectedPairs[i-1].asOf),'Regressed or repeated window pair pin');
+ return p;
+}
+async function reconstructBudgetSequence(fixed,input,expectedProgressDigests,finish){
+ const scenario=budgetSequenceInput(fixed,input),scope={...indexScope(fixed.proposal),requireLaunchBudgetProgress:true};
+ if(expectedProgressDigests!==null)check(Array.isArray(expectedProgressDigests)&&expectedProgressDigests.length===fixed.windows.length&&expectedProgressDigests.every(hexPin),'Independent launch budget witness pin required for every window');
+ const directory=await mkdtemp(join(tmpdir(),'herd-budget-sequence-'));
+ try{
+  let prior=null,source;
+  const checkpoints=[],progressDigests=[];
+  return await replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>{
+   check(checkpoints.length===fixed.windows.length&&source,'Incomplete budget sequence reconstruction');
+   return finish({scope,source,checkpoints,progressDigests});
+  },async(_summary,pair,i)=>{
+   const reviewInput={...pair,proposal:scenario.proposal,expectedDigest:scenario.expectedDigest,expectedPair:scenario.expectedPairs[i]};
+   const {witness}=await reviewLaunchBudgetProgress({reviewInput,prior,expectedPriorDigest:prior?.digest??null});
+   if(expectedProgressDigests!==null)check(witness.digest===expectedProgressDigests[i],'Independent window budget witness mismatch');
+   // This private temporary store is reconstructed from independently
+   // checked source journals, never seeded from the destination index.
+   if(prior===null)await initializeLaunchBudgetProgress(directory,{reviewInput,expectedOpeningDigest:witness.digest});
+   else await advanceLaunchBudgetProgress(directory,{reviewInput,expectedCurrentDigest:prior.digest,expectedNextDigest:witness.digest});
+   prior=witness;
+   source={...pair,launchBudgetProgressStore:{directory,reviewInput,expectedCurrentDigest:witness.digest}};
+   progressDigests.push(witness.digest);
+   checkpoints.push(await deriveIndexedDevnetExpectedCheckpoint(scope,source));
+  });
+ }finally{await rm(directory,{recursive:true,force:true})}
+}
+export async function derivePairedSequenceLaunchBudgetCheckpoints(proposal,windows,expectedSequenceDigest,input){
+ const fixed=pinSequence(proposal,windows,expectedSequenceDigest);
+ return reconstructBudgetSequence(fixed,input,null,async({checkpoints,progressDigests})=>({sequenceDigest:expectedSequenceDigest,windows:fixed.windows.length,checkpoints,progressDigests,...indexSafety}));
+}
+export async function advancePairedSequenceLaunchBudgetIndex(file,proposal,windows,transition){
+ const guard=structuredClone(transition);
+ check(exactKeys(guard,['expectedSequenceDigest','scenario','expectedProgressDigests','prior','next'])&&(guard.prior===null||guard.prior&&typeof guard.prior==='object')&&guard.next&&typeof guard.next==='object','Explicit independent budget and indexed transition pins required');
+ const fixed=pinSequence(proposal,windows,guard.expectedSequenceDigest);
+ check(Array.isArray(guard.expectedProgressDigests)&&guard.expectedProgressDigests.length===fixed.windows.length&&guard.expectedProgressDigests.every(hexPin),'Independent launch budget witness pin required for every window');
+ check(guard.prior!==null||fixed.windows.length===1,'Initial budget index requires first window only');
+ return reconstructBudgetSequence(fixed,guard.scenario,guard.expectedProgressDigests,async({scope,source,checkpoints,progressDigests})=>{
+  const next=checkpoints.at(-1),previous=checkpoints.length===1?null:checkpoints.at(-2);
+  check(sameValue(guard.next,next)&&(sameValue(guard.prior,previous)||sameValue(guard.prior,next)),'Independent indexed budget transition differs from reconstructed prefix');
+  const result=await advanceCheckpointBoundDevnetModel(file,scope,source,{prior:guard.prior,next:guard.next});
+  return {...result,sequenceDigest:guard.expectedSequenceDigest,windows:fixed.windows.length,progressDigest:progressDigests.at(-1),...indexSafety};
+ });
 }
 // Recover only the delivery receipts admitted by BOTH replayed journals.
 // Match the exact transaction digest, not a caller-supplied wallet list or
