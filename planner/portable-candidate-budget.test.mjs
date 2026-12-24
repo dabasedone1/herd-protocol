@@ -29,3 +29,12 @@ test('portable funded capture rejects contradictory pins and transcripts without
  await assert.rejects(run(proposal,input),/Invalid paired evidence bundle/);
  assert.equal(calls,0);assert.equal(ticks,0);
 });
+
+test('private archive joins the portable candidate guard only at the exact final devnet pair',async()=>{
+ const expectedCheckpoint={network:'devnet',mode:'read-only',campaign:'invented',mint:'invented',slot:8,observedThrough:8000,publicFeedEligible:false,transactionsSent:0};
+ const indexedArchive={file:'/not-opened.sqlite',expectedCheckpoint};
+ const run=a=>reviewStagedReservedPairedSequence(proposal,windows,sequence,{...base,launchBudgetSequence:{...launchBudgetSequence,indexedArchive:a}},{});
+ for(const a of [null,{}, {...indexedArchive,file:''},{...indexedArchive,extra:true}])await assert.rejects(run(a),/Explicit private indexed archive/);
+ for(const patch of [{slot:7},{observedThrough:7000},{network:'mainnet-beta'},{mint:'wrong'},{campaign:'other'},{publicFeedEligible:true},{transactionsSent:1}])await assert.rejects(run({...indexedArchive,expectedCheckpoint:{...expectedCheckpoint,...patch}}),/archive scope or final pair mismatch/);
+ await assert.rejects(run(indexedArchive),/Invalid paired evidence bundle/);
+});

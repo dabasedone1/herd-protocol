@@ -15,7 +15,7 @@ import {reviewStagedReservedAlignedFunding,reviewStagedReservedFundedObservation
 import {initializeDeliveryExclusions,readDeliveryExclusions,appendObservedDeliveryReceipts,appendCheckpointBoundDeliveryObservations,reviewDeliveryObservation} from './delivery-exclusion-index.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
-import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel} from './indexed-devnet-read-model.mjs';
+import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel,auditIndexedDevnetGeneration} from './indexed-devnet-read-model.mjs';
 import {reviewLaunchBudgetProgress,initializeLaunchBudgetProgress,advanceLaunchBudgetProgress} from './launch-budget-progress.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
 const nat=x=>Number.isSafeInteger(x)&&x>=0;
@@ -396,22 +396,39 @@ export async function reviewReservedPairedSequence(proposal,windows,expectedSequ
 function portableLaunchGuard(fixed,input){
  const guard=input.launchBudgetSequence;
  if(guard===undefined)return null;
- check(exactKeys(guard,['scenario','expectedProgressDigests'])&&!Object.hasOwn(input,'launchBudgetProgressStore'),'Explicit portable launch budget pins; do not mix store and sequence guards');
+ check((exactKeys(guard,['scenario','expectedProgressDigests'])||exactKeys(guard,['scenario','expectedProgressDigests','indexedArchive']))&&!Object.hasOwn(input,'launchBudgetProgressStore'),'Explicit portable launch budget pins; do not mix store and sequence guards');
  const scenario=budgetSequenceInput(fixed,guard.scenario);
  check(Array.isArray(guard.expectedProgressDigests)&&guard.expectedProgressDigests.length===fixed.windows.length&&guard.expectedProgressDigests.every(hexPin),'Independent launch budget witness pin required for every window');
  check(sameValue(scenario.expectedPairs.at(-1),input.reservationReview?.expectedPair),'Portable launch budget and reservation pair pins differ');
+ if(Object.hasOwn(guard,'indexedArchive')){
+  const a=guard.indexedArchive;
+  check(exactKeys(a,['file','expectedCheckpoint'])&&typeof a.file==='string'&&a.file.length>0&&a.file.length<=4096&&a.expectedCheckpoint&&typeof a.expectedCheckpoint==='object','Explicit private indexed archive and independent checkpoint required');
+  const c=a.expectedCheckpoint,pin=scenario.expectedPairs.at(-1);
+  check(c.network==='devnet'&&c.mode==='read-only'&&c.campaign===fixed.proposal.mixed.campaign&&c.mint===fixed.proposal.holder.mint&&c.slot===pin.watermark&&c.observedThrough===pin.asOf&&c.publicFeedEligible===false&&c.transactionsSent===0,'Indexed archive scope or final pair mismatch');
+ }
  return {...guard,scenario};
 }
 async function withPortableCandidateBudget(fixed,input,finish){
  const guard=portableLaunchGuard(fixed,input);
  if(!guard)return replaySequence(fixed.proposal,fixed.windows,async(_summary,pair)=>finish({...input,...pair}));
  const {launchBudgetSequence,...base}=input;
- return reconstructBudgetSequence(fixed,guard.scenario,guard.expectedProgressDigests,async({source,progressDigests})=>{
+ return reconstructBudgetSequence(fixed,guard.scenario,guard.expectedProgressDigests,async({scope,source,progressDigests,checkpoints})=>{
+  const archive=guard.indexedArchive;
+  const audit=()=>{
+   check(sameValue(archive.expectedCheckpoint,checkpoints.at(-1)),'Independent indexed archive checkpoint differs from reconstructed sequence');
+   return auditIndexedDevnetGeneration(archive.file,scope,checkpoints.at(-1));
+  };
+  // The archive must match the independently pinned ledger generation before
+  // opening candidate files or making any funded-observation reads.
+  if(archive)audit();
   const {launchBudgetProgressStore,...pair}=source;
   const result=await finish({...base,...pair,launchBudgetProgressStore:{directory:launchBudgetProgressStore.directory,proposal:guard.scenario.proposal,expectedScenarioDigest:guard.scenario.expectedDigest,expectedCurrentDigest:progressDigests.at(-1)}});
   check(result.launchBudgetProgressVerified===true&&result.launchBudgetProgressDigest===progressDigests.at(-1)&&result.launchBudgetScenarioDigest===guard.scenario.expectedDigest&&result.transactionsSent===0&&result.eligibleRecipients===0,'Portable launch budget guard not retained');
-  return {...result,launchBudgetSequenceVerified:true};
- },{deriveCheckpoints:false});
+  // Recheck after observation to detect intervening archive changes. This
+  // is a consistency witness, not a release authorization or a lock.
+  if(archive)audit();
+  return {...result,launchBudgetSequenceVerified:true,...(archive?{indexedArchiveVerified:true,indexedArchiveContentDigest:checkpoints.at(-1).contentDigest}:{})};
+ },{deriveCheckpoints:guard.indexedArchive!==undefined});
 }
 // Candidate accounting only, no live RPC, signer, recipient selection or
 // payment. Exact transfer and CSV pins, the reservation campaign, the delivery
