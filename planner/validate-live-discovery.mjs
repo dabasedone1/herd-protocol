@@ -131,6 +131,30 @@ export async function deriveDiscoveryTranscriptSequenceWitness(input,entries){
  }
  return deriveDiscoveryWindowSequenceWitness(input,batches).map((pins,i)=>({...pins,transcriptDigest:digests[i],rawReceiptSourceAuthenticated:false,completeHistoryVerified:false}));
 }
+// Verify every retained transition against the original signed-message
+// capture sequence, and audit the actual private index (never derive the
+// expected commitment from that destination). No writes or new RPC reads.
+const exactKeys=(x,keys)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
+const ordered=x=>Array.isArray(x)?x.map(ordered):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,ordered(x[k])])):x;
+const equal=(a,b)=>JSON.stringify(ordered(a))===JSON.stringify(ordered(b));
+export async function auditDiscoveryValidationSequence(path,input,entries,expectedTransitions){
+ check(input?.network==='devnet'&&input.mode==='read-only'&&input.requireSignedMessages===true,'Strict devnet discovery index required');
+ check(Array.isArray(entries)&&entries.length>=1&&entries.length<=8&&Array.isArray(expectedTransitions)&&expectedTransitions.length===entries.length,'Independent discovery transition required for every capture');
+ // Bound the entire guard, not just each capture. Reject downgraded evidence
+ // before opening the destination. Each transcript remains separately pinned.
+ let bytes=0;
+ for(const entry of entries){
+  check(exactKeys(entry,['bundle','expectedDigest'])&&entry.bundle?.config?.requireSignedMessages===true,'Strict discovery capture required');
+  bytes+=Buffer.byteLength(JSON.stringify(entry.bundle));check(bytes<=MAX_BYTES,'Discovery sequence aggregate size limit');
+ }
+ const source=structuredClone(input),chain=structuredClone(entries),pins=structuredClone(expectedTransitions);
+ for(const pin of pins)check(exactKeys(pin,['prior','next'])&&pin.prior?.schema===2&&pin.next?.schema===2&&pin.prior.signedMessageReviewMode===true&&pin.next.signedMessageReviewMode===true,'Independent strict discovery transition required');
+ const derived=await deriveDiscoveryTranscriptSequenceWitness(source,chain);
+ check(derived.every((r,i)=>equal(r.prior,pins[i].prior)&&equal(r.next,pins[i].next)),'Independent discovery sequence transition mismatch');
+ const expected=pins.at(-1).next;
+ check(equal(deriveDiscoveryIndexCheckpoint(path,source),expected),'Independent discovery archive checkpoint mismatch');
+ return {status:'matches-pinned-strict-discovery-sequence',windows:chain.length,indexCheckpoint:expected,rawReceiptSourceAuthenticated:false,completeHistoryVerified:false,eligibleRecipients:0,transactionsSent:0};
+}
 // Replays exact bounded RPC reads offline, then atomically commits all source
 // windows. Continuations require independently retained full-index pins (not
 // the opening-generation witness for that continuation's truncated history).

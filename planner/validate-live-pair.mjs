@@ -15,6 +15,8 @@ import {reviewStagedReservedAlignedFunding,reviewStagedReservedFundedObservation
 import {initializeDeliveryExclusions,readDeliveryExclusions,appendObservedDeliveryReceipts,appendCheckpointBoundDeliveryObservations,reviewDeliveryObservation} from './delivery-exclusion-index.mjs';
 import {createDevnetReadRpc} from './read-only-rpc.mjs';
 import {verifyParsedSignedMessage,FIXED_SIGNED_EXPORT_DIGEST} from './signed-message-audit.mjs';
+import {auditDiscoveryValidationSequence} from './validate-live-discovery.mjs';
+import {deriveDiscoveryIndexCheckpoint} from './discovery-index.mjs';
 import {deriveIndexedDevnetExpectedCheckpoint,advanceCheckpointBoundDevnetModel,auditIndexedDevnetGeneration} from './indexed-devnet-read-model.mjs';
 import {reviewLaunchBudgetProgress,initializeLaunchBudgetProgress,advanceLaunchBudgetProgress} from './launch-budget-progress.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -449,7 +451,14 @@ const MAX_FUNDED_CALLS=5100,MAX_FUNDED_TICKS=MAX_FUNDED_CALLS*2+32;
 function fundedReviewInput(proposal,input,transfer){
  check(input?.network==='devnet'&&input.mode==='read-only'&&input.campaign===proposal?.mixed?.campaign&&input.reservationReview&&input.expectedDiscoveryCheckpoint?.network==='devnet'&&input.expectedDiscoveryCheckpoint.mode==='read-only'&&typeof input.expectedSelectionDigest==='string'&&/^[a-f0-9]{64}$/.test(input.expectedSelectionDigest)&&
   ['mixedDir','holderDir','cursor','call','clock'].every(k=>!Object.hasOwn(input,k)),'Explicit pinned unsigned funded sequence review required');
- return {input:structuredClone(input),transfer:structuredClone(transfer)};
+ const copy=structuredClone(input),guard=copy.discoverySequence;
+ if(Object.hasOwn(copy,'discoverySequence')){
+  check(exactKeys(guard,['entries','expectedTransitions'])&&Array.isArray(guard.entries)&&guard.entries.length>0&&guard.entries.length<=8&&Array.isArray(guard.expectedTransitions)&&guard.expectedTransitions.length===guard.entries.length&&copy.discoveryScope?.network==='devnet'&&copy.discoveryScope.mode==='read-only'&&copy.discoveryScope.requireSignedMessages===true&&typeof copy.discoveryPath==='string'&&copy.discoveryPath.length>0,'Explicit strict discovery sequence required');
+  check(sameValue(guard.expectedTransitions.at(-1)?.next,copy.expectedDiscoveryCheckpoint),'Discovery sequence and funded checkpoint differ');
+  const last=guard.entries.at(-1)?.bundle?.summary;
+  check(nat(copy.asOf)&&nat(last?.asOf)&&last.asOf<=copy.asOf&&copy.asOf-last.asOf<=MAX_AGE&&nat(last.snapshotSlot)&&last.snapshotSlot>=copy.reservationReview.expectedPair?.watermark,'Discovery sequence does not cover the funded observation boundary');
+ }
+ return {input:copy,transfer:structuredClone(transfer)};
 }
 function fundedFingerprint(fixed){
  // Bind the exact input, including paths and typed minimum balance. The
@@ -458,9 +467,15 @@ function fundedFingerprint(fixed){
 }
 async function fundedSequence(proposal,windows,sequenceDigest,fixed,options){
  const pinned=pinSequence(proposal,windows,sequenceDigest);
- return withPortableCandidateBudget(pinned,fixed.input,async(reviewInput)=>({
-  ...await reviewStagedReservedFundedObservation({...reviewInput,...options},fixed.transfer),sequenceDigest,windows:pinned.windows.length,...indexSafety
- }));
+ const {discoverySequence,...base}=fixed.input;
+ return withPortableCandidateBudget(pinned,base,async(reviewInput)=>{
+  // This explicit offline audit is optional; the zero-coverage path still
+  // never performs recipient RPC or obtains an eligibility decision.
+  const audited=discoverySequence?await auditDiscoveryValidationSequence(base.discoveryPath,base.discoveryScope,discoverySequence.entries,discoverySequence.expectedTransitions):null;
+  const result=await reviewStagedReservedFundedObservation({...reviewInput,...options},fixed.transfer);
+  if(audited)check(sameValue(deriveDiscoveryIndexCheckpoint(base.discoveryPath,base.discoveryScope),audited.indexCheckpoint),'Discovery archive changed during funded observation');
+  return {...result,sequenceDigest,windows:pinned.windows.length,...indexSafety,...(audited?{discoverySequenceVerified:true,discoverySequenceContentDigest:audited.indexCheckpoint.contentDigest,discoverySequenceWindows:audited.windows}:{})};
+ });
 }
 export async function recordStagedFundedPairedSequence(proposal,windows,sequenceDigest,input,transfer,{call,clock=Date.now}={}){
  check(typeof call==='function'&&typeof clock==='function','Explicit read-only funded observation adapter required');

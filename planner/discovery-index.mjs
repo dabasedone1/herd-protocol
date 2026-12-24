@@ -27,12 +27,12 @@ function config(input){
  if(input.mode==='read-only')check(new Set(sources.map(s=>s.scope.pool)).size===sources.length,'Duplicate pool');
  return {network:'devnet',mode:input.mode,sources,...(strict?{requireSignedMessages:true}:{})};
 }
-function open(path){
+function open(path,readOnly=false){
  const f=lstatSync(path);check(f.isFile()&&!f.isSymbolicLink()&&f.nlink===1&&(f.mode&0o077)===0,'Private regular index file required');
- const db=new DatabaseSync(path);db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');return db;
+ const db=new DatabaseSync(path,{readOnly});db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;'+(readOnly?'':' PRAGMA synchronous=FULL;'));return db;
 }
 function tx(db,write,fn){db.exec(write?'BEGIN IMMEDIATE':'BEGIN');try{const r=fn();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}
-function use(path,input,fn){const c=config(input),db=open(path);try{const row=db.prepare('SELECT version, config_hash FROM metadata').get();check(row?.version===(c.requireSignedMessages?2:1)&&row.config_hash===hash(c),'Index configuration mismatch');return fn(db,c)}finally{db.close()}}
+function use(path,input,fn,readOnly=false){const c=config(input),db=open(path,readOnly);try{const row=db.prepare('SELECT version, config_hash FROM metadata').get();check(row?.version===(c.requireSignedMessages?2:1)&&row.config_hash===hash(c),'Index configuration mismatch');return fn(db,c)}finally{db.close()}}
 export function initializeDiscoveryIndex(path,input){
  const c=config(input);const fd=openSync(path,'wx',0o600);closeSync(fd);
  const db=open(path);try{
@@ -195,7 +195,7 @@ function checkpoint(db,c){
  return {schema:c.requireSignedMessages?2:1,network:'devnet',mode:c.mode,...(c.requireSignedMessages?{signedMessageReviewMode:true}:{}),scopeDigest:hash(c),sourceCount:sources.length,windowCount,tradeCount,linkCount,contentDigest:digest.digest('hex'),completeHistoryVerified:false,rawReceiptSourceAuthenticated:false,eligibleRecipients:0,transactionsSent:0};
 }
 export function deriveDiscoveryIndexCheckpoint(path,input){
- return use(path,input,(db,c)=>tx(db,false,()=>checkpoint(db,c)));
+ return use(path,input,(db,c)=>tx(db,false,()=>checkpoint(db,c)),true);
 }
 // Development/review-only checkpoint-bound writer. A next commitment must
 // be retained independently (e.g. replay in a disposable witness index);

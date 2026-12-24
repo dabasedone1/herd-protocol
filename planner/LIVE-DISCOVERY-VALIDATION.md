@@ -92,3 +92,25 @@ Do not publish raw captures or candidate rankings. The tests exercise two
 synthetic sources, one positive buy, an empty continuation, mismatched next
 commitment rollback, contradictory evidence and stale replay. No signer,
 network send, production configuration or funded obligation is involved.
+
+### Join a strict discovery archive to funded observation
+
+For an explicit offline audit, `auditDiscoveryValidationSequence` accepts
+the private index path, original strict devnet source config, bounded entries
+(each exact capture and separately retained digest), and one independently
+retained `{prior,next}` commitment per capture. It reconstructs the entire
+sequence in disposable storage, compares every transition and audits the
+destination through a read-only SQLite connection. Eight captures and 32 MiB
+aggregate evidence are the maximum. A stale or altered archive, omitted
+window, legacy capture, or wrong commitment fails closed.
+
+The private staged funded capture/replay accepts this optional guard as
+`discoverySequence: {entries, expectedTransitions}`. Its final commitment
+must equal `expectedDiscoveryCheckpoint`; its last observation must be fresh
+for the review and cover the paired reservation watermark. The exact original
+guard is included in the funded transcript fingerprint. It is checked before
+candidate observation, and the destination commitment is checked again
+afterward. This adds an offline consistency audit even at zero coverage;
+zero coverage still makes no recipient RPC. The result reports only the
+sequence count, verification flag and commitment digest. No full history,
+independent RPC authenticity, eligibility, payment or release is established.

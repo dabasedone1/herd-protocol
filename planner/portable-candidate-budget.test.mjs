@@ -38,3 +38,15 @@ test('private archive joins the portable candidate guard only at the exact final
  for(const patch of [{slot:7},{observedThrough:7000},{network:'mainnet-beta'},{mint:'wrong'},{campaign:'other'},{publicFeedEligible:true},{transactionsSent:1}])await assert.rejects(run({...indexedArchive,expectedCheckpoint:{...expectedCheckpoint,...patch}}),/archive scope or final pair mismatch/);
  await assert.rejects(run(indexedArchive),/Invalid paired evidence bundle/);
 });
+
+test('funded capture rejects a downgraded or misaligned discovery sequence before clock or RPC',async()=>{
+ const checkpoint={network:'devnet',mode:'read-only',schema:2,signedMessageReviewMode:true};
+ const input={...base,asOf:8001,expectedDiscoveryCheckpoint:checkpoint,expectedSelectionDigest:hex('6'),discoveryScope:{network:'devnet',mode:'read-only',requireSignedMessages:true},discoveryPath:'/not-opened.sqlite',discoverySequence:{entries:[{bundle:{summary:{asOf:8000,snapshotSlot:8}},expectedDigest:hex('7')}],expectedTransitions:[{prior:checkpoint,next:checkpoint}]}};
+ let calls=0,ticks=0;
+ const run=x=>recordStagedFundedPairedSequence(proposal,windows,sequence,x,{},{call:async()=>{calls++;throw Error('unexpected read')},clock:()=>{ticks++;return 0}});
+ await assert.rejects(run({...input,discoveryScope:{...input.discoveryScope,requireSignedMessages:false}}),/Explicit strict discovery/);
+ await assert.rejects(run({...input,expectedDiscoveryCheckpoint:{...checkpoint,contentDigest:hex('8')}}),/funded checkpoint differ/);
+ await assert.rejects(run({...input,asOf:900000}),/observation boundary/);
+ await assert.rejects(run(input),/Invalid paired evidence bundle/);
+ assert.equal(calls,0);assert.equal(ticks,0);
+});
