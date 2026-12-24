@@ -2,7 +2,7 @@
 import {openSync,closeSync,fstatSync,readSync,lstatSync,realpathSync,constants,mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {dirname,resolve,join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {CANDIDATE_LIMITS,readAuditedCandidateQueue,readImportedCandidateSelectionDigest} from '../planner/candidate-inventory.mjs';
+import {CANDIDATE_LIMITS,readAuditedCandidateQueue,readImportedCandidateSelectionDigest,withPinnedCandidateAudit} from '../planner/candidate-inventory.mjs';
 import {reviewAlignedCandidateFunding,reviewFixedImportedFunding,reviewReservedAlignedCandidateFunding} from '../planner/candidate-funding-review.mjs';
 import {reviewFundedCandidateObservation,reviewReservedFundedCandidateObservation} from '../planner/candidate-delivery-review.mjs';
 const check=(ok,m)=>{if(!ok)throw Error(m)};
@@ -56,6 +56,7 @@ async function reviewStage(input,transfer,review){
  const {dir,buf}=readSnapshot(path,manifest),tmp=mkdtempSync(join(dir,'.audit-'));
  try{
   const copy=join(tmp,'verified.sqlite');writeFileSync(copy,buf,{flag:'wx',mode:0o600});
+  return await withPinnedCandidateAudit(copy,scope,checkpoint,manifest,async()=>{
   const audit=()=>readAuditedCandidateQueue(copy,scope,checkpoint);
   const before=audit();
   check(before.status.candidates===manifest.candidates&&before.status.eligibleRecipients===0&&before.status.transactionsSent===0,'Staged candidate count or authorization mismatch');
@@ -64,9 +65,10 @@ async function reviewStage(input,transfer,review){
   readSnapshot(path,manifest);
   readSnapshot(copy,manifest);
   const after=audit();
-  check(JSON.stringify(before)===JSON.stringify(after),'Staged candidate audit changed during review');
+  check(before===after,'Staged candidate audit changed during review');
   check(result.candidateCheckpointVerified===true&&result.importedCandidates===manifest.candidates&&result.candidateRevision===checkpoint.revision&&result.eligibleRecipients===0&&result.transactionsSent===0&&result.spendableLamports==='0'&&result.spendableTokenAmount==='0','Staged review did not retain candidate-only boundary');
   return {...result,transferVerified:true,stagedCandidateDigest:checkpoint.expectedDigest,remoteImported:false};
+  });
  }finally{rmSync(tmp,{recursive:true,force:true})}
 }
 export function reviewStagedAlignedFunding(input,transfer){

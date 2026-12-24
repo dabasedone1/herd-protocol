@@ -71,3 +71,25 @@ test('offline acceptance composes private historical receipt accounting with a s
  const bad=Buffer.from('{}');writeFileSync(archive,bad);await assert.rejects(auditStagedCandidates({...input,fixedSha256:h(bad)}));
  assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(csvPath),csv);assert.equal(readdirSync(dir).some(x=>x.startsWith('.audit-')||x.startsWith('.historical-audit-')),false);
 });
+
+test('scoped audit reuses only a byte-identical immutable generation and detects CSV or DB changes before return',async t=>{
+ const {withPinnedCandidateAudit,readAuditedCandidateQueue}=await import('../planner/candidate-inventory.mjs');
+ const dir=mkdtempSync(join(tmpdir(),'herd-scoped-audit-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const path=join(dir,'staged.sqlite'),csvPath=join(dir,'checkpoint.csv');
+ const csv=Buffer.from(header+'\n'+row(addr(91),0).map(x=>'"'+String(x).replaceAll('"','""')+'"').join(',')+'\n');
+ writeFileSync(csvPath,csv,{mode:0o600});initializeCandidateInventory(path,scope);importCandidateInventory(path,scope,{csvPath,revision:1});
+ const bytes=readFileSync(path),manifest={sha256:h(bytes),bytes:bytes.length,candidates:1},checkpoint={csvPath,revision:1,expectedDigest:h(csv),expectedExclusionRevision:0,expectedInitialCustodyWallets:[],expectedAdditionalExclusions:[]};
+ const run=fn=>withPinnedCandidateAudit(path,scope,checkpoint,manifest,fn),read=()=>readAuditedCandidateQueue(path,scope,structuredClone(checkpoint));
+ let first;
+ await run(async()=>{
+  first=read();await Promise.resolve();assert.equal(read(),first);assert(Object.isFrozen(first.rows[0]));assert(Object.isFrozen(first.status));
+  assert.throws(()=>readAuditedCandidateQueue(path,scope,{...checkpoint,expectedExclusionRevision:1}),/exclusion/);
+ });
+ assert.notEqual(read(),first); // no retained cross-review cache
+ const changed=Buffer.from(csv);changed[changed.length-2]^=1;
+ await assert.rejects(run(async()=>{writeFileSync(csvPath,changed);read()}),/audit bytes changed/);writeFileSync(csvPath,csv);
+ const changedDb=Buffer.from(bytes);changedDb[changedDb.length-1]^=1;
+ await assert.rejects(run(async()=>{writeFileSync(path,changedDb)}),/audit bytes changed/);writeFileSync(path,bytes);
+ await assert.rejects(run(async()=>{writeFileSync(path+'-wal','fixture',{mode:0o600});read()}),/sidecar/);unlinkSync(path+'-wal');
+ assert.deepEqual(readFileSync(path),bytes);assert.deepEqual(readFileSync(csvPath),csv);
+});

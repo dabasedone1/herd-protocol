@@ -1,5 +1,6 @@
 // Private research-candidate import. Never an eligibility, payment or signer store.
 import {DatabaseSync} from 'node:sqlite';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash} from 'node:crypto';
 import {readSync,lstatSync,fstatSync,openSync,closeSync,constants,realpathSync} from 'node:fs';
 import {dirname,resolve} from 'node:path';
@@ -392,8 +393,52 @@ function auditCandidateSnapshot(path,input,{csvPath,revision,expectedDigest,expe
 export function auditCandidateInventory(path,input,checkpoint){return auditCandidateSnapshot(path,input,checkpoint)}
 // Internal private view, never a feed or eligible recipient list. Require the
 // operator's complete expected exclusion manifest rather than inferring it.
+// A scoped, byte-bound review can reuse one fully audited generation. On each
+// access we rehash both exact private files rather than reparsing a large CSV
+// and re-running every SQL row comparison. No cache survives the operation.
+const reviewAuditContext=new AsyncLocalStorage();
+function pinnedPrivateBytes(path,expected,max,expectedBytes,standalone=false){
+ privateParent(path);
+ check(typeof expected==='string'&&/^[0-9a-f]{64}$/.test(expected),'Independent private file digest required');
+ const noSidecars=()=>{if(standalone)for(const suffix of ['-wal','-shm','-journal'])try{lstatSync(path+suffix);throw Error('Pinned candidate database sidecar exists')}catch(e){if(e.code!=='ENOENT')throw e}};
+ noSidecars();const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+ try{
+  const a=fstatSync(fd);check(a.isFile()&&a.nlink===1&&(a.mode&0o077)===0&&a.size>0&&a.size<=max&&(expectedBytes===undefined||a.size===expectedBytes),'Private bounded unlinked audit file required');
+  const digest=createHash('sha256'),buffer=Buffer.alloc(CHUNK_BYTES);let offset=0;
+  while(offset<a.size){const n=readSync(fd,buffer,0,Math.min(buffer.length,a.size-offset),offset);check(n>0,'Pinned audit file shortened');digest.update(buffer.subarray(0,n));offset+=n}
+  const b=fstatSync(fd),current=lstatSync(path);
+  check(a.size===b.size&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs&&current.dev===b.dev&&current.ino===b.ino&&current.size===b.size&&current.mtimeMs===b.mtimeMs&&current.ctimeMs===b.ctimeMs&&current.nlink===1&&current.isFile()&&(current.mode&0o077)===0&&digest.digest('hex')===expected,'Pinned candidate audit bytes changed');
+  noSidecars();
+ }finally{closeSync(fd)}
+}
+const checkpointKey=x=>JSON.stringify(ordered(x));
+function assertPinnedReview(ctx){
+ pinnedPrivateBytes(ctx.path,ctx.manifest.sha256,CANDIDATE_LIMITS.snapshotBytes,ctx.manifest.bytes,true);
+ pinnedPrivateBytes(ctx.checkpoint.csvPath,ctx.checkpoint.expectedDigest,MAX_BYTES);
+}
+export async function withPinnedCandidateAudit(path,input,checkpoint,manifest,review){
+ check(typeof review==='function'&&manifest&&nat(manifest.bytes)&&manifest.bytes>0&&manifest.bytes<=CANDIDATE_LIMITS.snapshotBytes&&nat(manifest.candidates)&&manifest.candidates>0&&manifest.candidates<=MAX_ROWS,'Bounded pinned candidate review required');
+ check(checkpoint&&typeof checkpoint.csvPath==='string'&&nat(checkpoint.expectedExclusionRevision)&&Array.isArray(checkpoint.expectedInitialCustodyWallets)&&Array.isArray(checkpoint.expectedAdditionalExclusions),'Explicit independent candidate checkpoint and exclusions required');
+ const ctx={path:resolve(path),scope:scopes(input),checkpoint:structuredClone(checkpoint),manifest:structuredClone(manifest),active:true};
+ check(ctx.path!==resolve(ctx.checkpoint.csvPath),'Separate private audit sources required');
+ assertPinnedReview(ctx);
+ // First audit uses the regular read-only SQLite and independent CSV parser.
+ // Reuse is based on exact bytes, not stored metadata or caller-supplied rows.
+ const audited=auditCandidateSnapshot(ctx.path,ctx.scope,ctx.checkpoint,true);
+ check(audited.status.candidates===ctx.manifest.candidates,'Pinned candidate count mismatch');
+ assertPinnedReview(ctx);
+ ctx.audited=Object.freeze({status:Object.freeze(audited.status),rows:Object.freeze(audited.rows.map(Object.freeze)),exclusionDigest:audited.exclusionDigest});
+ try{
+  const result=await reviewAuditContext.run(ctx,review);
+  assertPinnedReview(ctx);return result;
+ }finally{ctx.active=false;ctx.audited=null}
+}
 export function readAuditedCandidateQueue(path,input,checkpoint){
  check(checkpoint&&typeof checkpoint.csvPath==='string'&&nat(checkpoint.expectedExclusionRevision)&&Array.isArray(checkpoint.expectedInitialCustodyWallets)&&Array.isArray(checkpoint.expectedAdditionalExclusions),'Explicit independent candidate checkpoint and exclusions required');
+ const ctx=reviewAuditContext.getStore();
+ if(ctx?.active&&resolve(path)===ctx.path&&checkpointKey(scopes(input))===checkpointKey(ctx.scope)&&checkpointKey(checkpoint)===checkpointKey(ctx.checkpoint)){
+  assertPinnedReview(ctx);return ctx.audited;
+ }
  return auditCandidateSnapshot(path,input,checkpoint,true);
 }
 export function importCandidateInventory(path,input,{csvPath,revision,expectedDigest,requirePrivateSource=false}){

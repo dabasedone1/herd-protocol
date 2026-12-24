@@ -61,3 +61,17 @@ redacts rejection details. It verifies replay consistency, not RPC source
 authentication, actual full history, production staging, eligibility or
 payment permission. A new independently reviewed capture is needed if
 inputs change; there is no path relocation, retry or reservation release.
+
+### Large private inventory replay
+
+Within one staged review only, the standalone private snapshot is fully
+audited against the exact independent CSV and exclusions once. Repeated
+funding and selection checks reuse that immutable audited generation only
+after streaming SHA-256 verification of both exact files, including at the
+end of the review. Changed bytes, SQLite sidecars, mismatched pins or
+non-private sources fail closed. The original stage is separately rechecked.
+The transient audit context is discarded at completion or failure; direct
+inventory audits outside that context still perform full independent row
+comparison. This reduces repeated CSV parsing for large snapshots without
+treating a saved metadata digest as proof of the rows. It is not a lock against
+a hostile local process and does not confer eligibility or authorization.
